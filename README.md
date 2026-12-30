@@ -7,7 +7,7 @@ file-based routing, content collections, static generation — rebuilt
 as a native Blood framework that compiles to **one binary** with no
 Node.js, no npm, and no runtime dependencies.
 
-> Status: early proof of concept (v0.7.0), built and tested on
+> Status: v1.0.0, built and tested on
 > Blood 0.0.28. This is an independent reimplementation of Astro's
 > *concepts*; it is not affiliated with or endorsed by the Astro
 > project.
@@ -45,8 +45,9 @@ island components you write.
 | Prefetch | `<a data-astro-prefetch="viewport">` (or `hover` / `load` / `false`) warms the next page via `/_astro/prefetch.js` — same-origin only, each URL once, respects data-saver and 2g; script emitted only on pages with a prefetch link |
 | Middleware | `app.use(fn(mut ctx) -> Option<Response>)` chain before every route; `.Some(response)` short-circuits, `ctx.set_local` / `ctx.local` shares data with pages/API/islands, `header:<name>` locals become response headers. Example: request-id + `x-response-time-ms`, `/admin` 401 wall |
 | API routes | `app.api("GET", "/api/posts", handler)` JSON endpoints beside pages; `ctx.body_field` parses JSON/form bodies, wrong method is 405 + `Allow`. Example: `/api/health`, `/api/posts`, `/api/guestbook` (GET/POST, SQLite-backed) |
-| Content layer (remote) | `astro.load_remote_collection(source, schema, ".astro-cache", ttl, now)` — JSON array (or `{"data": [...]}`) from a local file or `http://` URL fetched over a plain socket, same schema validation, disk cache with TTL + stale-cache fallback; `body`/`content` becomes markdown. Example `/remote` page; `REMOTE_CONTENT` env overrides the source |
-| CLI | `astro-blood new/dev/build/preview/check/gen` (`blood run astro_cli.main -- <cmd>`): scaffold starter, dev server with watch-restart + codegen, incremental build, static preview server, route/content/env validation. Per-project `astro-blood.config` |
+| Content layer (remote) | `astro.load_remote_collection(source, schema, ".astro-cache", ttl, now)` — JSON array (or `{"data": [...]}`) from a local file, `http://` URL, or `https://` URL (TLS 1.3 via Blood's `tls.awslc`, system roots, SNI + certificate verification; `astro.https_get_with_ca` for a private CA), same schema validation, disk cache with TTL + stale-cache fallback; `body`/`content` becomes markdown. Example `/remote` page; `REMOTE_CONTENT` env overrides the source |
+| Hybrid rendering | Per-page render mode like Astro `export const prerender`: marker comment `// astro: prerender = false` in a page file (codegen emits `page_file_mode(..., "ssr")`) or `app.page_mode(pattern, page, "ssr" \| "prerender")`; `app.with_output("hybrid" \| "server" \| "static")` sets the default. SSR pages are excluded from `dist/` and the sitemap and render per request; prerender pages stay static even under `output: server`. Example: `/now` is SSR-only, `/changelog` always prerendered |
+| CLI | `astro-blood new/dev/build/preview/check/gen` (`blood run astro_cli.main -- <cmd>`): scaffold starter that fetches the `astro` package standalone from `github:0xLulzSec/astro-blood@v1.0.0` (`--path astro`, caps + `allow_ffi` + transitive TLS grants wired; `ASTRO_BLOOD_PATH` overrides with a local path for framework dev), dev server with watch-restart + codegen, incremental build, static preview server, route/content/env validation. Per-project `astro-blood.config` |
 | Incremental prerender | Content-hash manifest (`dist/.astro-manifest`, blake3 per output): unchanged pages/assets are skipped, report shows written/skipped |
 | Server islands | `server:defer`: `app.server_island("stats", render)` + `astro.server_island("stats", fallback)` — page ships with fallback, fragment loads from `/_server-island/stats` with full Context (session, locals, DB rows, now) |
 
@@ -184,14 +185,21 @@ app.with_env(loaded.0)               // astro.env(ctx, "SITE_URL")
 - **Codegen is a manual step outside dev.** `astro-blood dev` watches
   and regenerates; `gen`/`build`/`check` also regenerate or verify.
   Page files must follow the namespace convention in `cli/main.blood`.
-- **Remote content is http:// or local JSON only** (no TLS client in
-  the package yet, so no https:// fetch), flat objects only, fetched
-  at startup/build — not per request. Cache TTL is whole-collection.
-- **CLI scaffold targets this workspace**: `new` writes a path
-  dependency on the `astro` package (`ASTRO_BLOOD_PATH`, default
-  `../astro`); add the scaffold's `app` package to the workspace
-  members (Blood path deps need a common workspace). No git-tagged
-  standalone scaffold yet.
+- **Remote content is flat JSON objects only**, fetched at
+  startup/build — not per request. Cache TTL is whole-collection.
+  https:// uses Blood's pre-alpha/unaudited TLS stack (`tls.awslc`);
+  IPv4 only after DNS resolution, no client certificates, no
+  redirects. The root must provide `tls.awslc.Sys`/`tls.awslc.Live`
+  and carry a direct `tls.awslc` dep.
+- **Standalone scaffold needs `sqlite3.c` in the tag**: `new`
+  fetches `astro` from the git tag, but the SQLite amalgamation
+  (8.9 MB, public domain) is gitignored in this repo and fetched by
+  `scripts/fetch-sqlite.sh` for workspace builds. Until it is
+  committed to the tagged tree (or the DB/image FFI is split into
+  optional packages), a fetched scaffold resolves, locks and
+  codegens, but the native link fails on the missing
+  `vendor/sqlite3.c`. Verified with a local git tag: with
+  `sqlite3.c` present the scaffold builds and serves standalone.
 - **Markdown is GFM-flavoured, not full CommonMark**: no setext
   headings, reference links, autolinks, or raw HTML blocks; syntax
   highlighting is a small tokenizer (keywords/strings/comments/

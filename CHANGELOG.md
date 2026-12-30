@@ -1,5 +1,36 @@
 # Changelog
 
+## v1.0.0 — HTTPS remote content, standalone scaffold, hybrid rendering
+
+- HTTPS remote content: `astro.https_get` / `https_get_with_ca`
+  TLS 1.3 client over Blood's official `tls`/`tls.io`/`tls.awslc`
+  packages (system trust roots, SNI, certificate verification;
+  private-CA variant for local test servers).
+  `load_remote_collection` now accepts `https://` sources; the
+  example provides `tls.awslc.Sys`/`tls.awslc.Live` at the root and
+  `REMOTE_CONTENT` may be an https URL. Verified against a local
+  TLS server (fetch OK with the test CA, rejected by system roots);
+  public-internet fetch could not be proven from the build VM
+  (proxy-only egress, direct sockets blocked).
+- Standalone scaffold: `astro-blood new` now writes a git-tagged
+  dependency (`github:0xLulzSec/astro-blood@v1.0.0`, path `astro`)
+  with correct caps, `allow_ffi`, a direct `tls.awslc` dep and
+  transitive TLS grants in `workspace.blood`;
+  `ASTRO_BLOOD_PATH` still overrides with a local path for
+  framework development. Verified against a local git tag:
+  fetch + lock + codegen work; build + serve work when
+  `vendor/sqlite3.c` is present in the tagged tree (it is
+  gitignored here — see README limits).
+- Hybrid rendering: per-page `prerender`/`ssr` modes
+  (`app.page_mode`, `app.page_file_mode`, `app.set_page_mode`,
+  `app.with_output("hybrid"|"server"|"static")`), codegen reads
+  `// astro: prerender = false|true` markers in page files.
+  SSR pages are excluded from `dist/` and the sitemap; example
+  `/now` is SSR-only (live server time), `/changelog` always
+  prerendered.
+- `package.lock` is now committed (official TLS deps pinned);
+  package versions 1.0.0. Tests 34/34.
+
 ## v0.7.0 — content layer remote, full CLI, incremental prerender
 
 - Content layer: `astro.load_remote_collection` loads a JSON

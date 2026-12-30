@@ -1,5 +1,7 @@
 namespace example.pages.changelog
 
+// astro: prerender = true
+// Hybrid rendering: always prerendered, even under output "server".
 pub fn page(ctx: astro.Context) -> str {
-    "<h1>Changelog</h1><p>Added as a file, discovered by astro-gen.</p>"
+    "<h1>Changelog</h1><p>Added as a file, discovered by astro-gen, always prerendered (<code>prerender = true</code>).</p>"
 }

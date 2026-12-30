@@ -502,7 +502,7 @@ test "prefetch link, script modes, data-saver guard" {
 }
 
 test "remote collection json parse, schema, cache ttl and stale fallback" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
         let schema = Schema { required: ["title", "description", "date"], booleans: [], dates: ["date"] }
         let parsed: Vec<Entry> = parse_json_collection("[{\"slug\":\"a\",\"title\":\"A\",\"description\":\"d\",\"date\":\"2026-12-30\",\"body\":\"hi **there**\",\"n\":42,\"ok\":true},{\"id\":\"b\",\"title\":\"B\"}]")
         assert parsed.len() == 2
@@ -548,5 +548,40 @@ test "incremental prerender skips unchanged outputs" {
         assert second.skipped == first.written
         assert content_hash("abc") == content_hash("abc")
         assert content_hash("abc") != content_hash("abd")
+    }
+}
+
+test "hybrid rendering per-page prerender and ssr modes" {
+    let app = App.new()
+    app.with_layout(layout)
+    app.page("/", home)
+    app.page_mode("/live", home, "ssr")
+    app.page_mode("/fixed", home, "prerender")
+    // hybrid (default): auto + prerender static, ssr excluded
+    assert app.route_mode("/") == "prerender"
+    assert app.route_mode("/live") == "ssr"
+    assert app.route_mode("/fixed") == "prerender"
+    let paths: Vec<str> = app.static_paths()
+    assert paths.contains("/")
+    assert paths.contains("/fixed")
+    assert !paths.contains("/live")
+    assert !sitemap_xml(app).contains("/live")
+    // ssr page still renders on the server
+    assert app.handle("/live").status == 200
+    // output server: auto becomes ssr, explicit prerender stays
+    app.with_output("server")
+    assert app.route_mode("/") == "ssr"
+    assert app.route_mode("/fixed") == "prerender"
+    assert !app.static_paths().contains("/")
+    assert app.static_paths().contains("/fixed")
+    // set_page_mode overrides a registered page
+    assert app.set_page_mode("/", "prerender")
+    assert app.route_mode("/") == "prerender"
+    assert !app.set_page_mode("/nope", "ssr")
+    // https client rejects non-https / malformed URLs without network
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        assert https_get("http://example.com/x.json") == .None
+        assert https_get("https://") == .None
+        assert http_get("https://example.com/x.json") == .None
     }
 }

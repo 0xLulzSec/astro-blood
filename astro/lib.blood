@@ -990,6 +990,10 @@ pub fn redirect_response(location: str) -> Response {
 pub struct Route {
     pub pattern: str = "/",
     pub page: fn(Context) -> str,
+    // Hybrid rendering (Astro `export const prerender`): "" = auto
+    // (follow app.output), "prerender" = always static, "ssr" =
+    // server-only, excluded from dist/ and the sitemap.
+    pub mode: str = "",
 }
 
 pub struct Guard {
@@ -1030,6 +1034,11 @@ pub struct App {
     pub apis: Vec<ApiRoute> = [],
     pub server_islands: Vec<ServerIsland> = [],
     pub request_counter: u64 = 0,
+    // Astro `output`: "hybrid" (default; prerender unless a page opts
+    // into ssr), "server" (ssr unless a page opts into prerender),
+    // "static" (everything prerenders; ssr pages are an error there,
+    // treated as prerender).
+    pub output: str = "hybrid",
 }
 
 pub fn App.new() -> App {
@@ -1038,7 +1047,7 @@ pub fn App.new() -> App {
         sessions: [], session_ttl: 86400, session_counter: 0, state: [],
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
         env_values: [], db_path: "", db_tables: [],
-        middlewares: [], apis: [], server_islands: [], request_counter: 0 }
+        middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid" }
 }
 
 // i18n: default locale unprefixed (/about), other locales prefixed
@@ -1058,7 +1067,54 @@ pub fn App.guard(mut app: App, pattern: str, check: fn(Context) -> Option<str>) 
 }
 
 pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
-    app.routes.push(Route { pattern: pattern.clone(), page })
+    app.routes.push(Route { pattern: pattern.clone(), page, mode: "" })
+}
+
+// Hybrid rendering per page, Astro `export const prerender = false`
+// style: mode "ssr" renders on the server only (never written to
+// dist/, absent from sitemap), mode "prerender" always static even
+// under output "server", mode "" follows app.output.
+pub fn App.page_mode(mut app: App, pattern: str, page: fn(Context) -> str, mode: str) {
+    app.routes.push(Route { pattern: pattern.clone(), page, mode: mode.clone() })
+}
+
+pub fn App.page_file_mode(mut app: App, file: str, page: fn(Context) -> str, mode: str) {
+    match file_route(file) {
+        .Some(pattern) => app.page_mode(pattern, page, mode),
+        .None => (),
+    }
+}
+
+// Override the render mode of an already-registered page (e.g. after
+// register_pages). Returns false when no route matches the pattern.
+pub fn App.set_page_mode(mut app: App, pattern: str, mode: str) -> bool {
+    let i: u64 = 0
+    while i < app.routes.len() {
+        if app.routes[i].pattern == pattern {
+            app.routes[i].mode = mode.clone()
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn App.with_output(mut app: App, output: str) {
+    app.output = output.clone()
+}
+
+// Effective render mode of a route under the app output setting.
+pub fn App.route_mode(app: App, pattern: str) -> str {
+    for route in app.routes {
+        if route.pattern == pattern {
+            if route.mode == "ssr" || route.mode == "prerender" {
+                if app.output == "static" { return "prerender" }
+                return route.mode.clone()
+            }
+            return if app.output == "server" { "ssr" } else { "prerender" }
+        }
+    }
+    ""
 }
 
 // Register a page by its src/pages file path; the route is derived
@@ -1620,6 +1676,7 @@ pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
 pub fn App.static_paths(app: App) -> Vec<str> {
     let base: Vec<str> = []
     for route in app.routes {
+        if app.route_mode(route.pattern) == "ssr" { continue }
         let guarded: bool = false
     for guard in app.guards {
             if guard.pattern == route.pattern { guarded = true }

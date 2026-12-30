@@ -1,9 +1,11 @@
 dist/
 .blood/
-package.lock
 example/public/hero.png
 astro/vendor/sqlite3.c
 *.db
 *.db-wal
 *.db-shm
 .astro-cache/
+.astro-remote-test/
+.astro-incr-test/
+.astro-cli-test/

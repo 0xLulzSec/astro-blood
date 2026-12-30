@@ -73,6 +73,10 @@ pub fn build_app_with(entries: Vec<astro.Entry>, env_values: Vec<(str, str)>, db
     // Also guarded so SSG/sitemap exclude it; middleware wall runs first.
     app.guard("/admin", require_login)
     register_pages(mut app)
+    // Hybrid rendering: output hybrid (default) prerenders every page
+    // except /now (prerender = false in its file -> SSR-only);
+    // /changelog declares prerender = true.
+    app.with_output("hybrid")
     move app
 }
 
@@ -131,7 +135,7 @@ pub fn env_schema() -> astro.EnvSchema {
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, astro.Image, astro.Sqlite } {
+    provide { std.sys.Host, std.os.Libc, astro.Image, astro.Sqlite, tls.awslc.Sys, tls.awslc.Live } {
         // Env schema validated at startup: fail fast, never serve
         // with a bad configuration.
         let loaded_env = astro.load_env(env_schema())
@@ -154,7 +158,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
             }
         }
         // Content layer: remote/file JSON collection, cached.
-        // REMOTE_CONTENT env may point at an http:// URL or JSON file.
+        // REMOTE_CONTENT env may point at an https:// or http:// URL or JSON file.
         let remote_source: str = std.sys.Env.var("REMOTE_CONTENT") ?? "example/src/content/remote.json"
         let remote = astro.load_remote_collection(remote_source, blog_schema(), ".astro-cache", 3600, astro.unix_now_public())
         for problem in remote.errors {

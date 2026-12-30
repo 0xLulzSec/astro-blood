@@ -149,3 +149,16 @@ test "example phase 6: middleware, api, server island, prefetch" {
     assert frag.body.contains("guestbook entries <strong>1</strong>")
   }
 }
+
+test "example hybrid: /now ssr-only, /changelog prerendered" {
+    let app = build_app([])
+    assert app.route_mode("/now") == "ssr"
+    assert app.route_mode("/changelog") == "prerender"
+    let paths: Vec<str> = app.static_paths()
+    assert !paths.contains("/now")
+    assert !paths.contains("/id/now")
+    assert paths.contains("/changelog")
+    assert !astro.sitemap_xml(app).contains("/now")
+    assert app.handle("/now").status == 200
+    assert app.handle("/now").body.contains("Server-rendered")
+}

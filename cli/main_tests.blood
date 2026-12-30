@@ -24,3 +24,14 @@ test "cli config defaults and file overrides" {
         assert cfg.run_dir == dir
     }
 }
+
+test "codegen hybrid prerender markers" {
+    assert page_mode_marker("// astro: prerender = false\npub fn page() {}") == "ssr"
+    assert page_mode_marker("// astro: prerender = true") == "prerender"
+    assert page_mode_marker("pub fn page() {}") == ""
+    let gen: str = generate_with_modes("example",
+        ["index.blood", "now.blood", "changelog.blood"], ["", "ssr", "prerender"])
+    assert gen.contains("app.page_file(\"src/pages/index.blood\", example.pages.index.page)")
+    assert gen.contains("app.page_file_mode(\"src/pages/now.blood\", example.pages.now.page, \"ssr\")")
+    assert gen.contains("app.page_file_mode(\"src/pages/changelog.blood\", example.pages.changelog.page, \"prerender\")")
+}

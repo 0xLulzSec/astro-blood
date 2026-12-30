@@ -1,6 +1,6 @@
 Package {
     name: "astro_cli"
-    version: "0.7.0"
+    version: "1.0.0"
     entry: "astro_cli.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
