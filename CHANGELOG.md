@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.7.0 — content layer remote, full CLI, incremental prerender
+
+- Content layer: `astro.load_remote_collection` loads a JSON
+  collection (array or `{"data": [...]}`) from a local file or an
+  `http://` URL (plain-socket HTTP/1.1 GET, chunked supported),
+  validates against the same Schema, caches in `.astro-cache/`
+  keyed by blake3(source) with TTL; stale cache is used with an
+  error note when a refetch fails. Entries are kind `remote`,
+  `body`/`content` renders as markdown. Example `/remote` page +
+  `example/src/content/remote.json`; `REMOTE_CONTENT` env overrides.
+  https:// fetch is not supported yet (no TLS client in package).
+- CLI `astro-blood`: `new` (starter scaffold), `gen`, `dev`
+  (codegen + watch-restart + dev toolbar), `build` (codegen +
+  compile + incremental prerender), `preview` (static dist server),
+  `check` (routes freshness, content frontmatter, env sanity),
+  `help`. Per-project `astro-blood.config`; example config included.
+  Verified end to end: new -> gen -> check -> build (13 written,
+  then 0 written/13 skipped) -> preview -> dev.
+- Incremental prerender: `app.prerender_report(dist)` returns
+  written/skipped/pages; blake3 manifest `dist/.astro-manifest`
+  skips unchanged pages, adapter files and public assets.
+  Example: 40 written, then 0 written / 40 skipped.
+- Tests 31/31 (remote parse/schema/cache TTL/stale, incremental
+  skip, CLI config).
+
 ## v0.6.0 — prefetch, middleware, API routes, server islands
 
 - Prefetch: `data-astro-prefetch="hover|viewport|load|false"` links

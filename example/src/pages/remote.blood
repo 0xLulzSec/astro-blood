@@ -1,0 +1,5 @@
+namespace example.pages.remote
+
+pub fn page(ctx: astro.Context) -> str {
+    example.remote_page(ctx)
+}

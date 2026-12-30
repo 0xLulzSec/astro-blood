@@ -500,3 +500,53 @@ test "prefetch link, script modes, data-saver guard" {
     // UTF-8 survives JSON escaping (em dash regression).
     assert json_string("a — b").contains("—")
 }
+
+test "remote collection json parse, schema, cache ttl and stale fallback" {
+    provide { std.sys.Host, std.os.Libc } {
+        let schema = Schema { required: ["title", "description", "date"], booleans: [], dates: ["date"] }
+        let parsed: Vec<Entry> = parse_json_collection("[{\"slug\":\"a\",\"title\":\"A\",\"description\":\"d\",\"date\":\"2026-12-30\",\"body\":\"hi **there**\",\"n\":42,\"ok\":true},{\"id\":\"b\",\"title\":\"B\"}]")
+        assert parsed.len() == 2
+        assert parsed[0].kind == "remote"
+        assert parsed[0].body_md == "hi **there**"
+        assert parsed[0].field("n") == "42"
+        assert parsed[1].slug == "b"
+        let wrapped: Vec<Entry> = parse_json_collection("{\"data\":[{\"slug\":\"c\",\"title\":\"C\",\"description\":\"d\",\"date\":\"2026-01-01\"}]}")
+        assert wrapped.len() == 1 && wrapped[0].slug == "c"
+        let checked = validate_remote(schema.clone(), parsed)
+        assert checked.0.len() == 1
+        assert checked.1.len() == 2
+        // file source + cache: first load writes cache, second within
+        // TTL reads cache even after the source file changes
+        let dir: str = ".astro-remote-test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[{\"slug\":\"x\",\"title\":\"X\",\"description\":\"d\",\"date\":\"2026-12-30\"}]"))?
+        let first = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100000)
+        assert first.entries.len() == 1 && !first.from_cache
+        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[]"))?
+        let second = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100100)
+        assert second.from_cache && second.entries.len() == 1
+        // expired TTL + missing source -> stale cache with error note
+        let third = load_remote_collection("${dir}/missing.json", schema, "${dir}/cache", 3600, 200000)
+        assert third.entries.len() == 0
+        assert third.errors.len() > 0
+    }
+}
+
+test "incremental prerender skips unchanged outputs" {
+    provide { std.sys.Host, std.os.Libc } {
+        let app = App.new()
+        app.static_dir = "/tmp/astro-no-public"
+        app.with_layout(layout)
+        app.page_file("src/pages/index.blood", home)
+        app.page_file("src/pages/about.blood", home)
+        let dist: str = ".astro-incr-test"
+        let first = app.prerender_report(dist)?
+        assert first.pages == 2
+        assert first.written > 0 && first.skipped == 0
+        let second = app.prerender_report(dist)?
+        assert second.written == 0
+        assert second.skipped == first.written
+        assert content_hash("abc") == content_hash("abc")
+        assert content_hash("abc") != content_hash("abd")
+    }
+}

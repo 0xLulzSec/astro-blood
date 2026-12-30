@@ -6,3 +6,4 @@ astro/vendor/sqlite3.c
 *.db
 *.db-wal
 *.db-shm
+.astro-cache/

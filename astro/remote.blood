@@ -1,0 +1,351 @@
+namespace astro
+
+// ------------------------------------------------------------------
+// Content layer (remote): collections from JSON — a local file or an
+// http:// URL fetched over a plain socket at build/startup time,
+// cached on disk in .astro-cache/ with a TTL. Same Schema validation
+// as markdown collections; entries get kind "remote" and their
+// `body`/`content` field becomes markdown body_md.
+//
+//   let loaded = astro.load_remote_collection(
+//       "https://api.example.com/posts.json", schema, ".astro-cache", 3600, now)
+//   // loaded = (entries, errors, from_cache)
+//
+// JSON shape: an array of flat objects, or {"data": [...]} /
+// {"items": [...]}. slug from "slug" or "id", else remote-<n>.
+// https:// is not supported yet (no TLS client in this package) —
+// fetch over http, a local file, or a build step that writes JSON.
+// ------------------------------------------------------------------
+
+pub struct RemoteResult {
+    pub entries: Vec<Entry> = [],
+    pub errors: Vec<str> = [],
+    pub from_cache: bool = false,
+}
+
+priv fn json_skip_ws(text: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+// Parse a JSON string at i (text[i] == '"'). Returns (value, next_i).
+priv fn json_string_at(text: str, start: u64) -> (str, u64) {
+    let out: str = ""
+    let i: u64 = start + 1
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 { return (out, i + 1) }
+        if b == 92 && i + 1 < text.len() {
+            let n: u8 = text.byte(i + 1)
+            if n == 110 { out.push_byte(10); i += 2; continue }
+            if n == 116 { out.push_byte(9); i += 2; continue }
+            if n == 114 { out.push_byte(13); i += 2; continue }
+            if n == 117 && i + 5 < text.len() {
+                // \uXXXX: keep ASCII, replace the rest (honest subset)
+                let hex: str = text[i + 2..i + 6].clone()
+                let code: u64 = parse_hex(hex)
+                if code > 0 && code < 128 { out.push_byte(code.to_u8()) } else { out.push("?") }
+                i += 6
+                continue
+            }
+            out.push_byte(n)
+            i += 2
+            continue
+        }
+        // copy one UTF-8 char
+        let clen: u64 = md_char_len(b)
+        let end: u64 = if i + clen <= text.len() { i + clen } else { text.len() }
+        out.push(text[i..end].clone())
+        i = end
+    }
+    (out, i)
+}
+
+priv fn parse_hex(hex: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < hex.len() {
+        let b: u8 = hex.byte(i)
+        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else { return 0 }
+        out = out * 16 + digit
+        i += 1
+    }
+    out
+}
+
+// Skip any JSON value at i. Returns index just past it.
+priv fn json_skip_value(text: str, start: u64) -> u64 {
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() { return i }
+    let b: u8 = text.byte(i)
+    if b == 34 { return json_string_at(text, i).1 }
+    if b == 123 || b == 91 {
+        let close: u8 = if b == 123 { 125 } else { 93 }
+        let depth: u64 = 0
+        let j: u64 = i
+        while j < text.len() {
+            let c: u8 = text.byte(j)
+            if c == 34 { j = json_string_at(text, j).1; continue }
+            if c == b { depth += 1 }
+            if c == close {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return j
+    }
+    let j: u64 = i
+    while j < text.len() {
+        let c: u8 = text.byte(j)
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 { break }
+        j += 1
+    }
+    j
+}
+
+// Scalar JSON value as field text: strings unescaped, numbers/bools
+// verbatim, null -> "", nested object/array -> raw JSON slice.
+priv fn json_scalar(text: str, start: u64) -> (str, u64) {
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() { return ("", i) }
+    if text.byte(i) == 34 { return json_string_at(text, i) }
+    let end: u64 = json_skip_value(text, i)
+    let raw: str = text[i..end].trim().clone()
+    if raw == "null" { return ("", end) }
+    (raw, end)
+}
+
+// Parse one JSON object at i into entry fields. Returns (fields, next).
+priv fn json_object_fields(text: str, start: u64) -> (Vec<(str, str)>, u64) {
+    let fields: Vec<(str, str)> = []
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() || text.byte(i) != 123 { return (move fields, i) }
+    i += 1
+    while i < text.len() {
+        i = json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 125 { return (move fields, i + 1) }
+        if i < text.len() && text.byte(i) == 44 { i += 1; continue }
+        if i >= text.len() || text.byte(i) != 34 { break }
+        let key_parsed = json_string_at(text, i)
+        let key: str = key_parsed.0
+        i = json_skip_ws(text, key_parsed.1)
+        if i < text.len() && text.byte(i) == 58 { i += 1 }
+        let value_parsed = json_scalar(text, i)
+        fields.push((key, value_parsed.0))
+        i = value_parsed.1
+    }
+    (move fields, i)
+}
+
+priv fn entry_from_fields(fields: Vec<(str, str)>, index: u64) -> Entry {
+    let slug: str = ""
+    let body: str = ""
+    for pair in fields {
+        if pair.0 == "slug" || (pair.0 == "id" && slug.is_empty()) { slug = pair.1.clone() }
+        if pair.0 == "body" || pair.0 == "content" { body = pair.1.clone() }
+    }
+    if slug.is_empty() { slug = "remote-${index + 1}" }
+    Entry { slug, fields: fields.clone(), body_md: body, kind: "remote" }
+}
+
+// Parse a JSON collection document into entries (unvalidated).
+// Accepts [ {...}, ... ] or {"data": [...]} / {"items": [...]}.
+pub fn parse_json_collection(text: str) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let i: u64 = json_skip_ws(text, 0)
+    if i < text.len() && text.byte(i) == 123 {
+        // wrapper object: find the data/items array
+        let found: u64 = text.len()
+        for key in ["\"data\"", "\"items\"", "\"results\""] {
+            let at: u64 = try { text.find(key)? } catch { _ => text.len() }
+            if at < found { found = at }
+        }
+        if found >= text.len() { return move entries }
+        let bracket: u64 = try { text[found..text.len()].find("[")? } catch { _ => text.len() }
+        if bracket >= text.len() { return move entries }
+        i = found + bracket
+    }
+    if i >= text.len() || text.byte(i) != 91 { return move entries }
+    i += 1
+    while i < text.len() {
+        i = json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 93 { break }
+        if i < text.len() && text.byte(i) == 44 { i += 1; continue }
+        if i < text.len() && text.byte(i) == 123 {
+            let parsed = json_object_fields(text, i)
+            entries.push(entry_from_fields(parsed.0, entries.len()))
+            i = parsed.1
+        } else {
+            i = json_skip_value(text, i)
+        }
+    }
+    move entries
+}
+
+pub fn validate_remote(schema: Schema, parsed: Vec<Entry>) -> (Vec<Entry>, Vec<str>) {
+    let entries: Vec<Entry> = []
+    let errors: Vec<str> = []
+    for entry in parsed {
+        let problems: Vec<str> = validate_entry(schema.clone(), entry.clone())
+        if problems.len() > 0 {
+            for problem in problems { errors.push(problem.clone()) }
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    (move entries, move errors)
+}
+
+// Cache key: blake3 of the source string.
+pub fn remote_cache_key(source: str) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(source)))[0..32].clone()
+}
+
+priv fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let text: str = try { str.from_utf8(bytes)? } catch { _ => return .None }
+    .Some(text)
+}
+
+priv fn parse_ipv4(host: str) -> Option<u32> {
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for part in parts {
+        let n: u64 = std.num.parse_u64(part) ?? 999
+        if n > 255 { return .None }
+        addr = addr * 256 + n.to_u32()
+    }
+    .Some(addr)
+}
+
+// Minimal HTTP/1.1 GET over a plain socket. http:// only.
+pub fn http_get(url: str) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    if !url.starts_with("http://") { return .None }
+    let rest: str = url[7..url.len()].clone()
+    let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority: str = rest[0..slash].clone()
+    let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    let host: str = authority.clone()
+    let port: u64 = 80
+    let colon: u64 = try { authority.find(":")? } catch { _ => authority.len() }
+    if colon < authority.len() {
+        host = authority[0..colon].clone()
+        port = std.num.parse_u64(authority[colon + 1..authority.len()].clone()) ?? 80
+    }
+    let ip_text: str = host.clone()
+    match parse_ipv4(host) {
+        .Some(_) => (),
+        .None => {
+            let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => return .None }
+            if addrs.len() == 0 { return .None }
+            ip_text = addrs[0].clone()
+        }
+    }
+    let ip: u32 = match parse_ipv4(ip_text) { .Some(v) => v, .None => return .None }
+    let fd = try { std.os.tcp_connect(ip, port.to_u16(), .None)? } catch { _ => return .None }
+    let request: str = "GET ${path} HTTP/1.1\r\nhost: ${authority}\r\naccept: application/json\r\nconnection: close\r\n\r\n"
+    let sent: bool = try { std.os.write_all(fd, std.bytes.of_str(request))?; true } catch { _ => false }
+    if !sent { std.os.close_quiet(move fd); return .None }
+    let raw: str = ""
+    while raw.len() < 4194304 {
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        raw.push(chunk.to_str() ?? "")
+    }
+    std.os.close_quiet(move fd)
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let head: str = raw[0..head_end].clone()
+    if !head.contains(" 200") { return .None }
+    let body: str = raw[head_end + 4..raw.len()].clone()
+    if head.contains("chunked") { return .Some(dechunk(body)) }
+    .Some(body)
+}
+
+priv fn dechunk(body: str) -> str {
+    let out: str = ""
+    let rest: str = body.clone()
+    while !rest.is_empty() {
+        let nl: u64 = try { rest.find("\r\n")? } catch { _ => rest.len() }
+        if nl >= rest.len() { break }
+        let size: u64 = parse_hex(rest[0..nl].trim().clone())
+        if size == 0 { break }
+        let start: u64 = nl + 2
+        let end: u64 = if start + size <= rest.len() { start + size } else { rest.len() }
+        out.push(rest[start..end].clone())
+        let next: u64 = end + 2
+        if next >= rest.len() { break }
+        rest = rest[next..rest.len()].clone()
+    }
+    out
+}
+
+// Load a remote/file JSON collection with disk cache.
+// Fresh cache (age < ttl_secs) wins; on fetch failure a stale cache
+// is used and reported in errors. now = unix seconds (0 = no TTL
+// check, always refetch file/http but still write cache).
+pub fn load_remote_collection(source: str, schema: Schema, cache_dir: str, ttl_secs: u64, now: u64)
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns } {
+    let key: str = remote_cache_key(source)
+    let cache_file: str = "${cache_dir}/${key}.json"
+    let meta_file: str = "${cache_dir}/${key}.meta"
+    if now > 0 && ttl_secs > 0 {
+        match read_text_file(meta_file) {
+            .Some(meta) => {
+                let fetched_at: u64 = std.num.parse_u64(meta.trim()) ?? 0
+                if fetched_at > 0 && now >= fetched_at && now - fetched_at < ttl_secs {
+                    match read_text_file(cache_file) {
+                        .Some(cached) => {
+                            let checked = validate_remote(schema.clone(), parse_json_collection(cached))
+                            return RemoteResult { entries: checked.0, errors: checked.1, from_cache: true }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    let fetched: Option<str> = if source.starts_with("http://") || source.starts_with("https://") {
+        http_get(source)
+    } else {
+        read_text_file(source)
+    }
+    match fetched {
+        .Some(text) => {
+            ensure_dir(cache_dir)
+            let _ = try { std.sys.Fs.write_atomic(cache_file, std.bytes.of_str(text))? } catch { _ => () }
+            let _ = try { std.sys.Fs.write_atomic(meta_file, std.bytes.of_str("${now}"))? } catch { _ => () }
+            let checked = validate_remote(schema, parse_json_collection(text))
+            RemoteResult { entries: checked.0, errors: checked.1, from_cache: false }
+        }
+        .None => {
+            match read_text_file(cache_file) {
+                .Some(cached) => {
+                    let checked = validate_remote(schema, parse_json_collection(cached))
+                    let errors: Vec<str> = ["fetch failed for ${source}; using stale cache"]
+                    for problem in checked.1 { errors.push(problem.clone()) }
+                    RemoteResult { entries: checked.0, errors, from_cache: true }
+                }
+                .None => RemoteResult { entries: [],
+                    errors: ["cannot load remote collection ${source} (http:// or local JSON file; https not supported yet)"],
+                    from_cache: false },
+            }
+        }
+    }
+}
+
+pub fn unix_now_public() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}

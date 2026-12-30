@@ -1,0 +1,5 @@
+[
+  {"slug": "remote-hello", "title": "Hello from the content layer", "description": "Loaded from JSON, cached in .astro-cache", "date": "2026-12-30", "body": "This entry did not come from a markdown file.\n\nIt was loaded by **astro.load_remote_collection** from JSON, validated against the same schema, and cached on disk with a TTL."},
+  {"slug": "remote-second", "title": "Remote entries render like posts", "description": "Same Entry type, same markdown body", "date": "2026-12-29", "body": "Body text is markdown:\n\n- validated fields\n- cached fetch\n- stale cache on failure"},
+  {"slug": "remote-invalid", "title": "Missing description and date", "body": "excluded by schema"}
+]

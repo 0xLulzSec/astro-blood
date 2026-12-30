@@ -9,3 +9,18 @@ test "codegen namespaces and registration" {
     assert gen.contains("app.page_file(\"src/pages/index.blood\", example.pages.index.page)")
     assert gen.contains("app.page_file(\"src/pages/blog/[slug].blood\", example.pages.blog.slug.page)")
 }
+
+test "cli config defaults and file overrides" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir: str = ".astro-cli-test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${dir}/astro-blood.config",
+            std.bytes.of_str("# comment\nentry=example.main\nroot=example\nport=9999\n"))?
+        let cfg: Config = load_config(dir)
+        assert cfg.entry == "example.main"
+        assert cfg.root == "example"
+        assert cfg.port == "9999"
+        assert cfg.pages == "src/pages"
+        assert cfg.run_dir == dir
+    }
+}

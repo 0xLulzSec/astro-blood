@@ -153,7 +153,17 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
                 published.push(entry.clone())
             }
         }
-        std.sys.Stdio.eprintln("loaded ${published.len()} blog entries")
+        // Content layer: remote/file JSON collection, cached.
+        // REMOTE_CONTENT env may point at an http:// URL or JSON file.
+        let remote_source: str = std.sys.Env.var("REMOTE_CONTENT") ?? "example/src/content/remote.json"
+        let remote = astro.load_remote_collection(remote_source, blog_schema(), ".astro-cache", 3600, astro.unix_now_public())
+        for problem in remote.errors {
+            std.sys.Stdio.eprintln("remote content: ${problem}")
+        }
+        for entry in remote.entries {
+            published.push(entry.clone())
+        }
+        std.sys.Stdio.eprintln("loaded ${published.len()} entries (${remote.entries.len()} remote, from_cache=${remote.from_cache})")
         let db_path: str = astro.env_value(env_values, "DB_PATH")
         let app = build_app_with(published, env_values.clone(), db_path)
         app.site_url = astro.env_value(env_values, "SITE_URL")
@@ -162,8 +172,8 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         app.dev = astro.env_value(env_values, "ASTRO_DEV") == "true"
         if astro.env_value(env_values, "PRERENDER") == "true" {
             let dist: str = astro.env_value(env_values, "DIST_DIR")
-            let count: u64 = app.prerender(dist)?
-            std.sys.Stdio.eprintln("prerendered ${count} pages to ${dist}/")
+            let report = app.prerender_report(dist)?
+            std.sys.Stdio.eprintln("prerendered ${report.pages} pages to ${dist}/ (${report.written} written, ${report.skipped} skipped)")
         } else {
             let port: u16 = (std.num.parse_u64(astro.env_value(env_values, "PORT")) ?? 4321).to_u16()
             app.serve(port)?

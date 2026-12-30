@@ -86,3 +86,13 @@ pub fn admin_page(ctx: astro.Context) -> str {
     let user: str = ctx.session_get("user")
     "<h1>Admin</h1><p>Welcome, <strong>${astro.esc(user)}</strong>. This page is protected by middleware, not a route guard.</p>"
 }
+
+pub fn remote_page(ctx: astro.Context) -> str {
+    let list: str = ""
+    for entry in ctx.entries {
+        if entry.kind == "remote" {
+            list.push(post_card(entry).render())
+        }
+    }
+    "<h1>Remote content</h1><p>Content layer: entries loaded from JSON (local file or http:// URL), schema-validated, cached in <code>.astro-cache/</code> with a TTL. Invalid entries are excluded and reported at startup.</p>${list}"
+}

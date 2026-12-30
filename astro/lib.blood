@@ -1672,37 +1672,106 @@ priv fn ensure_parent(file: str) needs { std.sys.Fs } {
 }
 
 // SSG: prerender every static path to dist/, copy public assets and
-// write the islands loader. Returns the number of pages written.
+// write the islands loader. Incremental: a content-hash manifest
+// (dist/.astro-manifest) records blake3 of every output; unchanged
+// outputs are skipped, not rewritten. Returns pages written.
+pub struct PrerenderReport {
+    pub written: u64 = 0,
+    pub skipped: u64 = 0,
+    pub pages: u64 = 0,
+}
+
+pub fn content_hash(text: str) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text)))
+}
+
+priv fn manifest_read(dist: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let bytes = try { std.sys.Fs.read("${dist}/.astro-manifest")? } catch { _ => return out }
+    let text: str = try { str.from_utf8(bytes)? } catch { _ => return out }
+    for line in text.split("\n") {
+        let space: u64 = try { line.find(" ")? } catch { _ => line.len() }
+        if space < line.len() {
+            out.push((line[space + 1..line.len()].clone(), line[0..space].clone()))
+        }
+    }
+    move out
+}
+
+priv fn manifest_hash(manifest: Vec<(str, str)>, file: str) -> str {
+    for pair in manifest {
+        if pair.0 == file { return pair.1.clone() }
+    }
+    ""
+}
+
 pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    app.prerender_report(dist)?.written
+}
+
+pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     ensure_dir(dist)
-    let count: u64 = 0
+    let old_manifest: Vec<(str, str)> = manifest_read(dist)
+    let new_manifest: Vec<(str, str)> = []
+    let report = PrerenderReport { written: 0, skipped: 0, pages: 0 }
+    let outputs: Vec<(str, str, bool)> = []
     for path in app.static_paths() {
         let resp: Response = app.handle(path)
-        let file: str = "${dist}/${static_file_name(path)}"
-        ensure_parent(file)
-        std.sys.Fs.write_atomic(file, std.bytes.of_str(resp.body))?
-        std.sys.Stdio.write_out("prerendered ${path} -> ${file}\n")?
-        count += 1
+        outputs.push(("${dist}/${static_file_name(path)}", resp.body, true))
+        report.pages += 1
     }
     ensure_dir("${dist}/_astro")
-    std.sys.Fs.write_atomic("${dist}/_astro/islands.js", std.bytes.of_str(islands_loader_js()))?
-    std.sys.Fs.write_atomic("${dist}/_astro/prefetch.js", std.bytes.of_str(prefetch_js()))?
-    std.sys.Fs.write_atomic("${dist}/_astro/server-islands.js", std.bytes.of_str(server_islands_js()))?
-    write_adapter_files(app, dist)?
-    let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => return count }
+    outputs.push(("${dist}/_astro/islands.js", islands_loader_js(), false))
+    outputs.push(("${dist}/_astro/prefetch.js", prefetch_js(), false))
+    outputs.push(("${dist}/_astro/server-islands.js", server_islands_js(), false))
+    outputs.push(("${dist}/404.html", app.handle("/__astro_404__").body, false))
+    outputs.push(("${dist}/_headers", headers_file(), false))
+    outputs.push(("${dist}/sitemap.xml", sitemap_xml(app), false))
+    outputs.push(("${dist}/robots.txt", robots_txt(app), false))
+    outputs.push(("${dist}/rss.xml", rss_xml(app), false))
+    for output in outputs {
+        let file: str = output.0.clone()
+        let hash: str = content_hash(output.1)
+        new_manifest.push((file.clone(), hash.clone()))
+        let exists: bool = try { let _ = std.sys.Fs.lstat(file)?; true } catch { _ => false }
+        if exists && manifest_hash(old_manifest, file) == hash {
+            report.skipped += 1
+            std.sys.Stdio.write_out("skipped (unchanged) ${file}\n")?
+        } else {
+            ensure_parent(file)
+            std.sys.Fs.write_atomic(file, std.bytes.of_str(output.1))?
+            report.written += 1
+            std.sys.Stdio.write_out("prerendered ${file}\n")?
+        }
+    }
+    let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => [] }
     for item in listing {
         match item.kind {
             .File => {
+                let from: str = "${app.static_dir}/${item.name}"
                 let to: str = "${dist}/${item.name}"
-                try {
-                    let _ = std.sys.Fs.copy_file("${app.static_dir}/${item.name}", to)?
+                let src = try { std.sys.Fs.read(from)? } catch { _ => [] }
+                let hash: str = std.enc.hex_str(std.hash.blake3(src))
+                new_manifest.push((to.clone(), hash.clone()))
+                let exists: bool = try { let _ = std.sys.Fs.lstat(to)?; true } catch { _ => false }
+                if exists && manifest_hash(old_manifest, to) == hash {
+                    report.skipped += 1
+                } else {
+                    std.sys.Fs.write_atomic(to, src)?
+                    report.written += 1
                     std.sys.Stdio.write_out("copied ${item.name} -> ${to}\n")?
-                } catch { _ => () }
+                }
             }
             _ => (),
         }
     }
-    count
+    let manifest_text: str = ""
+    for pair in new_manifest {
+        manifest_text.push("${pair.1} ${pair.0}\n")
+    }
+    std.sys.Fs.write_atomic("${dist}/.astro-manifest", std.bytes.of_str(manifest_text))?
+    std.sys.Stdio.write_out("prerender: ${report.written} written, ${report.skipped} skipped (unchanged), ${report.pages} pages\n")?
+    report
 }
 
 // ------------------------------------------------------------------

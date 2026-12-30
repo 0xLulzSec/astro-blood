@@ -5,8 +5,8 @@ namespace example
 
 pub fn register_pages(mut app: astro.App) {
     app.page_file("src/pages/about.blood", example.pages.about.page)
-    app.page_file("src/pages/admin.blood", example.pages.admin.page)
     app.page_file("src/pages/account.blood", example.pages.account.page)
+    app.page_file("src/pages/admin.blood", example.pages.admin.page)
     app.page_file("src/pages/blog/[slug].blood", example.pages.blog.slug.page)
     app.page_file("src/pages/blog/index.blood", example.pages.blog.index.page)
     app.page_file("src/pages/changelog.blood", example.pages.changelog.page)
@@ -14,4 +14,5 @@ pub fn register_pages(mut app: astro.App) {
     app.page_file("src/pages/index.blood", example.pages.index.page)
     app.page_file("src/pages/login.blood", example.pages.login.page)
     app.page_file("src/pages/now.blood", example.pages.now.page)
+    app.page_file("src/pages/remote.blood", example.pages.remote.page)
 }

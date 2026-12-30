@@ -1,6 +1,6 @@
 Package {
     name: "astro"
-    version: "0.6.0"
+    version: "0.7.0"
     ffi: Ffi {
         symbols: ["astro_img_*", "sqlite3_*", "memcpy"]
         common: Link {
