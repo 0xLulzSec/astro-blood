@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["astro", "example", "cli"]
+    members: ["astro", "astro-db", "astro-image", "astro-remote", "example", "cli"]
 }

@@ -28,7 +28,7 @@ test "example site renders home with islands and blog" {
 }
 
 test "example i18n, guestbook action, login session guard" {
-  provide { astro.Sqlite } {
+  provide { std.sys.Host, astro_db.Sqlite, astro_db.DbHook.Sqlite } {
     let app = build_app([])
     let id_home: astro.Response = app.handle("/id")
     assert id_home.status == 200
@@ -50,13 +50,29 @@ test "example i18n, guestbook action, login session guard" {
         [("content-type", "application/json")], "{\"name\":\"ch\",\"message\":\"halo\"}", 1000)
     assert good.status == 200
     assert app.handle("/guestbook").body.contains("ch: halo")
-    // Login sets session; account opens with cookie; logout clears.
+    // Wrong password (and unknown user) rejected, no session cookie.
+    let wrong_pw: astro.Response = app.handle_request("POST", "/_actions/login",
+        [("content-type", "application/json")],
+        "{\"username\":\"demo\",\"password\":\"salah\"}", 1000)
+    assert wrong_pw.status == 422
+    assert wrong_pw.body.contains("Invalid username or password")
+    assert (wrong_pw.header("set-cookie") ?? "").is_empty()
+    let unknown: astro.Response = app.handle_request("POST", "/_actions/login",
+        [("content-type", "application/json")],
+        "{\"username\":\"ch\",\"password\":\"astro-blood\"}", 1000)
+    assert unknown.status == 422
+    assert (unknown.header("set-cookie") ?? "").is_empty()
+    // Login page carries a password field.
+    assert app.handle("/login").body.contains("type=\"password\"")
+    // Login (demo / astro-blood, argon2id-verified) sets session;
+    // account opens with cookie; logout clears.
     let login: astro.Response = app.handle_request("POST", "/_actions/login",
-        [("content-type", "application/x-www-form-urlencoded")], "username=ch", 1000)
+        [("content-type", "application/x-www-form-urlencoded")], "username=demo&password=astro-blood", 1000)
     assert login.status == 303
     assert (login.header("location") ?? "") == "/account?ok=1"
     let cookie: str = login.header("set-cookie") ?? ""
     let token: str = cookie[14..cookie.len()].clone().split(";")[0].clone()
+    assert token.len() == 64
     let account: astro.Response = app.handle_request("GET", "/account",
         [("cookie", "astro_session=${token}")], "", 2000)
     assert account.status == 200
@@ -80,15 +96,22 @@ test "example i18n, guestbook action, login session guard" {
 }
 
 test "example guestbook persists in sqlite across app instances" {
-  provide { astro.Sqlite } {
+  provide { std.sys.Host, astro_db.Sqlite, astro_db.DbHook.Sqlite } {
     let path: str = "/tmp/astro-blood-example-test.db"
     let app = build_app_with([], [], path)
+    assert astro_db.migrate(path, [guestbook_table()])
     assert app.migrate_db()
-    let good: astro.Response = app.handle_request("POST", "/_actions/guestbook",
+    // Manual integration: pending inserts from the outcome are
+    // applied through astro-db by the caller.
+    let outcome: astro.Outcome = app.handle_request_outcome("POST", "/_actions/guestbook",
         [("content-type", "application/json")],
-        "{\"name\":\"persist\",\"message\":\"tetap ada\"}", 1000)
-    assert good.status == 200
-    // Fresh app instance (simulated restart): entry comes from SQLite.
+        "{\"name\":\"persist\",\"message\":\"tetap ada\"}", 1000,
+        astro_db.load_rows(path, [guestbook_table()]))
+    assert outcome.resp.status == 200
+    assert outcome.db_insert.len() == 1
+    assert astro_db.apply_inserts(path, outcome.db_insert.clone())
+    // Fresh app instance (simulated restart): entry comes from SQLite
+    // via the DbHook layer in handle_request.
     let app2 = build_app_with([], [], path)
     let page: astro.Response = app2.handle_request("GET", "/guestbook", [], "", 2000)
     assert page.status == 200
@@ -102,7 +125,7 @@ test "example guestbook persists in sqlite across app instances" {
 }
 
 test "example phase 6: middleware, api, server island, prefetch" {
-  provide { astro.Sqlite } {
+  provide { std.sys.Host, astro_db.Sqlite, astro_db.DbHook.Sqlite } {
     let entry = astro.Entry {
         slug: "hello",
         fields: [("title", "Hello"), ("description", "First"), ("date", "2026-12-30")],

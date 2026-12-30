@@ -1,7 +1,7 @@
 dist/
 .blood/
 example/public/hero.png
-astro/vendor/sqlite3.c
+astro-db/vendor/sqlite3.c
 *.db
 *.db-wal
 *.db-shm

@@ -1,0 +1,13 @@
+Package {
+    name: "astro_remote"
+    version: "1.1.0"
+    ffi: Ffi {}
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

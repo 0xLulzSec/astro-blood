@@ -1,0 +1,73 @@
+namespace astro_remote
+
+test "remote collection json parse, schema, cache ttl and stale fallback" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let schema = astro.Schema { required: ["title", "description", "date"], booleans: [], dates: ["date"] }
+        let parsed: Vec<astro.Entry> = parse_json_collection("[{\"slug\":\"a\",\"title\":\"A\",\"description\":\"d\",\"date\":\"2026-12-30\",\"body\":\"hi **there**\",\"n\":42,\"ok\":true},{\"id\":\"b\",\"title\":\"B\"}]")
+        assert parsed.len() == 2
+        assert parsed[0].kind == "remote"
+        assert parsed[0].body_md == "hi **there**"
+        assert parsed[0].field("n") == "42"
+        assert parsed[1].slug == "b"
+        let wrapped: Vec<astro.Entry> = parse_json_collection("{\"data\":[{\"slug\":\"c\",\"title\":\"C\",\"description\":\"d\",\"date\":\"2026-01-01\"}]}")
+        assert wrapped.len() == 1 && wrapped[0].slug == "c"
+        let checked = validate_remote(schema.clone(), parsed)
+        assert checked.0.len() == 1
+        assert checked.1.len() == 2
+        // file source + cache: first load writes cache, second within
+        // TTL reads cache even after the source file changes
+        let dir: str = ".astro-remote-test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[{\"slug\":\"x\",\"title\":\"X\",\"description\":\"d\",\"date\":\"2026-12-30\"}]"))?
+        let first = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100000)
+        assert first.entries.len() == 1 && !first.from_cache
+        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[]"))?
+        let second = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100100)
+        assert second.from_cache && second.entries.len() == 1
+        // expired TTL + missing source -> stale cache with error note
+        let third = load_remote_collection("${dir}/missing.json", schema, "${dir}/cache", 3600, 200000)
+        assert third.entries.len() == 0
+        assert third.errors.len() > 0
+    }
+}
+
+test "https proxy env parsing for CONNECT tunnel" {
+    // http://user:pass@host:port with Basic auth material
+    match parse_proxy("http://user:pass@proxy.example.com:3128") {
+        .Some(p) => {
+            assert p.host == "proxy.example.com"
+            assert p.port == 3128
+            assert p.auth_b64 == "dXNlcjpwYXNz"
+        }
+        .None => assert false,
+    }
+    // bare host:port, no auth; percent-encoded userinfo is decoded
+    match parse_proxy("proxy.example.com:8080") {
+        .Some(p) => assert p.host == "proxy.example.com" && p.port == 8080 && p.auth_b64.is_empty(),
+        .None => assert false,
+    }
+    match parse_proxy("http://us%40er:p%3Ass@127.0.0.1:3128/") {
+        .Some(p) => assert p.host == "127.0.0.1" && p.auth_b64 == std.enc.base64_str(std.bytes.of_str("us@er:p:ss"), .Standard),
+        .None => assert false,
+    }
+    // default port 80 when omitted
+    match parse_proxy("http://proxy.example.com") {
+        .Some(p) => assert p.port == 80,
+        .None => assert false,
+    }
+    // unsupported / malformed proxy values fail closed (no direct leak)
+    assert parse_proxy("https://proxy.example.com:3128") is .None
+    assert parse_proxy("socks5://proxy.example.com:1080") is .None
+    assert parse_proxy("http://[::1]:3128") is .None
+    assert parse_proxy("http://proxy.example.com:99999") is .None
+    assert parse_proxy("http://") is .None
+    assert parse_proxy("") is .None
+}
+
+test "https client rejects non-https urls" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        assert https_get("http://example.com/x.json") == .None
+        assert https_get("https://") == .None
+        assert http_get("https://example.com/x.json") == .None
+    }
+}

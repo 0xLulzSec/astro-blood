@@ -60,6 +60,7 @@ pub fn build_app_with(entries: Vec<astro.Entry>, env_values: Vec<(str, str)>, db
     app.use(admin_middleware)
     // API routes (JSON endpoints beside pages).
     app.api("GET", "/api/health", api_health)
+    app.api("GET", "/api/slow", api_slow)
     app.api("GET", "/api/posts", api_posts)
     app.api("GET", "/api/guestbook", api_guestbook_list)
     app.api("POST", "/api/guestbook", api_guestbook_create)
@@ -97,18 +98,36 @@ pub fn guestbook_action(input: astro.ActionInput) -> astro.ActionResult {
         return astro.action_error("message", "Message must be at least 3 characters")
     }
     let result: astro.ActionResult = astro.action_ok("Thanks, ${name}!")
-    // Persisted in SQLite when the app has a DB; state_push keeps the
-    // no-DB demo working. The page prefers DB rows when present.
+    // Pending insert: applied to SQLite by the DbHook layer (or
+    // manually from Outcome.db_insert); state_push keeps the no-DB
+    // demo working. The page prefers DB rows when present.
     result.db_insert.push(("guestbook",
         [("name", .Text(name.clone())), ("message", .Text(message.clone()))]))
     result.state_push.push(("guestbook", "${name}: ${message}"))
     result
 }
 
+// Demo account (documented on the login page): username "demo",
+// password "astro-blood". Only the argon2id hash + salt are stored
+// here — hash = astro.hash_password("astro-blood", salt) with
+// 19 MiB / t=2 / p=1 / 32-byte output. A real app stores one
+// random salt + hash per user in its database.
 pub fn login_action(input: astro.ActionInput) -> astro.ActionResult {
     let username: str = input.field("username").trim().clone()
+    let password: str = input.field("password")
     if username.is_empty() {
         return astro.action_error("username", "Username is required")
+    }
+    if password.is_empty() {
+        return astro.action_error("password", "Password is required")
+    }
+    // Verify unconditionally so unknown users cost the same
+    // argon2 work as a wrong password for the demo user.
+    let password_ok: bool = astro.verify_password(password,
+        "astro-blood-demo-salt-v1",
+        "358fa2a26cf58932550cac6b8a3aed30f6c02e145fddb7fe5426171f309bec55")
+    if username != "demo" || !password_ok {
+        return astro.action_error("password", "Invalid username or password")
     }
     let result: astro.ActionResult = astro.action_ok("Welcome, ${username}")
     result.session_set.push(("user", username.clone()))
@@ -126,6 +145,7 @@ pub fn logout_action(input: astro.ActionInput) -> astro.ActionResult {
 pub fn env_schema() -> astro.EnvSchema {
     let schema = astro.EnvSchema.new()
     schema.int("PORT", "4321")
+    schema.int("WORKERS", "8")
     schema.url("SITE_URL", "https://astro-blood.example.com")
     schema.bool("ASTRO_DEV", "false")
     schema.bool("PRERENDER", "false")
@@ -134,8 +154,22 @@ pub fn env_schema() -> astro.EnvSchema {
     move schema
 }
 
+// Worker-pool factory: each server worker builds its own App
+// (stored handler fns cannot cross threads). Sessions/state/db
+// snapshot are shared by astro.serve via SharedState, seeded from
+// the first built app (db_rows below).
+pub layer ExampleApp(move entries: Vec<astro.Entry>, move env_values: Vec<(str, str)>, move db_path: str, move site_url: str, move dev: bool, move db_rows: Vec<(str, astro.Row)>): astro.AppFactory {
+    fn build() -> astro.App {
+        let app = build_app_with(entries.clone(), env_values.clone(), db_path.clone())
+        app.site_url = site_url.clone()
+        app.dev = dev
+        app.set_db_rows(db_rows.clone())
+        move app
+    }
+}
+
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, astro.Image, astro.Sqlite, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, std.os.Libc, astro_db.Sqlite, astro_db.DbHook.Sqlite, astro_image.Image, astro_image.ImageHook.Stb, tls.awslc.Sys, tls.awslc.Live } {
         // Env schema validated at startup: fail fast, never serve
         // with a bad configuration.
         let loaded_env = astro.load_env(env_schema())
@@ -160,7 +194,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         // Content layer: remote/file JSON collection, cached.
         // REMOTE_CONTENT env may point at an https:// or http:// URL or JSON file.
         let remote_source: str = std.sys.Env.var("REMOTE_CONTENT") ?? "example/src/content/remote.json"
-        let remote = astro.load_remote_collection(remote_source, blog_schema(), ".astro-cache", 3600, astro.unix_now_public())
+        let remote = astro_remote.load_remote_collection(remote_source, blog_schema(), ".astro-cache", 3600, astro_remote.unix_now_public())
         for problem in remote.errors {
             std.sys.Stdio.eprintln("remote content: ${problem}")
         }
@@ -169,18 +203,36 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         }
         std.sys.Stdio.eprintln("loaded ${published.len()} entries (${remote.entries.len()} remote, from_cache=${remote.from_cache})")
         let db_path: str = astro.env_value(env_values, "DB_PATH")
-        let app = build_app_with(published, env_values.clone(), db_path)
-        app.site_url = astro.env_value(env_values, "SITE_URL")
+        // astro-db integration: migrate + load the initial row
+        // snapshot explicitly; during serve the DbHook.Sqlite layer
+        // (provided above) reloads rows and applies pending inserts
+        // per request, and ImageHook.Stb serves /_image variants.
+        let db_rows: Vec<(str, astro.Row)> = []
+        if !db_path.is_empty() {
+            let _ = astro_db.migrate(db_path, [guestbook_table()])
+            db_rows = astro_db.load_rows(db_path, [guestbook_table()])
+        }
+        let site_url: str = astro.env_value(env_values, "SITE_URL")
         // Dev toolbar only with ASTRO_DEV=1 (scripts/dev.sh sets it);
         // prerender/production never inject it.
-        app.dev = astro.env_value(env_values, "ASTRO_DEV") == "true"
+        let dev: bool = astro.env_value(env_values, "ASTRO_DEV") == "true"
         if astro.env_value(env_values, "PRERENDER") == "true" {
+            let app = build_app_with(published, env_values.clone(), db_path)
+            app.set_db_rows(db_rows)
+            app.site_url = site_url
+            app.dev = dev
             let dist: str = astro.env_value(env_values, "DIST_DIR")
             let report = app.prerender_report(dist)?
             std.sys.Stdio.eprintln("prerendered ${report.pages} pages to ${dist}/ (${report.written} written, ${report.skipped} skipped)")
         } else {
+            // Concurrent worker pool: each worker builds its own
+            // App via ExampleApp; sessions/state/db snapshot are
+            // shared across workers by astro.serve.
             let port: u16 = (std.num.parse_u64(astro.env_value(env_values, "PORT")) ?? 4321).to_u16()
-            app.serve(port)?
+            let workers: u64 = std.num.parse_u64(astro.env_value(env_values, "WORKERS")) ?? 8
+            provide { ExampleApp(move published, move env_values, move db_path, move site_url, move dev, move db_rows), std.tasks.PoolTasks } {
+                astro.serve(astro.ServeConfig { port, workers })?
+            }
         }
     }
 }
@@ -209,6 +261,23 @@ pub fn admin_middleware(mut ctx: astro.Context) -> Option<astro.Response> {
 
 pub fn api_health(ctx: astro.Context) -> astro.ApiResult {
     astro.api_json(200, "{\"ok\":true,\"framework\":\"astro-blood\",\"request_id\":${astro.json_string(ctx.local("request_id"))}}")
+}
+
+// Deliberately slow endpoint proving the worker pool: a CPU busy
+// loop (stored handlers cannot sleep — no Clock service). Default
+// 8M hash rounds (~1.6 s in a release build); ?n= overrides, capped.
+// A concurrent /api/health must answer immediately on another
+// worker while this runs.
+pub fn api_slow(ctx: astro.Context) -> astro.ApiResult {
+    let rounds: u64 = std.num.parse_u64(ctx.query_get("n") ?? "") ?? 8000000
+    if rounds > 20000000 { rounds = 20000000 }
+    let acc: str = "slow"
+    let i: u64 = 0
+    while i < rounds {
+        acc = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(acc)))
+        i += 1
+    }
+    astro.api_json(200, "{\"ok\":true,\"slow\":true,\"rounds\":${rounds},\"digest\":${astro.json_string(acc[0..8].clone())}}")
 }
 
 pub fn api_posts(ctx: astro.Context) -> astro.ApiResult {

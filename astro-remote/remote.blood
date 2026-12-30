@@ -1,0 +1,648 @@
+namespace astro_remote
+
+// ------------------------------------------------------------------
+// Content layer (remote): collections from JSON — a local file, an
+// http:// URL over a plain socket, or an https:// URL over TLS 1.3
+// (Blood's tls.awslc backend, system roots, SNI + certificate
+// verification) fetched at build/startup time,
+// cached on disk in .astro-cache/ with a TTL. Same astro.Schema validation
+// as markdown collections; entries get kind "remote" and their
+// `body`/`content` field becomes markdown body_md.
+//
+//   let loaded = astro_remote.load_remote_collection(
+//       "https://api.example.com/posts.json", schema, ".astro-cache", 3600, now)
+//   // loaded = (entries, errors, from_cache)
+//
+// JSON shape: an array of flat objects, or {"data": [...]} /
+// {"items": [...]}. slug from "slug" or "id", else remote-<n>.
+// https:// needs the TLS layers provided at the root:
+//   provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live }
+// plus a direct tls.awslc dep (caps [.Fs, .Random], allow_ffi).
+// If HTTPS_PROXY/https_proxy is set (http://[user:pass@]host:port),
+// https_get tunnels through it with HTTP CONNECT (Proxy-Authorization
+// Basic when userinfo is present) and runs TLS over the same socket;
+// NO_PROXY/no_proxy hosts bypass the proxy. A set-but-unusable proxy
+// fails the fetch instead of silently going direct.
+// ------------------------------------------------------------------
+
+pub struct RemoteResult {
+    pub entries: Vec<astro.Entry> = [],
+    pub errors: Vec<str> = [],
+    pub from_cache: bool = false,
+}
+
+priv fn json_skip_ws(text: str, start: u64) -> u64 {
+    let i: u64 = start
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+// Parse a JSON string at i (text[i] == '"'). Returns (value, next_i).
+priv fn json_string_at(text: str, start: u64) -> (str, u64) {
+    let out: str = ""
+    let i: u64 = start + 1
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 { return (out, i + 1) }
+        if b == 92 && i + 1 < text.len() {
+            let n: u8 = text.byte(i + 1)
+            if n == 110 { out.push_byte(10); i += 2; continue }
+            if n == 116 { out.push_byte(9); i += 2; continue }
+            if n == 114 { out.push_byte(13); i += 2; continue }
+            if n == 117 && i + 5 < text.len() {
+                // \uXXXX: keep ASCII, replace the rest (honest subset)
+                let hex: str = text[i + 2..i + 6].clone()
+                let code: u64 = parse_hex(hex)
+                if code > 0 && code < 128 { out.push_byte(code.to_u8()) } else { out.push("?") }
+                i += 6
+                continue
+            }
+            out.push_byte(n)
+            i += 2
+            continue
+        }
+        // copy one UTF-8 char
+        let clen: u64 = astro.md_char_len(b)
+        let end: u64 = if i + clen <= text.len() { i + clen } else { text.len() }
+        out.push(text[i..end].clone())
+        i = end
+    }
+    (out, i)
+}
+
+priv fn parse_hex(hex: str) -> u64 {
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < hex.len() {
+        let b: u8 = hex.byte(i)
+        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else { return 0 }
+        out = out * 16 + digit
+        i += 1
+    }
+    out
+}
+
+// Skip any JSON value at i. Returns index just past it.
+priv fn json_skip_value(text: str, start: u64) -> u64 {
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() { return i }
+    let b: u8 = text.byte(i)
+    if b == 34 { return json_string_at(text, i).1 }
+    if b == 123 || b == 91 {
+        let close: u8 = if b == 123 { 125 } else { 93 }
+        let depth: u64 = 0
+        let j: u64 = i
+        while j < text.len() {
+            let c: u8 = text.byte(j)
+            if c == 34 { j = json_string_at(text, j).1; continue }
+            if c == b { depth += 1 }
+            if c == close {
+                depth -= 1
+                if depth == 0 { return j + 1 }
+            }
+            j += 1
+        }
+        return j
+    }
+    let j: u64 = i
+    while j < text.len() {
+        let c: u8 = text.byte(j)
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 10 || c == 13 || c == 9 { break }
+        j += 1
+    }
+    j
+}
+
+// Scalar JSON value as field text: strings unescaped, numbers/bools
+// verbatim, null -> "", nested object/array -> raw JSON slice.
+priv fn json_scalar(text: str, start: u64) -> (str, u64) {
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() { return ("", i) }
+    if text.byte(i) == 34 { return json_string_at(text, i) }
+    let end: u64 = json_skip_value(text, i)
+    let raw: str = text[i..end].trim().clone()
+    if raw == "null" { return ("", end) }
+    (raw, end)
+}
+
+// Parse one JSON object at i into entry fields. Returns (fields, next).
+priv fn json_object_fields(text: str, start: u64) -> (Vec<(str, str)>, u64) {
+    let fields: Vec<(str, str)> = []
+    let i: u64 = json_skip_ws(text, start)
+    if i >= text.len() || text.byte(i) != 123 { return (move fields, i) }
+    i += 1
+    while i < text.len() {
+        i = json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 125 { return (move fields, i + 1) }
+        if i < text.len() && text.byte(i) == 44 { i += 1; continue }
+        if i >= text.len() || text.byte(i) != 34 { break }
+        let key_parsed = json_string_at(text, i)
+        let key: str = key_parsed.0
+        i = json_skip_ws(text, key_parsed.1)
+        if i < text.len() && text.byte(i) == 58 { i += 1 }
+        let value_parsed = json_scalar(text, i)
+        fields.push((key, value_parsed.0))
+        i = value_parsed.1
+    }
+    (move fields, i)
+}
+
+priv fn entry_from_fields(fields: Vec<(str, str)>, index: u64) -> astro.Entry {
+    let slug: str = ""
+    let body: str = ""
+    for pair in fields {
+        if pair.0 == "slug" || (pair.0 == "id" && slug.is_empty()) { slug = pair.1.clone() }
+        if pair.0 == "body" || pair.0 == "content" { body = pair.1.clone() }
+    }
+    if slug.is_empty() { slug = "remote-${index + 1}" }
+    astro.Entry { slug, fields: fields.clone(), body_md: body, kind: "remote" }
+}
+
+// Parse a JSON collection document into entries (unvalidated).
+// Accepts [ {...}, ... ] or {"data": [...]} / {"items": [...]}.
+pub fn parse_json_collection(text: str) -> Vec<astro.Entry> {
+    let entries: Vec<astro.Entry> = []
+    let i: u64 = json_skip_ws(text, 0)
+    if i < text.len() && text.byte(i) == 123 {
+        // wrapper object: find the data/items array
+        let found: u64 = text.len()
+        for key in ["\"data\"", "\"items\"", "\"results\""] {
+            let at: u64 = try { text.find(key)? } catch { _ => text.len() }
+            if at < found { found = at }
+        }
+        if found >= text.len() { return move entries }
+        let bracket: u64 = try { text[found..text.len()].find("[")? } catch { _ => text.len() }
+        if bracket >= text.len() { return move entries }
+        i = found + bracket
+    }
+    if i >= text.len() || text.byte(i) != 91 { return move entries }
+    i += 1
+    while i < text.len() {
+        i = json_skip_ws(text, i)
+        if i < text.len() && text.byte(i) == 93 { break }
+        if i < text.len() && text.byte(i) == 44 { i += 1; continue }
+        if i < text.len() && text.byte(i) == 123 {
+            let parsed = json_object_fields(text, i)
+            entries.push(entry_from_fields(parsed.0, entries.len()))
+            i = parsed.1
+        } else {
+            i = json_skip_value(text, i)
+        }
+    }
+    move entries
+}
+
+pub fn validate_remote(schema: astro.Schema, parsed: Vec<astro.Entry>) -> (Vec<astro.Entry>, Vec<str>) {
+    let entries: Vec<astro.Entry> = []
+    let errors: Vec<str> = []
+    for entry in parsed {
+        let problems: Vec<str> = astro.validate_entry(schema.clone(), entry.clone())
+        if problems.len() > 0 {
+            for problem in problems { errors.push(problem.clone()) }
+        } else {
+            entries.push(entry.clone())
+        }
+    }
+    (move entries, move errors)
+}
+
+// Cache key: blake3 of the source string.
+pub fn remote_cache_key(source: str) -> str {
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(source)))[0..32].clone()
+}
+
+priv fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return .None }
+    let text: str = try { str.from_utf8(bytes)? } catch { _ => return .None }
+    .Some(text)
+}
+
+priv fn parse_ipv4(host: str) -> Option<u32> {
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4 { return .None }
+    let addr: u32 = 0
+    for part in parts {
+        let n: u64 = std.num.parse_u64(part) ?? 999
+        if n > 255 { return .None }
+        addr = addr * 256 + n.to_u32()
+    }
+    .Some(addr)
+}
+
+priv struct ParsedUrl {
+    pub scheme: str = "http",
+    pub host: str = "",
+    pub authority: str = "",
+    pub port: u64 = 80,
+    pub path: str = "/",
+}
+
+priv fn parse_url(url: str) -> Option<ParsedUrl> {
+    let scheme: str = ""
+    let rest: str = ""
+    let default_port: u64 = 80
+    if url.starts_with("https://") {
+        scheme = "https"; rest = url[8..url.len()].clone(); default_port = 443
+    } else if url.starts_with("http://") {
+        scheme = "http"; rest = url[7..url.len()].clone()
+    } else {
+        return .None
+    }
+    let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+    let authority: str = rest[0..slash].clone()
+    let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    let host: str = authority.clone()
+    let port: u64 = default_port
+    let colon: u64 = try { authority.find(":")? } catch { _ => authority.len() }
+    if colon < authority.len() {
+        host = authority[0..colon].clone()
+        port = std.num.parse_u64(authority[colon + 1..authority.len()].clone()) ?? default_port
+    }
+    if host.is_empty() { return .None }
+    .Some(ParsedUrl { scheme, host, authority, port, path })
+}
+
+priv fn resolve_ipv4(host: str) -> Option<u32> needs { std.sys.Dns } {
+    match parse_ipv4(host) {
+        .Some(ip) => return .Some(ip),
+        .None => (),
+    }
+    let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => return .None }
+    for addr in addrs {
+        match parse_ipv4(addr) {
+            .Some(ip) => return .Some(ip),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn http_request_text(parsed: ParsedUrl) -> str {
+    "GET ${parsed.path} HTTP/1.1\r\nhost: ${parsed.authority}\r\naccept: application/json\r\nuser-agent: astro-blood\r\nconnection: close\r\n\r\n"
+}
+
+priv fn http_response_body(raw: str) -> Option<str> {
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let head: str = raw[0..head_end].clone()
+    if !head.contains(" 200") { return .None }
+    let body: str = raw[head_end + 4..raw.len()].clone()
+    if head.lower().contains("chunked") { return .Some(dechunk(body)) }
+    .Some(body)
+}
+
+// Minimal HTTP/1.1 GET over a plain socket. http:// only.
+pub fn http_get(url: str) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    let parsed: ParsedUrl = match parse_url(url) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if parsed.scheme != "http" { return .None }
+    let ip: u32 = match resolve_ipv4(parsed.host) { .Some(v) => v, .None => return .None }
+    let fd = try { std.os.tcp_connect(ip, parsed.port.to_u16(), .None)? } catch { _ => return .None }
+    let sent: bool = try { std.os.write_all(fd, std.bytes.of_str(http_request_text(parsed)))?; true } catch { _ => false }
+    if !sent { std.os.close_quiet(move fd); return .None }
+    let raw: str = ""
+    while raw.len() < 4194304 {
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        raw.push(chunk.to_str() ?? "")
+    }
+    std.os.close_quiet(move fd)
+    http_response_body(raw)
+}
+
+// ---- HTTPS proxy (CONNECT tunnel) ----
+
+priv struct ProxyConfig {
+    pub host: str = "",
+    pub port: u64 = 80,
+    pub auth_b64: str = "",
+}
+
+priv fn percent_decode(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 37 && i + 2 < text.len() {
+            let code: u64 = parse_hex(text[i + 1..i + 3].clone())
+            if code > 0 && code < 128 {
+                out.push_byte(code.to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    out
+}
+
+// Parse an HTTPS_PROXY value: http://[user:pass@]host[:port][/...]
+// or bare [user:pass@]host[:port]. TLS-to-proxy (https:// proxy URL)
+// and IPv6-literal proxy hosts are not supported (tcp_connect is
+// IPv4) and parse as None.
+priv fn parse_proxy(raw: str) -> Option<ProxyConfig> {
+    let rest: str = raw.trim().clone()
+    if rest.starts_with("http://") {
+        rest = rest[7..rest.len()].clone()
+    } else if rest.contains("://") {
+        return .None
+    }
+    let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+    rest = rest[0..slash].clone()
+    // userinfo ends at the last '@'
+    let auth_b64: str = ""
+    let at: u64 = rest.len()
+    let i: u64 = 0
+    while i < rest.len() {
+        if rest.byte(i) == 64 { at = i }
+        i += 1
+    }
+    if at < rest.len() {
+        let userinfo: str = percent_decode(rest[0..at].clone())
+        if !userinfo.is_empty() {
+            auth_b64 = std.enc.base64_str(std.bytes.of_str(userinfo), .Standard)
+        }
+        rest = rest[at + 1..rest.len()].clone()
+    }
+    if rest.is_empty() || rest.starts_with("[") { return .None }
+    let host: str = rest.clone()
+    let port: u64 = 80
+    let colon: u64 = try { rest.find(":")? } catch { _ => rest.len() }
+    if colon < rest.len() {
+        host = rest[0..colon].clone()
+        port = std.num.parse_u64(rest[colon + 1..rest.len()].clone()) ?? 0
+    }
+    if host.is_empty() || port == 0 || port > 65535 { return .None }
+    .Some(ProxyConfig { host, port, auth_b64 })
+}
+
+priv fn no_proxy_match(host: str) -> bool needs { std.sys.Env } {
+    let raw: str = std.sys.Env.var("NO_PROXY") ?? std.sys.Env.var("no_proxy") ?? ""
+    if raw.is_empty() { return false }
+    let target: str = host.lower()
+    for entry in raw.split(",") {
+        let rule: str = entry.trim().lower()
+        if rule.starts_with(".") { rule = rule[1..rule.len()].clone() }
+        let colon: u64 = try { rule.find(":")? } catch { _ => rule.len() }
+        if colon < rule.len() { rule = rule[0..colon].clone() }
+        if rule == "*" || rule == target || target.ends_with(".${rule}") {
+            return true
+        }
+    }
+    false
+}
+
+// Open a CONNECT tunnel to target_host:target_port through the proxy
+// and return the socket ready for TLS (same fd, like vena-postgres
+// upgrades its plain fd after SSLRequest). None on any failure; the
+// fd is closed then. Extra bytes past the proxy response headers
+// would be lost before TLS starts, so they fail the tunnel instead.
+priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64)
+    -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    let ip: u32 = match resolve_ipv4(proxy.host) { .Some(v) => v, .None => return .None }
+    let fd = try { std.os.tcp_connect(ip, proxy.port.to_u16(), .None)? } catch { _ => return .None }
+    let authority: str = "${target_host}:${target_port}"
+    let request: str = "CONNECT ${authority} HTTP/1.1\r\nhost: ${authority}\r\nproxy-connection: keep-alive\r\n"
+    if !proxy.auth_b64.is_empty() {
+        request.push("proxy-authorization: Basic ${proxy.auth_b64}\r\n")
+    }
+    request.push("\r\n")
+    let sent: bool = try { std.os.write_all(fd, std.bytes.of_str(request))?; true } catch { _ => false }
+    if !sent { std.os.close_quiet(move fd); return .None }
+    let raw: str = ""
+    while raw.len() < 16384 {
+        if raw.contains("\r\n\r\n") { break }
+        let chunk = std.bytes.Bytes.with_capacity(4096)
+        let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        raw.push(chunk.to_str() ?? "")
+    }
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => raw.len() }
+    let head: str = raw[0..head_end].clone()
+    let status_ok: bool = head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    if !status_ok || head_end + 4 != raw.len() {
+        std.os.close_quiet(move fd)
+        return .None
+    }
+    .Some(move fd)
+}
+
+priv fn tls_seed32(seed: str) -> [u8; 32] {
+    let digest: Vec<u8> = []
+    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
+    [
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
+        digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22], digest[23],
+        digest[24], digest[25], digest[26], digest[27], digest[28], digest[29], digest[30], digest[31],
+    ]
+}
+
+// HTTPS GET: TLS 1.3 client (tls.awslc), system trust roots, SNI and
+// certificate verification against the URL host. The root must
+// provide tls.awslc.Sys + tls.awslc.Live. IPv4 after DNS resolution.
+// Honors HTTPS_PROXY/https_proxy (CONNECT tunnel, see parse_proxy)
+// unless the host matches NO_PROXY/no_proxy.
+pub fn https_get(url: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    https_get_with_ca(url, "")
+}
+
+// Same as https_get but trusting a PEM CA file instead of the system
+// roots (private CA / local TLS test server). Verification stays on.
+pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    let parsed: ParsedUrl = match parse_url(url) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    if parsed.scheme != "https" { return .None }
+    let proxy_raw: str = std.sys.Env.var("HTTPS_PROXY") ?? std.sys.Env.var("https_proxy") ?? ""
+    let fd = if !proxy_raw.trim().is_empty() && !no_proxy_match(parsed.host) {
+        let proxy: ProxyConfig = match parse_proxy(proxy_raw) {
+            .Some(p) => p,
+            .None => return .None,
+        }
+        match proxy_connect(proxy, parsed.host, parsed.port) {
+            .Some(tunneled) => tunneled,
+            .None => return .None,
+        }
+    } else {
+        let ip: u32 = match resolve_ipv4(parsed.host) { .Some(v) => v, .None => return .None }
+        match try std.os.tcp_connect(ip, parsed.port.to_u16(), .None) {
+            .Ok(direct) => direct,
+            .Err(_) => return .None,
+        }
+    }
+    let roots: tls.TrustStore = if ca_pem_path.is_empty() {
+        match try tls.TrustStore.system() {
+            .Ok(store) => store,
+            .Err(_) => { std.os.close_quiet(move fd); return .None }
+        }
+    } else {
+        let pem: Vec<u8> = match try std.sys.Fs.read(ca_pem_path) {
+            .Ok(bytes) => bytes,
+            .Err(_) => { std.os.close_quiet(move fd); return .None }
+        }
+        match try tls.TrustStore.from_pem(pem) {
+            .Ok(store) => store,
+            .Err(_) => { std.os.close_quiet(move fd); return .None }
+        }
+    }
+    let server_name = match try tls.ServerName.parse(parsed.host) {
+        .Ok(name) => name,
+        .Err(_) => { std.os.close_quiet(move fd); return .None }
+    }
+    let nb: bool = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { _ => false }
+    if !nb { std.os.close_quiet(move fd); return .None }
+    let cfg = tls.ClientConfig { server_name, roots, alpn: [] }
+    let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
+    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd,
+        tls_seed32("astro-https:${parsed.host}:${now.ns}"), now) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    let stream: tls.io.Stream = {
+        let budget: u64 = 10000
+        loop (cur: tls.io.Handshake = hs, left: u64 = budget) {
+            match try cur.advance() {
+                .Err(_) => return .None,
+                .Ok(.Open { stream: open }) => break open,
+                .Ok(.Waiting { hs: waiting }) => {
+                    if left == 0 { waiting.close(); return .None }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(waiting, left - 1)
+                }
+            }
+        }
+    }
+    // write request
+    let request: Vec<u8> = std.bytes.of_str(http_request_text(parsed))
+    let stream2: tls.io.Stream = {
+        let budget: u64 = 10000
+        loop (cur: tls.io.Stream = stream, left: u64 = budget) {
+            let (next, flow) = cur.write(request)
+            match flow {
+                .Moved { .. } => break next,
+                .Blocked => {
+                    if left == 0 { next.close(); return .None }
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue(next, left - 1)
+                }
+                .Ended => { next.close(); return .None }
+                .Failed { .. } => { next.close(); return .None }
+            }
+        }
+    }
+    // read until close / cap
+    let raw: str = ""
+    let budget: u64 = 30000
+    loop (cur: tls.io.Stream = stream2, left: u64 = budget) {
+        if raw.len() >= 4194304 { cur.close(); break }
+        let plain = std.bytes.Bytes.with_capacity(16384)
+        let (next, flow) = cur.read(mut plain)
+        match flow {
+            .Moved { .. } => {
+                raw.push(plain.to_str() ?? "")
+                continue(next, budget)
+            }
+            .Blocked => {
+                if left == 0 { next.close(); break }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue(next, left - 1)
+            }
+            .Ended => { next.close(); break }
+            .Failed { .. } => { next.close(); break }
+        }
+    }
+    http_response_body(raw)
+}
+
+priv fn dechunk(body: str) -> str {
+    let out: str = ""
+    let rest: str = body.clone()
+    while !rest.is_empty() {
+        let nl: u64 = try { rest.find("\r\n")? } catch { _ => rest.len() }
+        if nl >= rest.len() { break }
+        let size: u64 = parse_hex(rest[0..nl].trim().clone())
+        if size == 0 { break }
+        let start: u64 = nl + 2
+        let end: u64 = if start + size <= rest.len() { start + size } else { rest.len() }
+        out.push(rest[start..end].clone())
+        let next: u64 = end + 2
+        if next >= rest.len() { break }
+        rest = rest[next..rest.len()].clone()
+    }
+    out
+}
+
+// Load a remote/file JSON collection with disk cache.
+// Fresh cache (age < ttl_secs) wins; on fetch failure a stale cache
+// is used and reported in errors. now = unix seconds (0 = no TTL
+// check, always refetch file/http but still write cache).
+pub fn load_remote_collection(source: str, schema: astro.Schema, cache_dir: str, ttl_secs: u64, now: u64)
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    let key: str = remote_cache_key(source)
+    let cache_file: str = "${cache_dir}/${key}.json"
+    let meta_file: str = "${cache_dir}/${key}.meta"
+    if now > 0 && ttl_secs > 0 {
+        match read_text_file(meta_file) {
+            .Some(meta) => {
+                let fetched_at: u64 = std.num.parse_u64(meta.trim()) ?? 0
+                if fetched_at > 0 && now >= fetched_at && now - fetched_at < ttl_secs {
+                    match read_text_file(cache_file) {
+                        .Some(cached) => {
+                            let checked = validate_remote(schema.clone(), parse_json_collection(cached))
+                            return RemoteResult { entries: checked.0, errors: checked.1, from_cache: true }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            .None => (),
+        }
+    }
+    let fetched: Option<str> = if source.starts_with("https://") {
+        https_get(source)
+    } else if source.starts_with("http://") {
+        http_get(source)
+    } else {
+        read_text_file(source)
+    }
+    match fetched {
+        .Some(text) => {
+            astro.ensure_dir(cache_dir)
+            let _ = try { std.sys.Fs.write_atomic(cache_file, std.bytes.of_str(text))? } catch { _ => () }
+            let _ = try { std.sys.Fs.write_atomic(meta_file, std.bytes.of_str("${now}"))? } catch { _ => () }
+            let checked = validate_remote(schema, parse_json_collection(text))
+            RemoteResult { entries: checked.0, errors: checked.1, from_cache: false }
+        }
+        .None => {
+            match read_text_file(cache_file) {
+                .Some(cached) => {
+                    let checked = validate_remote(schema, parse_json_collection(cached))
+                    let errors: Vec<str> = ["fetch failed for ${source}; using stale cache"]
+                    for problem in checked.1 { errors.push(problem.clone()) }
+                    RemoteResult { entries: checked.0, errors, from_cache: true }
+                }
+                .None => RemoteResult { entries: [],
+                    errors: ["cannot load remote collection ${source} (https://, http:// or local JSON file)"],
+                    from_cache: false },
+            }
+        }
+    }
+}
+
+pub fn unix_now_public() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}

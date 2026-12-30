@@ -1,0 +1,236 @@
+namespace astro
+
+// Pure data layer (no FFI, no native code): row/value types, schema
+// builder, and bound-parameter SQL generation. The SQLite driver
+// lives in the separate astro-db package (namespace astro_db);
+// handlers are stored functions and cannot carry the Sqlite service,
+// so the core mediates through data only:
+//   - Context.db_rows: rows loaded for the current request
+//   - ActionResult/ApiResult.db_insert -> Outcome.db_insert:
+//     pending inserts the caller (or the DbHook layer) applies
+//   - App.db_path/db_tables/db_rows: configuration + row snapshot
+//
+// DbHook is the service interface the server loop uses per request.
+// The default DbHook.None layer means "no database installed":
+// load_rows returns nothing and inserts are not persisted (they are
+// still reported in Outcome.db_insert). astro-db provides
+// astro_db.DbHook.Sqlite; a caller may also skip the hook entirely
+// and drive astro_db.migrate/load_rows/apply_inserts itself around
+// App.handle_request_outcome.
+
+pub enum DbValue { Null, Int(i64), Real(f64), Text(str), Bool(bool) }
+
+pub struct Row {
+    pub fields: Vec<(str, DbValue)> = [],
+}
+
+pub fn Row.get(r: Row, name: str) -> Option<DbValue> {
+    for pair in r.fields {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn Row.text(r: Row, name: str) -> str {
+    match r.get(name) {
+        .Some(.Text(v)) => v.clone(),
+        .Some(.Int(v)) => "${v}",
+        _ => "",
+    }
+}
+
+pub fn Row.int(r: Row, name: str) -> i64 {
+    match r.get(name) {
+        .Some(.Int(v)) => v,
+        .Some(.Bool(v)) => if v { 1 } else { 0 },
+        _ => 0,
+    }
+}
+
+pub fn Row.bool(r: Row, name: str) -> bool {
+    match r.get(name) {
+        .Some(.Bool(v)) => v,
+        .Some(.Int(v)) => v != 0,
+        _ => false,
+    }
+}
+
+pub fn Row.set(mut r: Row, name: str, value: DbValue) {
+    let i: u64 = 0
+    while i < r.fields.len() {
+        if r.fields[i].0 == name {
+            r.fields[i] = (name.clone(), value.clone())
+            return
+        }
+        i += 1
+    }
+    r.fields.push((name.clone(), value.clone()))
+}
+
+// ------------------------------------------------------------------
+// Schema builder + migrations
+// ------------------------------------------------------------------
+
+pub struct Column {
+    pub name: str = "",
+    pub kind: str = "text",
+    pub primary: bool = false,
+    pub unique: bool = false,
+    pub nullable: bool = false,
+    pub default_sql: str = "",
+}
+
+pub struct Table {
+    pub name: str = "",
+    pub columns: Vec<Column> = [],
+}
+
+pub fn Table.new(name: str) -> Table {
+    Table { name: name.clone(), columns: [] }
+}
+
+pub fn Table.id(mut t: Table) {
+    t.columns.push(Column { name: "id", kind: "integer", primary: true })
+}
+
+pub fn Table.text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text" })
+}
+
+pub fn Table.integer(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "integer" })
+}
+
+pub fn Table.real(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "real" })
+}
+
+pub fn Table.boolean(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "boolean", default_sql: "false" })
+}
+
+pub fn Table.unique_text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text", unique: true })
+}
+
+pub fn Table.nullable_text(mut t: Table, name: str) {
+    t.columns.push(Column { name: name.clone(), kind: "text", nullable: true })
+}
+
+pub fn Table.timestamps(mut t: Table) {
+    t.columns.push(Column { name: "created_at", kind: "text", default_sql: "''" })
+    t.columns.push(Column { name: "updated_at", kind: "text", default_sql: "''" })
+}
+
+pub fn create_table_sql(t: Table) -> str {
+    let parts: Vec<str> = []
+    for col in t.columns {
+        let def: str = "${col.name} ${col.kind}"
+        if col.primary { def.push(" primary key") }
+        if col.unique { def.push(" unique") }
+        if !col.nullable && !col.primary { def.push(" not null") }
+        if !col.default_sql.is_empty() { def.push(" default ${col.default_sql}") }
+        parts.push(def)
+    }
+    "create table if not exists ${t.name} (${std.text.join(parts, ", ")})"
+}
+
+// ------------------------------------------------------------------
+// Query builder: bound parameters everywhere, never interpolation
+// of values. Identifiers (table/column/op) come from code, not input.
+// ------------------------------------------------------------------
+
+pub struct Query {
+    pub table: str = "",
+    pub wheres: Vec<(str, str, DbValue)> = [],
+    pub order_by: str = "",
+    pub order_desc: bool = false,
+    pub limit: u64 = 0,
+    pub offset: u64 = 0,
+}
+
+pub fn Query.new(table: str) -> Query {
+    Query { table: table.clone() }
+}
+
+pub fn Query.where_eq(mut q: Query, column: str, value: DbValue) {
+    q.wheres.push((column.clone(), "=".clone(), value.clone()))
+}
+
+pub fn Query.where_op(mut q: Query, column: str, op: str, value: DbValue) {
+    q.wheres.push((column.clone(), op.clone(), value.clone()))
+}
+
+pub fn Query.order(mut q: Query, column: str) {
+    q.order_by = column.clone()
+    q.order_desc = false
+}
+
+pub fn Query.order_desc(mut q: Query, column: str) {
+    q.order_by = column.clone()
+    q.order_desc = true
+}
+
+pub fn Query.limit(mut q: Query, n: u64) {
+    q.limit = n
+}
+
+pub fn Query.offset(mut q: Query, n: u64) {
+    q.offset = n
+}
+
+pub fn Query.to_sql(q: Query) -> (str, Vec<DbValue>) {
+    let sql: str = "select * from ${q.table}"
+    let params: Vec<DbValue> = []
+    let first: bool = true
+    for w in q.wheres {
+        sql.push(if first { " where " } else { " and " })
+        first = false
+        sql.push("${w.0} ${w.1} ?")
+        params.push(w.2.clone())
+    }
+    if !q.order_by.is_empty() {
+        sql.push(" order by ${q.order_by}")
+        if q.order_desc { sql.push(" desc") }
+    }
+    if q.limit > 0 {
+        sql.push(" limit ?")
+        params.push(.Int(q.limit.to_i64()))
+    }
+    if q.offset > 0 {
+        sql.push(" offset ?")
+        params.push(.Int(q.offset.to_i64()))
+    }
+    (sql, move params)
+}
+
+pub fn insert_sql(table: str, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>) {
+    let cols: Vec<str> = []
+    let marks: Vec<str> = []
+    let params: Vec<DbValue> = []
+    for pair in fields {
+        cols.push(pair.0.clone())
+        marks.push("?")
+        params.push(pair.1.clone())
+    }
+    ("insert into ${table} (${std.text.join(cols, ", ")}) values (${std.text.join(marks, ", ")})",
+        move params)
+}
+
+// ------------------------------------------------------------------
+// DbHook: per-request database mediation for App.serve /
+// App.handle_request. Pure interface; implementations live outside
+// the core (astro_db.DbHook.Sqlite) so astro stays FFI-free.
+// ------------------------------------------------------------------
+
+pub service DbHook default DbHook.None {
+    fn migrate(path: str, tables: Vec<Table>) -> bool;
+    fn load_rows(path: str, tables: Vec<Table>) -> Vec<(str, Row)>;
+    fn apply_inserts(path: str, inserts: Vec<(str, Vec<(str, DbValue)>)>) -> bool;
+}
+
+pub layer DbHook.None: DbHook {
+    fn migrate(path: str, tables: Vec<Table>) -> bool { false }
+    fn load_rows(path: str, tables: Vec<Table>) -> Vec<(str, Row)> { [] }
+    fn apply_inserts(path: str, inserts: Vec<(str, Vec<(str, DbValue)>)>) -> bool { false }
+}

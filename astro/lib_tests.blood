@@ -79,59 +79,6 @@ test "image component emits srcset to image service" {
     assert !svg.contains("/_image")
 }
 
-priv fn push_u32(mut buf: Vec<u8>, v: u64) {
-    buf.push((v % 256).to_u8()); buf.push(((v / 256) % 256).to_u8())
-    buf.push(((v / 65536) % 256).to_u8()); buf.push(((v / 16777216) % 256).to_u8())
-}
-
-priv fn push_u16(mut buf: Vec<u8>, v: u64) {
-    buf.push((v % 256).to_u8()); buf.push(((v / 256) % 256).to_u8())
-}
-
-priv fn make_bmp(w: u64, h: u64) -> Vec<u8> {
-    let row: u64 = ((w * 3 + 3) / 4) * 4
-    let buf: Vec<u8> = []
-    buf.push(66); buf.push(77)
-    push_u32(mut buf, 54 + row * h)
-    push_u16(mut buf, 0); push_u16(mut buf, 0)
-    push_u32(mut buf, 54); push_u32(mut buf, 40)
-    push_u32(mut buf, w); push_u32(mut buf, h)
-    push_u16(mut buf, 1); push_u16(mut buf, 24)
-    push_u32(mut buf, 0); push_u32(mut buf, row * h)
-    push_u32(mut buf, 2835); push_u32(mut buf, 2835)
-    push_u32(mut buf, 0); push_u32(mut buf, 0)
-    let y: u64 = 0
-    while y < h {
-        let x: u64 = 0
-        while x < w {
-            buf.push((x * 255 / w).to_u8()); buf.push((y * 255 / h).to_u8()); buf.push(128)
-            x += 1
-        }
-        let pad: u64 = row - w * 3
-        let n: u64 = 0
-        while n < pad { buf.push(0); n += 1 }
-        y += 1
-    }
-    buf
-}
-
-test "image service really resizes and transcodes" {
-    provide { Image } {
-        let bmp = make_bmp(96, 54)
-        let meta = image_info(bmp) ?? ImageInfo { width: 0, height: 0, channels: 0 }
-        assert meta.width == 96 && meta.height == 54
-        let small = image_resize_width(bmp, 32, "png", 82) ?? []
-        assert small.len() > 8
-        assert small[0] == 137 && small[1] == 80
-        let small_meta = image_info(small) ?? ImageInfo { width: 0, height: 0, channels: 0 }
-        assert small_meta.width == 32 && small_meta.height == 18
-        let jpg = image_resize_width(bmp, 48, "jpeg", 80) ?? []
-        assert jpg[0] == 255 && jpg[1] == 216
-        assert image_resize_width([1, 2, 3], 32, "png", 82).is_none()
-        assert image_resize_width(bmp, 0, "png", 82).is_none()
-    }
-}
-
 test "rss feed items, pubDate, route" {
     assert rfc822_date("2026-12-30") == "Wed 30 Dec 2026 00:00:00 GMT"
     assert rfc822_date("2024-02-29") == "Thu 29 Feb 2024 00:00:00 GMT"
@@ -253,7 +200,7 @@ test "i18n routing, t fallback, hreflang, localized static paths" {
 }
 
 test "actions: form PRG, JSON validation, session cookie flow" {
-  provide { Sqlite } {
+  provide { std.sys.Host, DbHook.None } {
     let app = App.new()
     app.page("/", i18n_home)
     app.action("echo", echo_action)
@@ -334,51 +281,6 @@ test "markdown full GFM: table task strike footnote nested quote highlight" {
     assert markdown_to_html("em — dash ↩ ok").contains("—")
 }
 
-test "db sqlite CRUD, query builder, injection bound, persistence" {
-  provide { Sqlite } {
-    let path: str = "/tmp/astro-blood-test.db"
-    let table = Table.new("guestbook")
-    table.id()
-    table.text("name")
-    table.text("message")
-    table.integer("likes")
-    let db: Db = db_open(path)
-    assert db.raw != 0
-    assert db_migrate(db, [table.clone()])
-    let _ = db_query(db, "delete from guestbook", [])
-    let id1: i64 = db_insert(db, "guestbook",
-        [("name", .Text("ch")), ("message", .Text("halo")), ("likes", .Int(3))])
-    assert id1 > 0
-    // Injection attempt stored as data, table survives.
-    let evil: str = "x'); drop table guestbook; --"
-    let _ = db_insert(db, "guestbook",
-        [("name", .Text(evil.clone())), ("message", .Text("aman")), ("likes", .Int(0))])
-    assert db_count(db, "guestbook") == 2
-    let found: Option<Row> = db_find(db, "guestbook", id1)
-    match found {
-        .Some(row) => assert row.text("name") == "ch",
-        .None => assert false,
-    }
-    let q = Query.new("guestbook")
-    q.where_op("likes", ">", .Int(1))
-    q.order_desc("id")
-    q.limit(10)
-    let rows: Vec<Row> = db_select(db, q)
-    assert rows.len() == 1
-    assert rows[0].int("likes") == 3
-    let q2 = Query.new("guestbook")
-    q2.where_eq("name", .Text(evil.clone()))
-    assert db_select(db, q2).len() == 1
-    db_close(mut db)
-    // Reopen: rows persisted on disk.
-    let db2: Db = db_open(path)
-    assert db_count(db2, "guestbook") == 2
-    assert db_delete(db2, "guestbook", id1)
-    assert db_count(db2, "guestbook") == 1
-    db_close(mut db2)
-  }
-}
-
 test "env schema validation, defaults, typed access" {
     let schema = EnvSchema.new()
     schema.int("PORT", "4321")
@@ -429,7 +331,7 @@ priv fn api_echo(ctx: Context) -> ApiResult {
 }
 
 test "middleware locals, header locals, short-circuit" {
-  provide { Sqlite } {
+  provide { std.sys.Host, DbHook.None } {
     let app = App.new()
     app.use(mw_locals)
     app.use(mw_wall)
@@ -447,7 +349,7 @@ test "middleware locals, header locals, short-circuit" {
 }
 
 test "api routes json body, locals, 405 allow" {
-  provide { Sqlite } {
+  provide { std.sys.Host, DbHook.None } {
     let app = App.new()
     app.use(mw_locals)
     app.api("POST", "/api/echo", api_echo)
@@ -467,7 +369,7 @@ test "api routes json body, locals, 405 allow" {
 }
 
 test "server island placeholder, fragment endpoint, unknown 404" {
-  provide { Sqlite } {
+  provide { std.sys.Host, DbHook.None } {
     let app = App.new()
     app.use(mw_locals)
     app.page("/", locals_page)
@@ -501,39 +403,10 @@ test "prefetch link, script modes, data-saver guard" {
     assert json_string("a — b").contains("—")
 }
 
-test "remote collection json parse, schema, cache ttl and stale fallback" {
-    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
-        let schema = Schema { required: ["title", "description", "date"], booleans: [], dates: ["date"] }
-        let parsed: Vec<Entry> = parse_json_collection("[{\"slug\":\"a\",\"title\":\"A\",\"description\":\"d\",\"date\":\"2026-12-30\",\"body\":\"hi **there**\",\"n\":42,\"ok\":true},{\"id\":\"b\",\"title\":\"B\"}]")
-        assert parsed.len() == 2
-        assert parsed[0].kind == "remote"
-        assert parsed[0].body_md == "hi **there**"
-        assert parsed[0].field("n") == "42"
-        assert parsed[1].slug == "b"
-        let wrapped: Vec<Entry> = parse_json_collection("{\"data\":[{\"slug\":\"c\",\"title\":\"C\",\"description\":\"d\",\"date\":\"2026-01-01\"}]}")
-        assert wrapped.len() == 1 && wrapped[0].slug == "c"
-        let checked = validate_remote(schema.clone(), parsed)
-        assert checked.0.len() == 1
-        assert checked.1.len() == 2
-        // file source + cache: first load writes cache, second within
-        // TTL reads cache even after the source file changes
-        let dir: str = ".astro-remote-test"
-        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
-        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[{\"slug\":\"x\",\"title\":\"X\",\"description\":\"d\",\"date\":\"2026-12-30\"}]"))?
-        let first = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100000)
-        assert first.entries.len() == 1 && !first.from_cache
-        std.sys.Fs.write_atomic("${dir}/data.json", std.bytes.of_str("[]"))?
-        let second = load_remote_collection("${dir}/data.json", schema.clone(), "${dir}/cache", 3600, 100100)
-        assert second.from_cache && second.entries.len() == 1
-        // expired TTL + missing source -> stale cache with error note
-        let third = load_remote_collection("${dir}/missing.json", schema, "${dir}/cache", 3600, 200000)
-        assert third.entries.len() == 0
-        assert third.errors.len() > 0
-    }
-}
+
 
 test "incremental prerender skips unchanged outputs" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, ImageHook.None } {
         let app = App.new()
         app.static_dir = "/tmp/astro-no-public"
         app.with_layout(layout)
@@ -578,10 +451,292 @@ test "hybrid rendering per-page prerender and ssr modes" {
     assert app.set_page_mode("/", "prerender")
     assert app.route_mode("/") == "prerender"
     assert !app.set_page_mode("/nope", "ssr")
-    // https client rejects non-https / malformed URLs without network
-    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
-        assert https_get("http://example.com/x.json") == .None
-        assert https_get("https://") == .None
-        assert http_get("https://example.com/x.json") == .None
+}
+
+test "image endpoint 501 without handler, variant via hook layer" {
+    provide { std.sys.Host, ImageHook.None } {
+        let app = App.new()
+        app.static_dir = "example/public"
+        let resp: Response = image_endpoint(app, "/_image?src=/hero.png&w=320")
+        assert resp.status == 501
+        assert resp.body.contains("astro-image")
     }
+}
+
+test "db outcome pending inserts and row snapshot, no hook" {
+  provide { std.sys.Host } {
+    let app = App.new()
+    app.with_db("unused.db", [])
+    app.action("echo", echo_action)
+    app.page("/", i18n_home)
+    // Rows supplied by the caller reach handlers via db_rows.
+    let row = Row { fields: [("name", .Text("ch"))] }
+    app.set_db_rows([("guestbook", row.clone())])
+    assert app.db_rows.len() == 1
+    let outcome: Outcome = app.handle_request_outcome("POST", "/_actions/echo",
+        [("content-type", "application/json")], "{\"name\": \"ch\"}", 1000, app.db_rows.clone())
+    assert outcome.resp.status == 200
+    // echo_action asks for no insert; pending list is present + empty.
+    assert outcome.db_insert.is_empty()
+    // Pure SQL generation stays in core.
+    let table = Table.new("guestbook")
+    table.id()
+    table.text("name")
+    assert create_table_sql(table).contains("create table if not exists guestbook")
+    let built = insert_sql("guestbook", [("name", .Text("ch"))])
+    assert built.0 == "insert into guestbook (name) values (?)"
+    assert built.1.len() == 1
+  }
+}
+
+test "markdown setext headings, reference links, autolinks, bare urls" {
+    let html: str = markdown_to_html("Judul Setext\n===\n\nSub Judul\n---\n\npara\n\n---\n")
+    assert html.contains("<h1 id=\"judul-setext\">")
+    assert html.contains("<h2 id=\"sub-judul\">")
+    assert html.contains("<p>para</p>")
+    assert html.contains("<hr>")
+    let refs: str = markdown_to_html("[situs][id] dan [ID][] dan [id] dan ![logo][img] dan [hilang][nope]\n\n[id]: https://example.com \"Contoh\"\n[img]: /logo.png")
+    assert refs.contains("<a href=\"https://example.com\" title=\"Contoh\">situs</a>")
+    assert refs.contains(">ID</a>")
+    assert refs.contains(">id</a>")
+    assert refs.contains("<img src=\"/logo.png\" alt=\"logo\"")
+    assert refs.contains("[hilang][nope]")
+    assert !refs.contains("[id]:")
+    let auto: str = markdown_to_html("Lihat <https://example.com/a?b=1> atau https://example.com/path. Dan www.example.com/x, selesai (https://example.com/y).")
+    assert auto.contains("<a href=\"https://example.com/a?b=1\">https://example.com/a?b=1</a>")
+    assert auto.contains(">https://example.com/path</a>.")
+    assert auto.contains("<a href=\"https://www.example.com/x\">www.example.com/x</a>,")
+    assert auto.contains("(<a href=\"https://example.com/y\">https://example.com/y</a>).")
+    let code: str = markdown_to_html("`https://example.com` dan <bukan@link>")
+    assert code.contains("<code>https://example.com</code>")
+    assert !code.contains("<a href=\"https://example.com\">")
+    let fenced: str = markdown_to_html("```\n[x]: /no\n```\n\n[x][x]")
+    assert fenced.contains("[x][x]")
+    let evil: str = markdown_to_html("[x][j]\n\n[j]: javascript:alert(1)")
+    assert !evil.contains("javascript:")
+}
+
+priv fn card_component(props: MdxProps) -> str {
+    "<section class=\"card\" data-kind=\"${esc(props.attr("kind"))}\" data-count=\"${esc(props.attr("count"))}\" data-featured=\"${props.has("featured")}\"><h3>${esc(props.attr("title"))}</h3>${props.children_html}</section>"
+}
+
+priv fn badge_component(props: MdxProps) -> str {
+    "<em class=\"my-badge\">${esc(props.children_md.trim())}</em>"
+}
+
+priv fn card_page(ctx: Context) -> str {
+    ctx.render_mdx("<Card title=\"Dari ctx\">isi</Card>")
+}
+
+test "mdx register_component renders user components, unknown escaped" {
+    let app = App.new()
+    app.register_component("Card", card_component)
+    let html: str = app.render_mdx("# Hi\n\n<Card title=\"Halo\" kind='info' count={3} featured>Isi **tebal** <Badge>baru</Badge></Card>\n\n<Nope>x</Nope>")
+    assert html.contains("<section class=\"card\" data-kind=\"info\" data-count=\"3\" data-featured=\"true\">")
+    assert html.contains("<h3>Halo</h3>")
+    assert html.contains("<strong>tebal</strong>")
+    assert html.contains("<span class=\"badge\">baru</span>")
+    assert html.contains("&lt;Nope")
+    // Entry rendering and page ctx both see the registry.
+    let entry: Entry = parse_entry("x", "---\ntitle: X\n---\n<Card title=\"Entri\">isi</Card>")
+    entry.kind = "mdx"
+    assert app.render_entry(entry).contains("<h3>Entri</h3>")
+    app.page("/", card_page)
+    assert app.handle("/").body.contains("<h3>Dari ctx</h3>")
+    // A registered name wins over the built-in of the same name.
+    app.register_component("Badge", badge_component)
+    assert app.render_mdx("<Badge>baru</Badge>").contains("<em class=\"my-badge\">baru</em>")
+    // Without registration the same tag stays escaped.
+    assert mdx_to_html("<Card title=\"Halo\">isi</Card>").contains("&lt;Card")
+}
+
+priv fn hero_page(ctx: Context) -> str {
+    image("/hero.png", "Hero", [320, 640]).render()
+}
+
+priv fn variant_hook(req: ImageVariantRequest, original: Vec<u8>) -> Option<Vec<u8>> {
+    .Some(std.bytes.of_str("variant-${req.width}-${original.len()}"))
+}
+
+test "static adapter pre-generates image variants and manifest" {
+    let requests: Vec<ImageVariantRequest> = image_variant_requests(image("/hero.png", "Hero", [320, 640]).render())
+    assert requests.len() == 2
+    assert requests[0].out_name == "hero-320.png"
+    assert requests[0].url == "/_image/hero-320.png"
+    assert static_image_variant_name("/img/foto saya.jpg", 480, "") == "foto-saya-480.jpg"
+    let rewritten: str = rewrite_image_variant_urls(image("/hero.png", "Hero", [320]).render(), requests)
+    assert rewritten.contains("/_image/hero-320.png 320w")
+    assert !rewritten.contains("/_image?src")
+    provide { std.sys.Host, ImageHook.None } {
+        let public_dir: str = ".astro-img-test-public"
+        let dist: str = ".astro-img-test-dist"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG-ORIGINAL-BYTES"))?
+        let app = App.new()
+        app.static_dir = public_dir.clone()
+        app.page("/", hero_page)
+        // No hook: original copied to each variant, manifest says so.
+        let first = app.prerender_report(dist)?
+        assert first.image_variants == 2
+        assert first.image_generated == 0
+        let copied: str = str.from_utf8(std.sys.Fs.read("${dist}/_image/hero-320.png")?) ?? ""
+        assert copied == "PNG-ORIGINAL-BYTES"
+        let manifest: str = str.from_utf8(std.sys.Fs.read("${dist}/_image/manifest.json")?) ?? ""
+        assert manifest.contains("\"path\": \"/_image/hero-640.png\"")
+        assert manifest.contains("\"status\": \"copied\"")
+        let index: str = str.from_utf8(std.sys.Fs.read("${dist}/index.html")?) ?? ""
+        assert index.contains("/_image/hero-320.png 320w")
+        assert !index.contains("/_image?src")
+        // With a hook: hook bytes land in the variant files.
+        app.with_image_variant_hook(variant_hook)
+        let second = app.prerender_report(dist)?
+        assert second.image_variants == 2
+        assert second.image_generated == 2
+        let generated: str = str.from_utf8(std.sys.Fs.read("${dist}/_image/hero-320.png")?) ?? ""
+        assert generated == "variant-320-18"
+        let manifest2: str = str.from_utf8(std.sys.Fs.read("${dist}/_image/manifest.json")?) ?? ""
+        assert manifest2.contains("\"status\": \"generated\"")
+        // Incremental: unchanged variants + manifest are skipped.
+        let third = app.prerender_report(dist)?
+        assert third.written == 0
+    }
+}
+
+priv fn who_page(ctx: Context) -> str {
+    "<h1>who:${esc(ctx.session_get("user"))}</h1>"
+}
+
+// Stored handlers cannot hold services (no Clock/sleep), so a
+// slow handler is a CPU busy loop: ~2 s of hashing in a dev build.
+priv fn slow_action(input: ActionInput) -> ActionResult {
+    let acc: str = "slow"
+    let i: u64 = 0
+    while i < 400000 {
+        acc = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(acc)))
+        i += 1
+    }
+    action_ok("slow done ${acc[0..8]}")
+}
+
+priv fn build_echo_app() -> App {
+    let app = App.new()
+    app.page("/", who_page)
+    app.action("echo", echo_action)
+    app.action("slow", slow_action)
+    move app
+}
+
+test "session token is 32-byte CSPRNG hex, unique per login" {
+  provide { std.sys.Host, DbHook.None } {
+    let app = build_echo_app()
+    let first: Response = app.handle_request("POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"), ("referer", "/")],
+        "name=demo", 1000)
+    let second: Response = app.handle_request("POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"), ("referer", "/")],
+        "name=demo", 1000)
+    let cookie1: str = first.header("set-cookie") ?? ""
+    let cookie2: str = second.header("set-cookie") ?? ""
+    let token1: str = cookie1[14..cookie1.len()].clone().split(";")[0].clone()
+    let token2: str = cookie2[14..cookie2.len()].clone().split(";")[0].clone()
+    // 32 random bytes hex-encoded; same user + same second, still
+    // different tokens (the old counter+time hash would collide
+    // across workers/restarts).
+    assert token1.len() == 64
+    assert token2.len() == 64
+    assert token1 != token2
+    let i: u64 = 0
+    while i < token1.len() {
+        let b: u8 = token1.byte(i)
+        assert (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        i += 1
+    }
+    assert app.sessions.len() == 2
+    assert new_session_token().len() == 64
+    assert new_session_token() != new_session_token()
+  }
+}
+
+test "password hash argon2id verify accepts correct rejects wrong" {
+    let hash: str = hash_password("astro-blood", "test-salt-1234")
+    assert hash.len() == 64
+    assert hash != "astro-blood"
+    assert verify_password("astro-blood", "test-salt-1234", hash)
+    assert !verify_password("wrong-password", "test-salt-1234", hash)
+    assert !verify_password("astro-blood", "other-salt-9999", hash)
+    assert !verify_password("astro-blood", "test-salt-1234", "")
+}
+
+test "keep-alive request splitting and close rules" {
+    let raw: str = "POST /_actions/login HTTP/1.1\r\nHost: x\r\ncontent-length: 4\r\n\r\nbodyGET / HTTP/1.1\r\n\r\n"
+    let first = split_request(raw) ?? (ParsedRequest {}, "")
+    assert first.0.method == "POST"
+    assert first.0.path == "/_actions/login"
+    assert first.0.body == "body"
+    assert first.1.starts_with("GET /")
+    let second = split_request(first.1) ?? (ParsedRequest {}, "x")
+    assert second.0.method == "GET"
+    assert second.1.is_empty()
+    assert split_request("GET / HTTP/1.1\r\n") is .None
+    assert split_request("POST / HTTP/1.1\r\ncontent-length: 9\r\n\r\nshort") is .None
+    assert !wants_close(second.0)
+    let close_req = split_request("GET / HTTP/1.1\r\nconnection: close\r\n\r\n") ?? (ParsedRequest {}, "")
+    assert wants_close(close_req.0)
+    let old_req = split_request("GET / HTTP/1.0\r\n\r\n") ?? (ParsedRequest {}, "")
+    assert wants_close(old_req.0)
+    let old_ka = split_request("GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n") ?? (ParsedRequest {}, "")
+    assert !wants_close(old_ka.0)
+}
+
+test "shared state merges concurrent worker outcomes" {
+  provide { std.sys.Host, DbHook.None, std.tasks.PoolTasks } {
+    let shared = shared_state_open()
+    // Two workers, each with its own App, one shared store.
+    let worker_a = build_echo_app()
+    let worker_b = build_echo_app()
+    let login_a: Response = handle_shared(mut worker_a, shared,
+        "POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"), ("referer", "/")],
+        "name=alice", 1000)
+    let login_b: Response = handle_shared(mut worker_b, shared,
+        "POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"), ("referer", "/")],
+        "name=bob", 1000)
+    let cookie_a: str = login_a.header("set-cookie") ?? ""
+    let token_a: str = cookie_a[14..cookie_a.len()].clone().split(";")[0].clone()
+    // Neither login overwrote the other; state appends merged.
+    let counts: (u64, u64, u64) = std.sync.Shared.with_mutex(shared, { mut store =>
+        (store.sessions.len(), store.state.len(), store.request_counter)
+    })
+    assert counts.0 == 2
+    assert counts.1 == 2
+    assert counts.2 == 2
+    // Session created on worker A is honoured on worker B.
+    let page: Response = handle_shared(mut worker_b, shared, "GET", "/",
+        [("cookie", "astro_session=${token_a}")], "", 2000)
+    assert page.body.contains("who:alice")
+    // A slow handler on one worker does not block another worker:
+    // the shared lock is only held for snapshot/merge, not the run.
+    scope {
+        let slow = fork {
+            let slow_shared = shared.share()
+            let slow_app = build_echo_app()
+            let resp: Response = handle_shared(mut slow_app, slow_shared,
+                "POST", "/_actions/slow",
+                [("content-type", "application/json")], "{}", 3000)
+            std.sync.Shared.release_mutex(move slow_shared)
+            resp.status
+        }
+        std.time.sleep(std.time.Duration { ns: 100000000 })
+        let started: i64 = std.sys.Clock.wall().ns
+        let fast: Response = handle_shared(mut worker_a, shared, "GET", "/",
+            [("cookie", "astro_session=${token_a}")], "", 3000)
+        let elapsed_ms: u64 = ((std.sys.Clock.wall().ns - started) / 1000000).to_u64()
+        assert fast.status == 200
+        assert fast.body.contains("who:alice")
+        assert elapsed_ms < 400
+        assert slow.join_ok() == 200
+    }
+    std.sync.Shared.release_mutex(move shared)
+  }
 }

@@ -1,0 +1,251 @@
+namespace astro_db
+
+// Astro DB-like driver: real SQLite (vendored public-domain
+// amalgamation in astro-db/vendor, compiled into the binary) over
+// the pure schema/query types from the astro core (astro.Table,
+// astro.Row, astro.DbValue, astro.Query). Fetch the amalgamation
+// once with scripts/fetch-sqlite.sh (sqlite3.c is not committed).
+//
+// Two integration styles, both with `provide { astro_db.Sqlite }`
+// at the root (main/tests):
+//   1. Hook: also provide astro_db.DbHook.Sqlite and the astro
+//      server loop migrates/loads/applies inserts per request.
+//   2. Manual: call migrate/load_rows/apply_inserts here around
+//      astro.App.handle_request_outcome (pending inserts arrive in
+//      Outcome.db_insert, rows go back via App.set_db_rows).
+// Direct driver use: db_open/db_migrate/db_query/db_insert/...
+
+pub shareable extern service Sqlite {
+    fn open(@ptr path: [u8], mut db: u64) -> i32 = "sqlite3_open"
+    fn exec(db: u64, @ptr sql: [u8], cb: u64, arg: u64, mut errmsg: u64) -> i32 = "sqlite3_exec"
+    fn prepare(db: u64, @ptr sql: [u8], nbyte: i32, mut stmt: u64, mut tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn bind_text(stmt: u64, idx: i32, @ptr text: [u8], n: i32, destructor: u64) -> i32 = "sqlite3_bind_text"
+    fn bind_int64(stmt: u64, idx: i32, value: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_double(stmt: u64, idx: i32, value: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "sqlite3_bind_null"
+    fn step(stmt: u64) -> i32 = "sqlite3_step"
+    fn column_count(stmt: u64) -> i32 = "sqlite3_column_count"
+    fn column_name(stmt: u64, idx: i32) -> u64 = "sqlite3_column_name"
+    fn column_type(stmt: u64, idx: i32) -> i32 = "sqlite3_column_type"
+    fn column_int64(stmt: u64, idx: i32) -> i64 = "sqlite3_column_int64"
+    fn column_double(stmt: u64, idx: i32) -> f64 = "sqlite3_column_double"
+    fn column_text(stmt: u64, idx: i32) -> u64 = "sqlite3_column_text"
+    fn column_bytes(stmt: u64, idx: i32) -> i32 = "sqlite3_column_bytes"
+    fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
+    fn close(db: u64) -> i32 = "sqlite3_close"
+    fn last_rowid(db: u64) -> i64 = "sqlite3_last_insert_rowid"
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+// ------------------------------------------------------------------
+// Driver. A Db is a raw sqlite3 handle; open/close explicitly.
+// ------------------------------------------------------------------
+
+pub struct Db {
+    pub raw: u64 = 0,
+}
+
+priv fn db_cbytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str(text)
+    out.push(0)
+    out
+}
+
+priv fn db_read_cstr(ptr: u64, len: u64) -> str needs { Sqlite } {
+    if ptr == 0 || len == 0 { return "" }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        buf.push(0)
+        i += 1
+    }
+    let _ = Sqlite.memcpy(mut buf, ptr, len)
+    std.bytes.to_str(buf) ?? ""
+}
+
+priv fn db_read_name(ptr: u64) -> str needs { Sqlite } {
+    if ptr == 0 { return "" }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < 256 {
+        buf.push(0)
+        i += 1
+    }
+    let _ = Sqlite.memcpy(mut buf, ptr, 256)
+    let out: str = ""
+    let j: u64 = 0
+    while j < 256 && buf[j] != 0 {
+        out.push(std.bytes.to_str(buf[j..j + 1]) ?? "")
+        j += 1
+    }
+    out
+}
+
+pub fn db_open(path: str) -> Db needs { Sqlite } {
+    let raw: u64 = 0
+    let path_bytes: Vec<u8> = db_cbytes(path)
+    let rc: i32 = Sqlite.open(path_bytes, mut raw)
+    if rc != 0 || raw == 0 {
+        return Db { raw: 0 }
+    }
+    let errmsg: u64 = 0
+    let pragmas: Vec<u8> = db_cbytes("pragma journal_mode=WAL; pragma foreign_keys=on; pragma busy_timeout=5000;")
+    let _ = Sqlite.exec(raw, pragmas, 0, 0, mut errmsg)
+    Db { raw }
+}
+
+pub fn db_close(mut db: Db) needs { Sqlite } {
+    if db.raw != 0 {
+        let _ = Sqlite.close(db.raw)
+        db.raw = 0
+    }
+}
+
+pub fn db_exec(db: Db, sql: str) -> bool needs { Sqlite } {
+    if db.raw == 0 { return false }
+    let errmsg: u64 = 0
+    let bytes: Vec<u8> = db_cbytes(sql)
+    Sqlite.exec(db.raw, bytes, 0, 0, mut errmsg) == 0
+}
+
+// Migration: create tables if missing (idempotent), record applied
+// table names in astro_migrations.
+pub fn db_migrate(db: Db, tables: Vec<astro.Table>) -> bool needs { Sqlite } {
+    let ok: bool = db_exec(db,
+        "create table if not exists astro_migrations (name text primary key, applied_at text not null default '')")
+    for table in tables {
+        if !db_exec(db, astro.create_table_sql(table)) { ok = false }
+        let built = astro.insert_sql("astro_migrations", [("name", .Text("create_${table.name}"))])
+        let _ = db_query(db, "insert or ignore into astro_migrations (name) values (?)",
+            [.Text("create_${table.name}")])
+        let _ = built
+    }
+    ok
+}
+
+priv fn db_bind(stmt: u64, params: Vec<astro.DbValue>) needs { Sqlite } {
+    let i: u64 = 0
+    while i < params.len() {
+        let idx: i32 = (i + 1).to_i32()
+        match params[i] {
+            .Null => { let _ = Sqlite.bind_null(stmt, idx) },
+            .Int(v) => { let _ = Sqlite.bind_int64(stmt, idx, v) },
+            .Real(v) => { let _ = Sqlite.bind_double(stmt, idx, v) },
+            .Bool(v) => { let _ = Sqlite.bind_int64(stmt, idx, if v { 1 } else { 0 }) },
+            .Text(v) => {
+                let bytes: Vec<u8> = db_cbytes(v)
+                let _ = Sqlite.bind_text(stmt, idx, bytes, v.len().to_i32(), 18446744073709551615)
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn db_query(db: Db, sql: str, params: Vec<astro.DbValue>) -> Vec<astro.Row> needs { Sqlite } {
+    let out: Vec<astro.Row> = []
+    if db.raw == 0 { return out }
+    let stmt: u64 = 0
+    let tail: u64 = 0
+    let sql_bytes: Vec<u8> = db_cbytes(sql)
+    if Sqlite.prepare(db.raw, sql_bytes, -1, mut stmt, mut tail) != 0 {
+        return out
+    }
+    db_bind(stmt, params)
+    while Sqlite.step(stmt) == 100 {
+        let row = astro.Row { fields: [] }
+        let cols: i32 = Sqlite.column_count(stmt)
+        let c: i32 = 0
+        while c < cols {
+            let name: str = db_read_name(Sqlite.column_name(stmt, c))
+            let kind: i32 = Sqlite.column_type(stmt, c)
+            let value: astro.DbValue = match kind {
+                1 => .Int(Sqlite.column_int64(stmt, c)),
+                2 => .Real(Sqlite.column_double(stmt, c)),
+                3 => .Text(db_read_cstr(Sqlite.column_text(stmt, c),
+                    Sqlite.column_bytes(stmt, c).to_u64())),
+                _ => .Null,
+            }
+            row.set(name, value)
+            c += 1
+        }
+        out.push(row)
+    }
+    let _ = Sqlite.finalize(stmt)
+    out
+}
+
+pub fn db_insert(db: Db, table: str, fields: Vec<(str, astro.DbValue)>) -> i64 needs { Sqlite } {
+    let built = astro.insert_sql(table, fields)
+    let _ = db_query(db, built.0, built.1)
+    let rows: Vec<astro.Row> = db_query(db, "select last_insert_rowid() as id", [])
+    if rows.is_empty() { 0 } else { rows[0].int("id") }
+}
+
+pub fn db_select(db: Db, q: astro.Query) -> Vec<astro.Row> needs { Sqlite } {
+    let built = q.to_sql()
+    db_query(db, built.0, built.1)
+}
+
+pub fn db_all(db: Db, table: str) -> Vec<astro.Row> needs { Sqlite } {
+    db_query(db, "select * from ${table} order by id", [])
+}
+
+pub fn db_find(db: Db, table: str, id: i64) -> Option<astro.Row> needs { Sqlite } {
+    let rows: Vec<astro.Row> = db_query(db, "select * from ${table} where id = ?", [.Int(id)])
+    if rows.is_empty() { .None } else { .Some(rows[0].clone()) }
+}
+
+pub fn db_delete(db: Db, table: str, id: i64) -> bool needs { Sqlite } {
+    let existed: bool = db_find(db, table, id) is .Some(_)
+    let _ = db_query(db, "delete from ${table} where id = ?", [.Int(id)])
+    existed
+}
+
+pub fn db_count(db: Db, table: str) -> u64 needs { Sqlite } {
+    let rows: Vec<astro.Row> = db_query(db, "select count(*) as n from ${table}", [])
+    if rows.is_empty() { 0 } else { rows[0].int("n").to_u64() }
+}
+
+
+// ------------------------------------------------------------------
+// App-level helpers (manual integration + DbHook implementation).
+// ------------------------------------------------------------------
+
+pub fn migrate(path: str, tables: Vec<astro.Table>) -> bool needs { Sqlite } {
+    if path.is_empty() { return true }
+    let db: Db = db_open(path)
+    let ok: bool = db_migrate(db, tables)
+    db_close(mut db)
+    ok
+}
+
+pub fn load_rows(path: str, tables: Vec<astro.Table>) -> Vec<(str, astro.Row)> needs { Sqlite } {
+    let out: Vec<(str, astro.Row)> = []
+    if path.is_empty() { return out }
+    let db: Db = db_open(path)
+    for table in tables {
+        for row in db_all(db, table.name) {
+            out.push((table.name.clone(), row.clone()))
+        }
+    }
+    db_close(mut db)
+    move out
+}
+
+pub fn apply_inserts(path: str, inserts: Vec<(str, Vec<(str, astro.DbValue)>)>) -> bool needs { Sqlite } {
+    if path.is_empty() || inserts.is_empty() { return false }
+    let db: Db = db_open(path)
+    for ins in inserts {
+        let _ = db_insert(db, ins.0, ins.1.clone())
+    }
+    db_close(mut db)
+    true
+}
+
+// Server-loop hook: provide alongside astro_db.Sqlite at the root,
+// e.g. provide { astro_db.Sqlite, astro_db.DbHook.Sqlite }.
+pub layer DbHook.Sqlite: astro.DbHook needs { Sqlite } {
+    fn migrate(path: str, tables: Vec<astro.Table>) -> bool { migrate(path, tables) }
+    fn load_rows(path: str, tables: Vec<astro.Table>) -> Vec<(str, astro.Row)> { load_rows(path, tables) }
+    fn apply_inserts(path: str, inserts: Vec<(str, Vec<(str, astro.DbValue)>)>) -> bool { apply_inserts(path, inserts) }
+}

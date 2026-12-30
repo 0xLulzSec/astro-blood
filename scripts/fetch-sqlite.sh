@@ -1,10 +1,10 @@
 #!/bin/sh
-# Fetch the vendored SQLite amalgamation (public domain) used by astro DB.
+# Fetch the vendored SQLite amalgamation (public domain) used by astro-db.
 # The 8.9 MB sqlite3.c is not committed; this script downloads the official
 # amalgamation and verifies it against the pinned checksum.
 set -eu
 cd "$(dirname "$0")/.."
-DEST="astro/vendor"
+DEST="astro-db/vendor"
 EXPECTED="e3f5d6901e7492af4a1fc8c4d745cae84c264942524c3fbfc02b82a5ca8818c8"
 if [ -f "$DEST/sqlite3.c" ] && echo "$EXPECTED  $DEST/sqlite3.c" | sha256sum -c - >/dev/null 2>&1; then
   echo "sqlite3.c already present and verified."

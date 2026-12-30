@@ -1,0 +1,67 @@
+namespace astro_db
+
+test "db sqlite CRUD, query builder, injection bound, persistence" {
+  provide { Sqlite } {
+    let path: str = "/tmp/astro-blood-test.db"
+    let table = astro.Table.new("guestbook")
+    table.id()
+    table.text("name")
+    table.text("message")
+    table.integer("likes")
+    let db: Db = db_open(path)
+    assert db.raw != 0
+    assert db_migrate(db, [table.clone()])
+    let _ = db_query(db, "delete from guestbook", [])
+    let id1: i64 = db_insert(db, "guestbook",
+        [("name", .Text("ch")), ("message", .Text("halo")), ("likes", .Int(3))])
+    assert id1 > 0
+    // Injection attempt stored as data, table survives.
+    let evil: str = "x'); drop table guestbook; --"
+    let _ = db_insert(db, "guestbook",
+        [("name", .Text(evil.clone())), ("message", .Text("aman")), ("likes", .Int(0))])
+    assert db_count(db, "guestbook") == 2
+    let found: Option<astro.Row> = db_find(db, "guestbook", id1)
+    match found {
+        .Some(row) => assert row.text("name") == "ch",
+        .None => assert false,
+    }
+    let q = astro.Query.new("guestbook")
+    q.where_op("likes", ">", .Int(1))
+    q.order_desc("id")
+    q.limit(10)
+    let rows: Vec<astro.Row> = db_select(db, q)
+    assert rows.len() == 1
+    assert rows[0].int("likes") == 3
+    let q2 = astro.Query.new("guestbook")
+    q2.where_eq("name", .Text(evil.clone()))
+    assert db_select(db, q2).len() == 1
+    db_close(mut db)
+    // Reopen: rows persisted on disk.
+    let db2: Db = db_open(path)
+    assert db_count(db2, "guestbook") == 2
+    assert db_delete(db2, "guestbook", id1)
+    assert db_count(db2, "guestbook") == 1
+    db_close(mut db2)
+  }
+}
+
+test "db hook layer migrate load apply roundtrip" {
+    provide { Sqlite, DbHook.Sqlite } {
+        let path: str = "/tmp/astro-blood-hook-test.db"
+        let table = astro.Table.new("guestbook")
+        table.id()
+        table.text("name")
+        assert astro.DbHook.migrate(path, [table.clone()])
+        let db: Db = db_open(path)
+        let _ = db_query(db, "delete from guestbook", [])
+        db_close(mut db)
+        assert astro.DbHook.apply_inserts(path,
+            [("guestbook", [("name", .Text("hook"))])])
+        let rows: Vec<(str, astro.Row)> = astro.DbHook.load_rows(path, [table.clone()])
+        assert rows.len() == 1
+        assert rows[0].1.text("name") == "hook"
+        // Manual helpers agree with the hook.
+        assert migrate(path, [table.clone()])
+        assert load_rows(path, [table.clone()]).len() == 1
+    }
+}

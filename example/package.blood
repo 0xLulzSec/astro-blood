@@ -1,12 +1,15 @@
 Package {
     name: "example"
-    version: "1.0.0"
+    version: "1.1.0"
     entry: "example.main"
     ffi: Ffi {}
-    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
-    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio], allow_ffi: true }
+        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio] }
+        Dep { name: "astro_db", source: .Path { path: "../astro-db" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "astro_image", source: .Path { path: "../astro-image" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "astro_remote", source: .Path { path: "../astro-remote" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }
         Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
     ]
 }

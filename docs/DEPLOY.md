@@ -42,6 +42,9 @@ sudo nginx -t && sudo systemctl reload nginx
 curl -s http://127.0.0.1:4321/ | head
 ```
 
-Honest limit: the built-in server is sequential (one connection at
-a time). For real traffic prefer the static adapter, or put the
-server behind nginx caching. A concurrent server is future work.
+The built-in server is a concurrent worker pool (`WORKERS` env,
+default 8) with HTTP/1.1 keep-alive; sessions/state are in-memory
+and shared across workers but reset on restart. It does not
+terminate TLS — nginx in front (as above) handles that. For
+mostly-static sites the static adapter + any static host is still
+the simplest deploy.

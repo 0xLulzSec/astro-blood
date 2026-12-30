@@ -164,50 +164,25 @@ pub fn island_scripts(body: str, component_srcs: Vec<str>) -> str {
 }
 
 // ------------------------------------------------------------------
-// Image service: real resize/transcode via the public-domain stb
-// single-header libraries vendored in astro/vendor (compiled into
-// the binary, FFI). The dev/server adapter serves variants at
+// Image component: responsive srcset markup pointing at /_image.
+// Resizing/transcoding is NOT in the core (no FFI here): install the
+// astro-image package and provide astro_image.ImageHook.Stb (plus
+// astro_image.Image) at the root and the endpoint serves variants
 //   /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82
-// with immutable cache headers; the image component emits srcset
-// URLs pointing there. SVG sources are passed through untouched.
+// with immutable cache headers. Without a handler layer the core
+// endpoint answers 501. SVG sources are passed through untouched.
 // ------------------------------------------------------------------
 
-pub shareable extern service Image {
-    fn info(@ptr data: [u8], len: i32, mut w: i32, mut h: i32, mut comp: i32) -> i32 = "astro_img_info"
-    fn transform(@ptr data: [u8], len: i32, mode: i32, tw: i32, th: i32, quality: i32, format: i32, mut out_len: i32) -> u64 = "astro_img_transform"
-    fn free(ptr: u64) = "astro_img_free"
-    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+pub enum ImageVariant { NotInstalled, Unsupported, Ok(Vec<u8>) }
+
+pub service ImageHook default ImageHook.None {
+    fn variant(bytes: Vec<u8>, width: u64, format: str, quality: u64) -> ImageVariant;
 }
 
-pub struct ImageInfo {
-    pub width: u64 = 0,
-    pub height: u64 = 0,
-    pub channels: u64 = 0,
-}
-
-pub fn image_info(bytes: Vec<u8>) -> Option<ImageInfo> needs { Image } {
-    let w: i32 = 0
-    let h: i32 = 0
-    let comp: i32 = 0
-    if Image.info(bytes, bytes.len().to_i32(), mut w, mut h, mut comp) == 0 { return .None }
-    .Some(ImageInfo { width: w.to_u64(), height: h.to_u64(), channels: comp.to_u64() })
-}
-
-// Resize to width (aspect kept), encode png|jpeg|bmp. .None on
-// undecodable input or bad parameters.
-pub fn image_resize_width(bytes: Vec<u8>, width: u64, format: str, quality: u64) -> Option<Vec<u8>> needs { Image } {
-    if width == 0 || width > 8192 { return .None }
-    let code: i32 = if format == "jpeg" || format == "jpg" { 1 } else if format == "bmp" { 2 } else { 0 }
-    let q: u64 = if quality == 0 { 82 } else if quality > 100 { 100 } else { quality }
-    let out_len: i32 = 0
-    let ptr: u64 = Image.transform(bytes, bytes.len().to_i32(), 1, width.to_i32(), 0, q.to_i32(), code, mut out_len)
-    if ptr == 0 || out_len <= 0 { return .None }
-    let buf: Vec<u8> = []
-    let i: u64 = 0
-    while i < out_len.to_u64() { buf.push(0); i += 1 }
-    let _ = Image.memcpy(mut buf, ptr, out_len.to_u64())
-    Image.free(ptr)
-    .Some(buf)
+pub layer ImageHook.None: ImageHook {
+    fn variant(bytes: Vec<u8>, width: u64, format: str, quality: u64) -> ImageVariant {
+        .NotInstalled
+    }
 }
 
 pub fn image_variant_url(src: str, width: u64) -> str {
@@ -227,6 +202,193 @@ pub fn image(src: str, alt: str, widths: Vec<u64>) -> Html {
     }
     let fallback: str = if widths.len() > 0 { image_variant_url(src, widths[widths.len() - 1]) } else { src.clone() }
     Html { raw: "<img src=\"${esc(fallback)}\" srcset=\"${esc(srcset)}\" sizes=\"(max-width: 720px) 100vw, 720px\" alt=\"${esc(alt)}\" loading=\"lazy\" decoding=\"async\">" }
+}
+
+// ------------------------------------------------------------------
+// Static image variants (static adapter): image() emits
+// /_image?src=...&w=... URLs for the server adapter. During
+// prerender those URLs are collected from the rendered pages,
+// rewritten to /_image/<name>-<w>.<fmt>, and the variant files are
+// pre-generated into dist/_image/. Generating the bytes is a hook
+// (App.with_image_variant_hook): the hook receives the request and
+// the original file bytes and returns variant bytes, or .None to
+// fall back to copying the original. Without a hook the original
+// is copied and dist/_image/manifest.json records every variant
+// with status "generated" | "copied" | "missing", so a later
+// image handler can be integrated without changing page code.
+// This section is data + naming only; it does not touch the FFI
+// Image service above.
+// ------------------------------------------------------------------
+
+pub struct ImageVariantRequest {
+    pub src: str = "",
+    pub width: u64 = 0,
+    pub format: str = "png",
+    pub quality: u64 = 82,
+    // File name under dist/_image/, e.g. "hero-320.png".
+    pub out_name: str = "",
+    // Public URL the prerendered HTML is rewritten to.
+    pub url: str = "",
+    // The /_image?... URL as found in the rendered HTML.
+    pub source_url: str = "",
+}
+
+pub struct ImageVariantResult {
+    pub request: ImageVariantRequest,
+    // "generated" (hook bytes), "copied" (original bytes),
+    // "missing" (original not found under static_dir).
+    pub status: str = "copied",
+}
+
+// Format implied by a source path extension ("png" when unknown).
+pub fn image_format_of(src: str) -> str {
+    let lower: str = src.lower()
+    if lower.ends_with(".jpg") { return "jpg" }
+    if lower.ends_with(".jpeg") { return "jpeg" }
+    if lower.ends_with(".bmp") { return "bmp" }
+    if lower.ends_with(".gif") { return "gif" }
+    if lower.ends_with(".webp") { return "webp" }
+    "png"
+}
+
+priv fn image_base_name(src: str) -> str {
+    let parts: Vec<str> = src.split("/")
+    let file: str = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { src.clone() }
+    let dot: u64 = try { file.find(".")? } catch { _ => file.len() }
+    let stem: str = if dot < file.len() { file[0..dot].clone() } else { file.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < stem.len() {
+        let b: u8 = stem.byte(i)
+        let safe: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if safe { out.push_byte(b) } else { out.push("-") }
+        i += 1
+    }
+    if out.is_empty() { return "image" }
+    out
+}
+
+// dist/_image/<name>-<w>.<fmt> file name for one variant.
+pub fn static_image_variant_name(src: str, width: u64, format: str) -> str {
+    let fmt: str = if format.is_empty() { image_format_of(src) } else { format.lower() }
+    "${image_base_name(src)}-${width}.${fmt}"
+}
+
+pub fn static_image_variant_url(src: str, width: u64, format: str) -> str {
+    "/_image/${static_image_variant_name(src, width, format)}"
+}
+
+priv fn image_src_is_local(src: str) -> bool {
+    if !src.starts_with("/") || src.starts_with("//") { return false }
+    for part in src.split("/") {
+        if part == ".." { return false }
+    }
+    true
+}
+
+// Collect every /_image?src=...&w=... variant request emitted by
+// image() (or written by hand) in one rendered HTML page.
+// Duplicates collapse; two different sources that would map to the
+// same file name get a short content-hash suffix on the name.
+pub fn image_variant_requests(html: str) -> Vec<ImageVariantRequest> {
+    let requests: Vec<ImageVariantRequest> = []
+    let rest: str = html.clone()
+    while true {
+        let at: u64 = try { rest.find("/_image?")? } catch { _ => rest.len() }
+        if at >= rest.len() { break }
+        let tail: str = rest[at..rest.len()].clone()
+        let end: u64 = 0
+        while end < tail.len() {
+            let b: u8 = tail.byte(end)
+            if b == 34 || b == 39 || b == 60 || b == 62 || b == 32 || b == 10 || b == 9 {
+                break
+            }
+            end += 1
+        }
+        let found: str = tail[0..end].clone()
+        rest = tail[end..tail.len()].clone()
+        let query: str = std.text.replace(found[8..found.len()].clone(), "&amp;", "&")
+        let fields: Vec<(str, str)> = parse_form(query)
+        let src: str = ""
+        let width: u64 = 0
+        let format: str = ""
+        let quality: u64 = 82
+        for field in fields {
+            if field.0 == "src" { src = field.1.clone() }
+            else if field.0 == "w" { width = std.num.parse_u64(field.1) ?? 0 }
+            else if field.0 == "fmt" { format = field.1.lower() }
+            else if field.0 == "q" { quality = std.num.parse_u64(field.1) ?? 82 }
+        }
+        if width == 0 || !image_src_is_local(src) { continue }
+        if format.is_empty() { format = image_format_of(src) }
+        let duplicate: bool = false
+        for req in requests {
+            if req.src == src && req.width == width && req.format == format {
+                duplicate = true
+            }
+        }
+        if duplicate { continue }
+        let name: str = static_image_variant_name(src, width, format)
+        for req in requests {
+            if req.out_name == name {
+                name = "${image_base_name(src)}-${content_hash(src)[0..8]}-${width}.${format}"
+            }
+        }
+        requests.push(ImageVariantRequest {
+            src: src.clone(), width, format: format.clone(), quality,
+            out_name: name.clone(), url: "/_image/${name}",
+            source_url: found.clone(),
+        })
+    }
+    // Deterministic order (src, then width) for manifests/tests;
+    // HTML order puts the fallback src before the srcset entries.
+    let a: u64 = 0
+    while a < requests.len() {
+        let b: u64 = a + 1
+        while b < requests.len() {
+            let swap: bool = requests[b].src < requests[a].src
+                || (requests[b].src == requests[a].src
+                    && requests[b].width < requests[a].width)
+            if swap {
+                let held = requests[a].clone()
+                requests[a] = requests[b].clone()
+                requests[b] = held
+            }
+            b += 1
+        }
+        a += 1
+    }
+    move requests
+}
+
+// Rewrite collected /_image?... URLs in prerendered HTML to their
+// static /_image/<name>-<w>.<fmt> files.
+pub fn rewrite_image_variant_urls(html: str, requests: Vec<ImageVariantRequest>) -> str {
+    let out: str = html.clone()
+    for req in requests {
+        out = std.text.replace(out, req.source_url, req.url)
+        let amp: str = "/_image?src=${url_encode(req.src)}&amp;w=${req.width}"
+        out = std.text.replace(out, amp, req.url)
+        let plain: str = "/_image?src=${url_encode(req.src)}&w=${req.width}"
+        out = std.text.replace(out, plain, req.url)
+    }
+    out
+}
+
+pub fn image_variant_manifest_json(results: Vec<ImageVariantResult>) -> str {
+    let out: str = "[\n"
+    let i: u64 = 0
+    while i < results.len() {
+        let result = results[i].clone()
+        let req = result.request.clone()
+        if i > 0 { out.push(",\n") }
+        out.push("  {\"src\": ${json_string(req.src)}, \"width\": ${req.width}, \"format\": ${json_string(req.format)}, \"quality\": ${req.quality}, \"path\": ${json_string(req.url)}, \"status\": ${json_string(result.status)}}")
+        i += 1
+    }
+    if results.len() > 0 { out.push("\n") }
+    out.push("]\n")
+    out
 }
 
 // ------------------------------------------------------------------
@@ -363,9 +525,11 @@ pub fn load_collection(dir: str, schema: Schema) -> (Vec<Entry>, Vec<str>) needs
 // paragraphs, bold/italic/strikethrough, inline code, links, images,
 // ordered/unordered/nested/task lists, nested blockquotes, fenced
 // code with server-side syntax highlighting, GFM tables with
-// alignment, footnotes, hr. Input is escaped; markup is generated,
-// never passed through. Not a full CommonMark implementation:
-// no setext headings, reference links, or raw HTML blocks.
+// alignment, footnotes, hr, setext headings (=== / ---),
+// reference-style links ([text][id] + [id]: url definitions),
+// autolinks (<https://...>) and bare URLs. Input is escaped;
+// markup is generated, never passed through. Not a full
+// CommonMark implementation: no raw HTML blocks.
 // ------------------------------------------------------------------
 
 priv fn md_slug(text: str) -> str {
@@ -391,15 +555,120 @@ priv fn md_slug(text: str) -> str {
     out
 }
 
-priv fn md_char_len(b: u8) -> u64 {
+pub fn md_char_len(b: u8) -> u64 {
     if b < 128 { return 1 }
     if b >= 240 { return 4 }
     if b >= 224 { return 3 }
     2
 }
 
+// Reference-style link definitions collected by markdown_to_html:
+// (normalized id, url, title). Ids match case-insensitively with
+// internal whitespace collapsed, per CommonMark.
+priv fn md_ref_norm(id: str) -> str {
+    let out: str = ""
+    let last_space: bool = true
+    let i: u64 = 0
+    while i < id.len() {
+        let b: u8 = id.byte(i)
+        if b == 32 || b == 9 || b == 10 {
+            if !last_space {
+                out.push(" ")
+                last_space = true
+            }
+        } else {
+            if b >= 65 && b <= 90 {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+            last_space = false
+        }
+        i += 1
+    }
+    out.trim().clone()
+}
+
+priv fn md_ref_lookup(refs: Vec<(str, str, str)>, id: str) -> Option<(str, str)> {
+    let want: str = md_ref_norm(id)
+    for ref in refs {
+        if ref.0 == want { return .Some((ref.1.clone(), ref.2.clone())) }
+    }
+    .None
+}
+
+// Block script-bearing URL schemes in generated href/src.
+priv fn md_safe_url(url: str) -> str {
+    let lower: str = url.trim().lower()
+    if lower.starts_with("javascript:") || lower.starts_with("vbscript:")
+        || lower.starts_with("data:text/html") {
+        return "#"
+    }
+    url.clone()
+}
+
+priv fn md_title_attr(title: str) -> str {
+    if title.is_empty() { return "" }
+    " title=\"${esc(title)}\""
+}
+
+// Bare URL (GFM autolink extension) at the start of rest:
+// http://, https:// or www. Returns (url, consumed_bytes), with
+// trailing sentence punctuation and unbalanced closers trimmed.
+priv fn md_bare_url(rest: str) -> (str, u64) {
+    let is_www: bool = rest.starts_with("www.")
+    if !is_www && !rest.starts_with("http://") && !rest.starts_with("https://") {
+        return ("", 0)
+    }
+    let end: u64 = 0
+    while end < rest.len() {
+        let b: u8 = rest.byte(end)
+        if b == 32 || b == 9 || b == 10 || b == 60 {
+            break
+        }
+        end += 1
+    }
+    let url: str = rest[0..end].clone()
+    while url.len() > 0 {
+        let last: u8 = url.byte(url.len() - 1)
+        if last == 46 || last == 44 || last == 59 || last == 58
+            || last == 33 || last == 63 || last == 39 || last == 34
+            || last == 42 {
+            url = url[0..url.len() - 1].clone()
+            continue
+        }
+        if last == 41 || last == 93 || last == 125 {
+            let open_b: u8 = if last == 41 { 40 } else if last == 93 { 91 } else { 123 }
+            let opens: u64 = 0
+            let closes: u64 = 0
+            let j: u64 = 0
+            while j < url.len() {
+                if url.byte(j) == open_b { opens += 1 }
+                if url.byte(j) == last { closes += 1 }
+                j += 1
+            }
+            if closes > opens {
+                url = url[0..url.len() - 1].clone()
+                continue
+            }
+        }
+        break
+    }
+    // Require a plausible host: something after the scheme / www.
+    // and a dot in the host part.
+    let host_start: u64 = if is_www { 4 } else if url.starts_with("https://") { 8 } else { 7 }
+    if url.len() <= host_start { return ("", 0) }
+    let host: str = url[host_start..url.len()].clone()
+    let slash: u64 = try { host.find("/")? } catch { _ => host.len() }
+    if !host[0..slash].contains(".") && !host[0..slash].contains(":") {
+        return ("", 0)
+    }
+    (url.clone(), url.len())
+}
+
 // Inline renderer: single scan, code spans protected from markup.
-priv fn inline_md(text: str) -> str {
+// allow_links is false inside a link label (no nested <a>).
+priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool) -> str {
     let out: str = ""
     let i: u64 = 0
     while i < text.len() {
@@ -413,15 +682,21 @@ priv fn inline_md(text: str) -> str {
                 continue
             }
         }
-        if rest.starts_with("![") {
+        if allow_links && rest.starts_with("![") {
             let parsed = md_link_parts(rest[1..rest.len()].clone())
             if parsed.0 {
-                out.push("<img src=\"${esc(parsed.2)}\" alt=\"${esc(parsed.1)}\" loading=\"lazy\">")
+                out.push("<img src=\"${esc(md_safe_url(parsed.2))}\" alt=\"${esc(parsed.1)}\"${md_title_attr(parsed.4)} loading=\"lazy\">")
                 i += parsed.3 + 1
                 continue
             }
+            let ref = md_ref_link(rest[1..rest.len()].clone(), refs)
+            if ref.0 {
+                out.push("<img src=\"${esc(md_safe_url(ref.2))}\" alt=\"${esc(ref.1)}\"${md_title_attr(ref.3)} loading=\"lazy\">")
+                i += ref.4 + 1
+                continue
+            }
         }
-        if rest.starts_with("[^") {
+        if allow_links && rest.starts_with("[^") {
             let tail: str = rest[2..rest.len()].clone()
             let close: u64 = try { tail.find("]")? } catch { _ => tail.len() }
             if close < tail.len() && close > 0 {
@@ -431,12 +706,55 @@ priv fn inline_md(text: str) -> str {
                 continue
             }
         }
-        if rest.starts_with("[") {
+        if allow_links && rest.starts_with("[") {
             let parsed = md_link_parts(rest)
             if parsed.0 {
-                out.push("<a href=\"${esc(parsed.2)}\">${inline_md(parsed.1)}</a>")
+                out.push("<a href=\"${esc(md_safe_url(parsed.2))}\"${md_title_attr(parsed.4)}>${inline_md_refs(parsed.1, refs, false)}</a>")
                 i += parsed.3
                 continue
+            }
+            let ref = md_ref_link(rest, refs)
+            if ref.0 {
+                out.push("<a href=\"${esc(md_safe_url(ref.2))}\"${md_title_attr(ref.3)}>${inline_md_refs(ref.1, refs, false)}</a>")
+                i += ref.4
+                continue
+            }
+        }
+        // Autolink <https://...> / <mailto:...> / <user@example.com>.
+        if allow_links && rest.starts_with("<") {
+            let close: u64 = try { rest.find(">")? } catch { _ => rest.len() }
+            if close < rest.len() && close > 1 {
+                let inner: str = rest[1..close].clone()
+                let lower: str = inner.lower()
+                let is_url: bool = lower.starts_with("http://")
+                    || lower.starts_with("https://") || lower.starts_with("mailto:")
+                let at: u64 = try { inner.find("@")? } catch { _ => inner.len() }
+                let is_mail: bool = !is_url && at > 0 && at < inner.len()
+                    && inner[at..inner.len()].contains(".")
+                    && !inner.contains(" ") && !inner.ends_with(".")
+                if (is_url || is_mail) && !inner.contains(" ") {
+                    let href: str = if is_mail { "mailto:${inner}" } else { inner.clone() }
+                    out.push("<a href=\"${esc(md_safe_url(href))}\">${esc(inner)}</a>")
+                    i += close + 1
+                    continue
+                }
+            }
+        }
+        // Bare URL, only at a word boundary.
+        if allow_links {
+            let prev_ok: bool = i == 0 || !md_is_word_byte(text.byte(i - 1))
+            if prev_ok {
+                let bare = md_bare_url(rest)
+                if bare.1 > 0 {
+                    let href: str = if bare.0.starts_with("www.") {
+                        "https://${bare.0}"
+                    } else {
+                        bare.0.clone()
+                    }
+                    out.push("<a href=\"${esc(href)}\">${esc(bare.0)}</a>")
+                    i += bare.1
+                    continue
+                }
             }
         }
         if rest.starts_with("**") || rest.starts_with("~~") {
@@ -445,7 +763,7 @@ priv fn inline_md(text: str) -> str {
             let close: u64 = try { tail.find(marker)? } catch { _ => tail.len() }
             if close < tail.len() && close > 0 {
                 let tag: str = if marker == "**" { "strong" } else { "del" }
-                out.push("<${tag}>${inline_md(tail[0..close].clone())}</${tag}>")
+                out.push("<${tag}>${inline_md_refs(tail[0..close].clone(), refs, allow_links)}</${tag}>")
                 i += close + 4
                 continue
             }
@@ -454,7 +772,7 @@ priv fn inline_md(text: str) -> str {
             let tail: str = rest[1..rest.len()].clone()
             let close: u64 = try { tail.find("*")? } catch { _ => tail.len() }
             if close < tail.len() && close > 0 {
-                out.push("<em>${inline_md(tail[0..close].clone())}</em>")
+                out.push("<em>${inline_md_refs(tail[0..close].clone(), refs, allow_links)}</em>")
                 i += close + 2
                 continue
             }
@@ -466,21 +784,106 @@ priv fn inline_md(text: str) -> str {
     out
 }
 
-// Parse "[label](url)" at the start of s.
-// Returns (ok, label, url, consumed_bytes).
-priv fn md_link_parts(s: str) -> (bool, str, str, u64) {
-    if !s.starts_with("[") { return (false, "", "", 0) }
+priv fn inline_md(text: str) -> str {
+    inline_md_refs(text, [], true)
+}
+
+// Parse "[label](url)", "[label](<url> \"title\")" at the start of s.
+// Returns (ok, label, url, consumed_bytes, title).
+priv fn md_link_parts(s: str) -> (bool, str, str, u64, str) {
+    if !s.starts_with("[") { return (false, "", "", 0, "") }
     let after: str = s[1..s.len()].clone()
     let mid: u64 = try { after.find("](")? } catch { _ => after.len() }
-    if mid >= after.len() { return (false, "", "", 0) }
+    if mid >= after.len() { return (false, "", "", 0, "") }
     let label: str = after[0..mid].clone()
     let url_rest: str = after[mid + 2..after.len()].clone()
     let close: u64 = try { url_rest.find(")")? } catch { _ => url_rest.len() }
-    if close >= url_rest.len() { return (false, "", "", 0) }
-    let url: str = url_rest[0..close].trim().clone()
-    // Block javascript: URLs.
-    if url.starts_with("javascript:") { return (true, label, "#".clone(), mid + close + 4) }
-    (true, label, url, mid + close + 4)
+    if close >= url_rest.len() { return (false, "", "", 0, "") }
+    let dest = md_parse_dest(url_rest[0..close].trim().clone())
+    (true, label, dest.0, mid + close + 4, dest.1)
+}
+
+// Split a link destination into (url, title): "url", "<url>",
+// "url \"title\"", "url 'title'", "url (title)".
+priv fn md_parse_dest(dest: str) -> (str, str) {
+    let text: str = dest.trim().clone()
+    if text.starts_with("<") {
+        let close: u64 = try { text.find(">")? } catch { _ => text.len() }
+        if close < text.len() {
+            let url: str = text[1..close].clone()
+            let rest: str = text[close + 1..text.len()].trim().clone()
+            return (url, md_parse_title(rest))
+        }
+    }
+    let space: u64 = 0
+    while space < text.len() && text.byte(space) != 32 && text.byte(space) != 9 {
+        space += 1
+    }
+    if space >= text.len() { return (text, "") }
+    let title: str = md_parse_title(text[space..text.len()].trim().clone())
+    if title.is_empty() {
+        // Not a title: the whole thing is the destination.
+        return (text, "")
+    }
+    (text[0..space].clone(), title)
+}
+
+priv fn md_parse_title(text: str) -> str {
+    if text.len() >= 2 {
+        let first: u8 = text.byte(0)
+        let last: u8 = text.byte(text.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39)
+            || (first == 40 && last == 41) {
+            return text[1..text.len() - 1].clone()
+        }
+    }
+    ""
+}
+
+// Parse a reference link at the start of s: "[text][id]",
+// "[text][]" (collapsed) or "[id]" (shortcut, only when defined).
+// Returns (ok, label, url, title, consumed_bytes). Unknown ids are
+// not links; the caller leaves the source text literal.
+priv fn md_ref_link(s: str, refs: Vec<(str, str, str)>) -> (bool, str, str, str, u64) {
+    if !s.starts_with("[") { return (false, "", "", "", 0) }
+    let after: str = s[1..s.len()].clone()
+    let close: u64 = try { after.find("]")? } catch { _ => after.len() }
+    if close >= after.len() || close == 0 { return (false, "", "", "", 0) }
+    let label: str = after[0..close].clone()
+    let rest: str = after[close + 1..after.len()].clone()
+    if rest.starts_with("[") {
+        let id_close: u64 = try { rest.find("]")? } catch { _ => rest.len() }
+        if id_close < rest.len() {
+            let id: str = rest[1..id_close].clone()
+            let want: str = if id.trim().is_empty() { label.clone() } else { id }
+            match md_ref_lookup(refs, want) {
+                .Some(found) => return (true, label, found.0, found.1, close + id_close + 3),
+                .None => return (false, "", "", "", 0),
+            }
+        }
+    }
+    match md_ref_lookup(refs, label) {
+        .Some(found) => (true, label, found.0, found.1, close + 2),
+        .None => (false, "", "", "", 0),
+    }
+}
+
+// Parse a reference definition line "[id]: url \"title\"".
+// Returns .Some((normalized id, url, title)).
+priv fn md_ref_definition(line: str) -> Option<(str, str, str)> {
+    let trimmed: str = line.trim().clone()
+    if !trimmed.starts_with("[") || trimmed.starts_with("[^") { return .None }
+    let close: u64 = try { trimmed.find("]:")? } catch { _ => trimmed.len() }
+    if close >= trimmed.len() || close <= 1 { return .None }
+    let id: str = trimmed[1..close].clone()
+    let dest_text: str = trimmed[close + 2..trimmed.len()].trim().clone()
+    if dest_text.is_empty() { return .None }
+    let dest = md_parse_dest(dest_text)
+    if dest.0.is_empty() { return .None }
+    // A leftover that is neither url nor title means this is not a
+    // definition (e.g. "[note]: some prose here" still parses as a
+    // definition with url "some" in CommonMark; keep that).
+    .Some((md_ref_norm(id), dest.0, dest.1))
 }
 
 // --- syntax highlighting -------------------------------------------
@@ -648,12 +1051,21 @@ priv fn md_list_item(line: str) -> (u64, bool, str, str) {
 }
 
 pub fn markdown_to_html(md: str) -> str {
-    // Collect footnote definitions first; they render at the end.
+    // Collect footnote and reference-link definitions first;
+    // footnotes render at the end, reference definitions vanish.
+    // Definitions inside fenced code are literal code, not defs.
     let footnotes: Vec<(str, str)> = []
+    let refs: Vec<(str, str, str)> = []
     let lines: Vec<str> = []
+    let in_fence: bool = false
     for line in md.split("\n") {
         let trimmed: str = line.trim().clone()
-        if trimmed.starts_with("[^") && trimmed.contains("]:") {
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence
+            lines.push(line.clone())
+            continue
+        }
+        if !in_fence && trimmed.starts_with("[^") && trimmed.contains("]:") {
             let close: u64 = try { trimmed.find("]:")? } catch { _ => trimmed.len() }
             if close < trimmed.len() {
                 let id: str = trimmed[2..close].clone()
@@ -662,20 +1074,66 @@ pub fn markdown_to_html(md: str) -> str {
                 continue
             }
         }
+        if !in_fence {
+            match md_ref_definition(trimmed) {
+                .Some(def) => {
+                    // First definition of an id wins (CommonMark).
+                    let seen: bool = false
+                    for ref in refs {
+                        if ref.0 == def.0 { seen = true }
+                    }
+                    if !seen { refs.push(def) }
+                    continue
+                }
+                .None => (),
+            }
+        }
         lines.push(line.clone())
     }
-    let out: str = md_blocks(lines)
+    let out: str = md_blocks(lines, refs)
     if footnotes.len() > 0 {
         out.push("<section class=\"footnotes\"><hr><ol>")
         for note in footnotes {
-            out.push("<li id=\"fn-${esc(md_slug(note.0))}\">${inline_md(note.1)} <a href=\"#fnref-${esc(md_slug(note.0))}\">↩</a></li>")
+            out.push("<li id=\"fn-${esc(md_slug(note.0))}\">${inline_md_refs(note.1, refs, true)} <a href=\"#fnref-${esc(md_slug(note.0))}\">↩</a></li>")
         }
         out.push("</ol></section>")
     }
     out
 }
 
-priv fn md_blocks(lines: Vec<str>) -> str {
+// Setext heading underline: "===" -> h1, "---" -> h2, else 0.
+priv fn md_setext_level(line: str) -> u64 {
+    let trimmed: str = line.trim().clone()
+    if trimmed.is_empty() { return 0 }
+    let first: u8 = trimmed.byte(0)
+    if first != 61 && first != 45 { return 0 }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) != first { return 0 }
+        i += 1
+    }
+    if first == 61 { 1 } else { 2 }
+}
+
+priv fn md_is_hr(line: str) -> bool {
+    let trimmed: str = line.trim().clone()
+    if trimmed.len() < 3 { return false }
+    let first: u8 = trimmed.byte(0)
+    if first != 45 && first != 42 && first != 95 { return false }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) != first { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn md_heading_html(level: u64, text: str, refs: Vec<(str, str, str)>) -> str {
+    let slug: str = md_slug(text)
+    "<h${level} id=\"${slug}\"><a class=\"heading-anchor\" href=\"#${slug}\">#</a> ${inline_md_refs(text, refs, true)}</h${level}>"
+}
+
+priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
     let out: str = ""
     let i: u64 = 0
     while i < lines.len() {
@@ -699,16 +1157,19 @@ priv fn md_blocks(lines: Vec<str>) -> str {
             out.push("<pre class=\"${cls}\"><code>${highlight_code(code, lang)}</code></pre>")
             continue
         }
-        // Heading with anchor id + link.
+        // ATX heading with anchor id + link (closing #'s trimmed).
         let level: u64 = md_heading_level(trimmed)
         if level > 0 {
             let text: str = trimmed[level + 1..trimmed.len()].trim().clone()
-            let slug: str = md_slug(text)
-            out.push("<h${level} id=\"${slug}\"><a class=\"heading-anchor\" href=\"#${slug}\">#</a> ${inline_md(text)}</h${level}>")
+            while text.ends_with("#") && text.len() > 1
+                && text.byte(text.len() - 2) == 32 {
+                text = text[0..text.len() - 1].trim().clone()
+            }
+            out.push(md_heading_html(level, text, refs))
             i += 1
             continue
         }
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        if md_is_hr(trimmed) {
             out.push("<hr>")
             i += 1
             continue
@@ -722,7 +1183,7 @@ priv fn md_blocks(lines: Vec<str>) -> str {
             while c < headers.len() {
                 let align: str = if c < seps.len() { md_align(seps[c]) } else { "" }
                 let style: str = if align.is_empty() { "" } else { " style=\"text-align:${align}\"" }
-                out.push("<th${style}>${inline_md(headers[c])}</th>")
+                out.push("<th${style}>${inline_md_refs(headers[c], refs, true)}</th>")
                 c += 1
             }
             out.push("</tr></thead><tbody>")
@@ -735,7 +1196,7 @@ priv fn md_blocks(lines: Vec<str>) -> str {
                     let align2: str = if c2 < seps.len() { md_align(seps[c2]) } else { "" }
                     let style2: str = if align2.is_empty() { "" } else { " style=\"text-align:${align2}\"" }
                     let cell: str = if c2 < cells.len() { cells[c2].clone() } else { "" }
-                    out.push("<td${style2}>${inline_md(cell)}</td>")
+                    out.push("<td${style2}>${inline_md_refs(cell, refs, true)}</td>")
                     c2 += 1
                 }
                 out.push("</tr>")
@@ -758,37 +1219,50 @@ priv fn md_blocks(lines: Vec<str>) -> str {
                 inner.push(stripped)
                 i += 1
             }
-            out.push("<blockquote>${md_blocks(inner)}</blockquote>")
+            out.push("<blockquote>${md_blocks(inner, refs)}</blockquote>")
             continue
         }
         // Lists with nesting + task items.
         if md_list_item(line).0 != 99 {
-            let rendered = md_list(lines, i)
+            let rendered = md_list(lines, i, refs)
             out.push(rendered.0)
             i = rendered.1
             continue
         }
-        // Paragraph: join consecutive plain lines.
+        // Paragraph: join consecutive plain lines. A setext
+        // underline (=== / ---) after the paragraph turns it into
+        // an h1 / h2 instead (--- only means <hr> on its own).
         let para: str = trimmed.clone()
+        let setext: u64 = 0
         i += 1
         while i < lines.len() {
             let next: str = lines[i].trim().clone()
+            let underline: u64 = md_setext_level(next)
+            if underline > 0 {
+                setext = underline
+                i += 1
+                break
+            }
             if next.is_empty() || md_heading_level(next) > 0 || next.starts_with("```")
                 || next.starts_with(">") || md_list_item(lines[i]).0 != 99
-                || next == "---" || (next.contains("|") && i + 1 < lines.len()
+                || md_is_hr(next) || (next.contains("|") && i + 1 < lines.len()
                     && md_is_table_sep(lines[i + 1])) {
                 break
             }
             para.push(" ${next}")
             i += 1
         }
-        out.push("<p>${inline_md(para)}</p>")
+        if setext > 0 {
+            out.push(md_heading_html(setext, para, refs))
+        } else {
+            out.push("<p>${inline_md_refs(para, refs, true)}</p>")
+        }
     }
     out
 }
 
 // Render a list starting at lines[start]; returns (html, next_index).
-priv fn md_list(lines: Vec<str>, start: u64) -> (str, u64) {
+priv fn md_list(lines: Vec<str>, start: u64, refs: Vec<(str, str, str)>) -> (str, u64) {
     let first = md_list_item(lines[start])
     let base_level: u64 = first.0
     let ordered: bool = first.1
@@ -801,7 +1275,7 @@ priv fn md_list(lines: Vec<str>, start: u64) -> (str, u64) {
         if item.0 == 99 || item.0 < base_level { break }
         if item.0 > base_level {
             // Nested list belongs to the previous item: reopen it.
-            let nested = md_list(lines, i)
+            let nested = md_list(lines, i, refs)
             // Insert before the closing </li> we just emitted.
             out = "${out[0..out.len() - 5]}${nested.0}</li>"
             i = nested.1
@@ -809,11 +1283,11 @@ priv fn md_list(lines: Vec<str>, start: u64) -> (str, u64) {
         }
         if item.1 != ordered { break }
         if item.2 == "open" {
-            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" disabled> ${inline_md(item.3)}</li>")
+            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" disabled> ${inline_md_refs(item.3, refs, true)}</li>")
         } else if item.2 == "done" {
-            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled> ${inline_md(item.3)}</li>")
+            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled> ${inline_md_refs(item.3, refs, true)}</li>")
         } else {
-            out.push("<li>${inline_md(item.3)}</li>")
+            out.push("<li>${inline_md_refs(item.3, refs, true)}</li>")
         }
         i += 1
     }
@@ -849,6 +1323,9 @@ pub struct Context {
     pub locals: Vec<(str, str)> = [],
     pub now: u64 = 0,
     pub request_seq: u64 = 0,
+    // MDX components registered on the App (App.register_component),
+    // so pages can render entries with ctx.render_entry(entry).
+    pub mdx_components: Vec<MdxComponent> = [],
 }
 
 // ctx.locals: per-request data middleware shares with later
@@ -890,7 +1367,7 @@ pub fn Context.body_field(ctx: Context, name: str) -> str {
     ""
 }
 
-// Rows the framework loaded from SQLite for one table (see App.with_db).
+// Rows loaded for this request for one table (see App.with_db).
 pub fn Context.db_table_rows(ctx: Context, table: str) -> Vec<Row> {
     let out: Vec<Row> = []
     for pair in ctx.db_rows {
@@ -1021,7 +1498,6 @@ pub struct App {
     pub guards: Vec<Guard> = [],
     pub sessions: Vec<Session> = [],
     pub session_ttl: u64 = 86400,
-    pub session_counter: u64 = 0,
     pub state: Vec<(str, str)> = [],
     pub dev: bool = false,
     pub rss_title: str = "astro-blood",
@@ -1030,6 +1506,7 @@ pub struct App {
     pub env_values: Vec<(str, str)> = [],
     pub db_path: str = "",
     pub db_tables: Vec<Table> = [],
+    pub db_rows: Vec<(str, Row)> = [],
     pub middlewares: Vec<Middleware> = [],
     pub apis: Vec<ApiRoute> = [],
     pub server_islands: Vec<ServerIsland> = [],
@@ -1039,15 +1516,90 @@ pub struct App {
     // "static" (everything prerenders; ssr pages are an error there,
     // treated as prerender).
     pub output: str = "hybrid",
+    // User MDX components (App.register_component); they win over
+    // the built-in Counter/Callout/Badge of the same name.
+    pub mdx_components: Vec<MdxComponent> = [],
+    // Static image variant hook (App.with_image_variant_hook):
+    // given a variant request + original bytes, return variant
+    // bytes, or .None to copy the original into dist/_image/.
+    pub image_variant_hook: Option<fn(ImageVariantRequest, Vec<u8>) -> Option<Vec<u8>>> = .None,
 }
 
 pub fn App.new() -> App {
     App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "",
         locales: [], default_locale: "en", translations: [], actions: [], guards: [],
-        sessions: [], session_ttl: 86400, session_counter: 0, state: [],
+        sessions: [], session_ttl: 86400, state: [],
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
-        env_values: [], db_path: "", db_tables: [],
-        middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid" }
+        env_values: [], db_path: "", db_tables: [], db_rows: [],
+        middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid",
+        mdx_components: [], image_variant_hook: .None }
+}
+
+// App factory service (vena pattern): stored handler fns are not
+// Portable in Blood, so an App cannot cross threads. Each server
+// worker builds its own App through this shareable service instead
+// — the app never crosses a thread boundary. User code:
+//   pub layer MyApp(move entries: Vec<astro.Entry>): astro.AppFactory {
+//       fn build() -> astro.App { build_app(entries.clone()) }
+//   }
+// then provide { MyApp(...), std.tasks.PoolTasks, std.sys.Host, ... }
+// at the root and call astro.serve(...). build() must return an
+// equivalent app every time (same routes/config); per-request
+// mutable state does NOT live in the worker app — see SharedState.
+pub shareable service AppFactory {
+    fn build() -> App from {};
+}
+
+// Mutable state shared by every worker, behind one mutex:
+// sessions (in-memory, TTL), action state, the db_rows snapshot and
+// the request counter. A worker snapshots these into its own App
+// under the lock, runs the handler WITHOUT the lock (a slow handler
+// never blocks other workers), then merges the mediated Outcome
+// diffs (state_push / session_set / session_clear / db_insert) back
+// under the lock — so concurrent logins/appends never overwrite
+// each other the way a whole-snapshot write-back would.
+pub struct SharedState {
+    pub sessions: Vec<Session> = [],
+    pub state: Vec<(str, str)> = [],
+    pub db_rows: Vec<(str, Row)> = [],
+    pub request_counter: u64 = 0,
+}
+
+pub fn shared_state_open() -> std.sync.Shared<std.sync.Mutex<SharedState>> {
+    std.sync.Shared.new_mutex(SharedState { sessions: [], state: [], db_rows: [], request_counter: 0 })
+}
+
+// Password hashing: argon2id (std.crypto), OWASP-ish parameters
+// (19 MiB, t=2, p=1, 32-byte output), hex encoded. The salt is
+// stored alongside the hash (one random salt per user in a real
+// app); verify_password compares in constant time over the hex.
+// Note: Blood's crypto is pre-alpha and unaudited upstream.
+pub fn hash_password(password: str, salt: str) -> str {
+    let out = try {
+        std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt), 19456, 2, 1, 32)?
+    } catch { _ => [] }
+    std.enc.hex_str(out)
+}
+
+pub fn verify_password(password: str, salt: str, expected_hex: str) -> bool {
+    let actual: str = hash_password(password, salt)
+    if actual.len() != expected_hex.len() || actual.is_empty() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < actual.len() {
+        if actual.byte(i) != expected_hex.byte(i) { diff += 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+// Session token: 32 bytes from the std.sys.Random CSPRNG, hex
+// (64 chars). "" when the CSPRNG fails — callers fail closed and
+// create no session rather than fall back to a predictable token.
+pub fn new_session_token() -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
+    if bytes.len() != 32 { return "" }
+    std.enc.hex_str(bytes)
 }
 
 // i18n: default locale unprefixed (/about), other locales prefixed
@@ -1139,33 +1691,30 @@ pub fn App.with_env(mut app: App, values: Vec<(str, str)>) {
     app.env_values = values.clone()
 }
 
-// Astro DB-like: SQLite file + tables. The framework migrates on
-// serve, loads rows into Context.db_rows per request, and applies
-// ActionResult.db_insert writes after actions.
+// Astro DB-like integration points (pure data, no FFI in core):
+// with_db records the database path + tables; rows reach handlers
+// via Context.db_rows and writes leave via Outcome.db_insert.
+// Persistence is installed outside the core: provide
+// astro_db.DbHook.Sqlite (+ astro_db.Sqlite) for per-request
+// migrate/load/insert in the server loop, or drive
+// astro_db.migrate/load_rows/apply_inserts manually around
+// handle_request_outcome and feed rows back with set_db_rows.
 pub fn App.with_db(mut app: App, path: str, tables: Vec<Table>) {
     app.db_path = path.clone()
     app.db_tables = tables.clone()
 }
 
-pub fn App.migrate_db(app: App) -> bool needs { Sqlite } {
-    if app.db_path.is_empty() { return true }
-    let db: Db = db_open(app.db_path)
-    let ok: bool = db_migrate(db, app.db_tables.clone())
-    db_close(mut db)
-    ok
+// Row snapshot used when no DbHook load happens (manual integration
+// or prerender): handle_request serves these rows as Context.db_rows
+// whenever db_path is empty, and refreshes the snapshot after a
+// hook-applied insert.
+pub fn App.set_db_rows(mut app: App, rows: Vec<(str, Row)>) {
+    app.db_rows = rows.clone()
 }
 
-priv fn app_load_db_rows(app: App) -> Vec<(str, Row)> needs { Sqlite } {
-    let out: Vec<(str, Row)> = []
-    if app.db_path.is_empty() { return out }
-    let db: Db = db_open(app.db_path)
-    for table in app.db_tables {
-        for row in db_all(db, table.name) {
-            out.push((table.name.clone(), row.clone()))
-        }
-    }
-    db_close(mut db)
-    move out
+pub fn App.migrate_db(app: App) -> bool needs { DbHook } {
+    if app.db_path.is_empty() { return true }
+    DbHook.migrate(app.db_path, app.db_tables.clone())
 }
 
 priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
@@ -1206,11 +1755,15 @@ pub fn App.handle(app: App, path: str) -> Response {
     handle_inner(app, "GET", path, [], "", 0, [], 0).resp
 }
 
-// Full request: i18n locale stripping, session cookie, guards,
-// POST /_actions/<name>, pages. Mutations (session create/clear,
-// action state) are applied to the app — the dev server is
-// sequential and owns the app, so in-memory stores stay coherent.
-pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { Sqlite } {
+// Run one request against this app's snapshot (sessions/state as
+// currently in the app) WITHOUT applying the mediated mutations:
+// the returned Outcome carries state_push / session_set /
+// session_clear / db_insert diffs for the caller to apply —
+// App.handle_request applies them to the app, the worker pool
+// merges them into SharedState. Expired sessions are purged from
+// the snapshot first (TTL); request_seq is caller-assigned so the
+// pool can hand out unique sequence numbers under its lock.
+priv fn run_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64, db_rows: Vec<(str, Row)>, request_seq: u64) -> Outcome {
     if now > 0 {
         let kept: Vec<Session> = []
         for session in app.sessions {
@@ -1218,38 +1771,81 @@ pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(st
         }
         app.sessions = kept
     }
-    app.request_counter += 1
-    let db_rows: Vec<(str, Row)> = app_load_db_rows(app)
-    let outcome: Outcome = handle_inner(app, method, path, headers, body, now, db_rows, app.request_counter)
+    handle_inner(app, method, path, headers, body, now, db_rows, request_seq)
+}
+
+// Apply an Outcome's session/state diffs to a session+state store
+// (the app's own, or SharedState's under the pool lock) and return
+// the response with its set-cookie header. token is a fresh
+// CSPRNG token (new_session_token) or "" — with "" no session is
+// created and no cookie is set (fail closed).
+priv fn apply_outcome_to(sessions: Vec<Session>, state: Vec<(str, str)>, outcome: Outcome, headers: Vec<(str, str)>, now: u64, session_ttl: u64, token: str) -> (Vec<Session>, Vec<(str, str)>, Response) {
+    let kept_sessions: Vec<Session> = []
+    for session in sessions {
+        if now == 0 || session.expires == 0 || session.expires > now {
+            kept_sessions.push(session.clone())
+        }
+    }
+    let next_state: Vec<(str, str)> = state.clone()
     for pair in outcome.state_push {
-        app.state.push(pair.clone())
+        next_state.push(pair.clone())
     }
-    if outcome.db_insert.len() > 0 && !app.db_path.is_empty() {
-        let db: Db = db_open(app.db_path)
-        for ins in outcome.db_insert {
-            let _ = db_insert(db, ins.0, ins.1.clone())
-        }
-        db_close(mut db)
-    }
-    let resp: Response = outcome.resp
+    let resp: Response = outcome.resp.clone()
     if outcome.session_clear {
-        let token: str = cookie_value(headers, "astro_session")
-        let kept: Vec<Session> = []
-        for session in app.sessions {
-            if session.token != token { kept.push(session.clone()) }
+        let clear_token: str = cookie_value(headers, "astro_session")
+        let remaining: Vec<Session> = []
+        for session in kept_sessions {
+            if session.token != clear_token { remaining.push(session.clone()) }
         }
-        app.sessions = kept
+        kept_sessions = remaining
         resp.headers.push(("set-cookie", "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
-    } else if outcome.session_set.len() > 0 {
-        app.session_counter += 1
-        let material: str = "astro-session:${app.session_counter}:${now}:${outcome.session_set[0].1}"
-        let token: str = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
-        let expires: u64 = if now > 0 { now + app.session_ttl } else { 0 }
-        app.sessions.push(Session { token: token.clone(), data: outcome.session_set.clone(), expires })
+    } else if outcome.session_set.len() > 0 && !token.is_empty() {
+        let expires: u64 = if now > 0 { now + session_ttl } else { 0 }
+        kept_sessions.push(Session { token: token.clone(), data: outcome.session_set.clone(), expires })
         resp.headers.push(("set-cookie",
-            "astro_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${app.session_ttl}"))
+            "astro_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${session_ttl}"))
     }
-    resp
+    (move kept_sessions, move next_state, resp)
+}
+
+// Full request without persistence: i18n locale stripping, session
+// cookie, guards, POST /_actions/<name>, pages. The caller supplies
+// the rows handlers may read (db_rows) and receives pending writes
+// in Outcome.db_insert to apply itself (e.g. astro_db.apply_inserts).
+// Session/state diffs are applied to the app (token from the
+// std.sys.Random CSPRNG — provide std.sys.Host at the root).
+pub fn App.handle_request_outcome(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64, db_rows: Vec<(str, Row)>) -> Outcome needs { std.sys.Random } {
+    app.request_counter += 1
+    let outcome: Outcome = run_request(mut app, method, path, headers, body, now, db_rows, app.request_counter)
+    let token: str = if outcome.session_set.len() > 0 && !outcome.session_clear {
+        new_session_token()
+    } else { "" }
+    let applied = apply_outcome_to(app.sessions.clone(), app.state.clone(), outcome, headers, now, app.session_ttl, token)
+    app.sessions = applied.0
+    app.state = applied.1
+    outcome.resp = applied.2
+    outcome
+}
+
+// Full request with the installed DbHook: loads rows before the
+// handler runs and applies pending inserts after it, refreshing the
+// App.db_rows snapshot. With DbHook.None (no astro-db installed)
+// rows come from the snapshot and inserts stay unpersisted — use
+// handle_request_outcome to apply them manually instead. Session
+// tokens come from the std.sys.Random CSPRNG (32 bytes, hex);
+// provide std.sys.Host at the root.
+pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { DbHook, std.sys.Random } {
+    let db_rows: Vec<(str, Row)> = if app.db_path.is_empty() {
+        app.db_rows.clone()
+    } else {
+        DbHook.load_rows(app.db_path, app.db_tables.clone())
+    }
+    let outcome: Outcome = app.handle_request_outcome(method, path, headers, body, now, db_rows)
+    if outcome.db_insert.len() > 0 && !app.db_path.is_empty() {
+        let _ = DbHook.apply_inserts(app.db_path, outcome.db_insert.clone())
+        app.db_rows = DbHook.load_rows(app.db_path, app.db_tables.clone())
+    }
+    outcome.resp
 }
 
 pub struct Outcome {
@@ -1324,7 +1920,7 @@ priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>,
         query, session_id: session.0.clone(), session_data: session.1.clone(),
         state: app.state.clone(), env: app.env_values.clone(), db_rows: db_rows.clone(),
         method: method.clone(), headers: headers.clone(), body: body.clone(),
-        locals: [], now, request_seq,
+        locals: [], now, request_seq, mdx_components: app.mdx_components.clone(),
     }
     // Middleware chain runs before every route (pages, API, actions,
     // server islands). A middleware returning .Some(response)
@@ -1706,7 +2302,7 @@ pub fn static_file_name(path: str) -> str {
     "${path[1..path.len()]}/index.html"
 }
 
-priv fn ensure_dir(path: str) needs { std.sys.Fs } {
+pub fn ensure_dir(path: str) needs { std.sys.Fs } {
     try { std.sys.Fs.create_dir(path)? } catch { _ => () }
 }
 
@@ -1736,6 +2332,38 @@ pub struct PrerenderReport {
     pub written: u64 = 0,
     pub skipped: u64 = 0,
     pub pages: u64 = 0,
+    // Image variants pre-generated into dist/_image/ (see
+    // ImageVariantRequest); image_generated counts the ones the
+    // hook actually produced, the rest are copied originals.
+    pub image_variants: u64 = 0,
+    pub image_generated: u64 = 0,
+}
+
+// Install the static image variant hook: during prerender it is
+// called once per collected variant with the request and the
+// original file bytes; return variant bytes, or .None to copy the
+// original. Without a hook every variant is a copied original and
+// dist/_image/manifest.json says so ("status": "copied").
+pub fn App.with_image_variant_hook(mut app: App, hook: fn(ImageVariantRequest, Vec<u8>) -> Option<Vec<u8>>) {
+    app.image_variant_hook = .Some(hook)
+}
+
+// Merge variant requests from several rendered pages, deduped.
+priv fn collect_image_variants(bodies: Vec<str>) -> Vec<ImageVariantRequest> {
+    let all: Vec<ImageVariantRequest> = []
+    for body in bodies {
+        for req in image_variant_requests(body) {
+            let duplicate: bool = false
+            for seen in all {
+                if seen.src == req.src && seen.width == req.width
+                    && seen.format == req.format {
+                    duplicate = true
+                }
+            }
+            if !duplicate { all.push(req.clone()) }
+        }
+    }
+    move all
 }
 
 pub fn content_hash(text: str) -> str {
@@ -1762,26 +2390,82 @@ priv fn manifest_hash(manifest: Vec<(str, str)>, file: str) -> str {
     ""
 }
 
-pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+// Hook bytes when a hook is installed and produces some, else a
+// copy of the original. Returns (bytes, status).
+priv fn image_variant_bytes(hook: Option<fn(ImageVariantRequest, Vec<u8>) -> Option<Vec<u8>>>, req: ImageVariantRequest, original: Vec<u8>) -> (Vec<u8>, str) {
+    match hook {
+        .Some(installed) => {
+            let hook_fn: fn(ImageVariantRequest, Vec<u8>) -> Option<Vec<u8>> = installed
+            match hook_fn(req.clone(), original.clone()) {
+                .Some(generated) => {
+                    if generated.len() > 0 {
+                        return (generated.clone(), "generated")
+                    }
+                }
+                .None => (),
+            }
+        }
+        .None => (),
+    }
+    (original.clone(), "copied")
+}
+
+pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Stdio, ImageHook } fails { std.sys.IoError } {
     app.prerender_report(dist)?.written
 }
 
-pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.sys.Fs, std.sys.Stdio, ImageHook } fails { std.sys.IoError } {
     ensure_dir(dist)
     let old_manifest: Vec<(str, str)> = manifest_read(dist)
     let new_manifest: Vec<(str, str)> = []
     let report = PrerenderReport { written: 0, skipped: 0, pages: 0 }
-    let outputs: Vec<(str, str, bool)> = []
+    // Render pages first, then collect the image() variant
+    // requests they emitted, pre-generate dist/_image/<name>-<w>
+    // .<fmt> files (hook bytes when available, copied original
+    // otherwise), and rewrite the HTML to the static files.
+    let rendered: Vec<(str, str, bool)> = []
     for path in app.static_paths() {
         let resp: Response = app.handle(path)
-        outputs.push(("${dist}/${static_file_name(path)}", resp.body, true))
+        rendered.push(("${dist}/${static_file_name(path)}", resp.body, true))
         report.pages += 1
+    }
+    rendered.push(("${dist}/404.html", app.handle("/__astro_404__").body, false))
+    let bodies: Vec<str> = []
+    for output in rendered { bodies.push(output.1.clone()) }
+    let variant_requests: Vec<ImageVariantRequest> = collect_image_variants(bodies)
+    let variant_files: Vec<(str, Vec<u8>)> = []
+    let variant_results: Vec<ImageVariantResult> = []
+    let rewrite_requests: Vec<ImageVariantRequest> = []
+    for req in variant_requests {
+        let original = try { std.sys.Fs.read("${app.static_dir}${req.src}")? } catch { _ => [] }
+        if original.len() == 0 {
+            variant_results.push(ImageVariantResult { request: req.clone(), status: "missing" })
+            continue
+        }
+        let produced = match app.image_variant_hook {
+            .Some(_) => image_variant_bytes(app.image_variant_hook, req.clone(), original.clone()),
+            .None => match ImageHook.variant(original.clone(), req.width, req.format.clone(), req.quality) {
+                .Ok(bytes) => (bytes, "generated"),
+                _ => (original.clone(), "copied"),
+            },
+        }
+        let bytes: Vec<u8> = produced.0.clone()
+        let status: str = produced.1.clone()
+        variant_files.push(("${dist}/_image/${req.out_name}", bytes.clone()))
+        variant_results.push(ImageVariantResult { request: req.clone(), status: status.clone() })
+        rewrite_requests.push(req.clone())
+        report.image_variants += 1
+        if status == "generated" { report.image_generated += 1 }
+    }
+    let outputs: Vec<(str, str, bool)> = []
+    for output in rendered {
+        outputs.push((output.0.clone(),
+            rewrite_image_variant_urls(output.1, rewrite_requests.clone()), output.2))
     }
     ensure_dir("${dist}/_astro")
     outputs.push(("${dist}/_astro/islands.js", islands_loader_js(), false))
     outputs.push(("${dist}/_astro/prefetch.js", prefetch_js(), false))
     outputs.push(("${dist}/_astro/server-islands.js", server_islands_js(), false))
-    outputs.push(("${dist}/404.html", app.handle("/__astro_404__").body, false))
     outputs.push(("${dist}/_headers", headers_file(), false))
     outputs.push(("${dist}/sitemap.xml", sitemap_xml(app), false))
     outputs.push(("${dist}/robots.txt", robots_txt(app), false))
@@ -1822,19 +2506,75 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
             _ => (),
         }
     }
+    // Pre-generated image variants + their manifest, hashed into
+    // the incremental manifest like every other output.
+    if variant_requests.len() > 0 {
+        ensure_dir("${dist}/_image")
+        for variant in variant_files {
+            let file: str = variant.0.clone()
+            let hash: str = std.enc.hex_str(std.hash.blake3(variant.1))
+            new_manifest.push((file.clone(), hash.clone()))
+            let exists: bool = try { let _ = std.sys.Fs.lstat(file)?; true } catch { _ => false }
+            if exists && manifest_hash(old_manifest, file) == hash {
+                report.skipped += 1
+            } else {
+                std.sys.Fs.write_atomic(file, variant.1)?
+                report.written += 1
+                std.sys.Stdio.write_out("image variant ${file}\n")?
+            }
+        }
+        let manifest_file: str = "${dist}/_image/manifest.json"
+        let manifest_json: str = image_variant_manifest_json(variant_results)
+        let manifest_hash_value: str = content_hash(manifest_json)
+        new_manifest.push((manifest_file.clone(), manifest_hash_value.clone()))
+        let manifest_exists: bool = try { let _ = std.sys.Fs.lstat(manifest_file)?; true } catch { _ => false }
+        if manifest_exists && manifest_hash(old_manifest, manifest_file) == manifest_hash_value {
+            report.skipped += 1
+        } else {
+            std.sys.Fs.write_atomic(manifest_file, std.bytes.of_str(manifest_json))?
+            report.written += 1
+            std.sys.Stdio.write_out("image variants manifest ${manifest_file}\n")?
+        }
+    }
     let manifest_text: str = ""
     for pair in new_manifest {
         manifest_text.push("${pair.1} ${pair.0}\n")
     }
     std.sys.Fs.write_atomic("${dist}/.astro-manifest", std.bytes.of_str(manifest_text))?
-    std.sys.Stdio.write_out("prerender: ${report.written} written, ${report.skipped} skipped (unchanged), ${report.pages} pages\n")?
+    std.sys.Stdio.write_out("prerender: ${report.written} written, ${report.skipped} skipped (unchanged), ${report.pages} pages, ${report.image_variants} image variants (${report.image_generated} generated)\n")?
     report
 }
 
 // ------------------------------------------------------------------
-// Dev server: sequential HTTP/1.1, connection-close, static files
+// Server: concurrent worker pool, HTTP/1.1 keep-alive, static files
 // from static_dir at /, islands loader at /_astro/islands.js.
+//
+// Each worker builds its own App through the AppFactory service
+// (stored handler fns cannot cross threads — vena pattern) and
+// pulls connections from a shared queue. Mutable state lives in
+// one Shared<Mutex<SharedState>>: snapshot in under the lock, run
+// the handler unlocked, merge the Outcome diffs back under the
+// lock. A slow handler therefore blocks only its own worker, and
+// sessions/state/db snapshot stay consistent across workers.
+// Keep-alive connections are handed back to the queue after each
+// request when others are waiting (fairness: an idle keep-alive
+// connection never pins a worker while queued connections starve).
 // ------------------------------------------------------------------
+
+pub struct ServeConfig {
+    pub port: u16 = 4321,
+    pub workers: u64 = 8,
+    // One stderr line per request.
+    pub access_log: bool = true,
+}
+
+// One accepted connection plus its keep-alive state (leftover
+// pipelined bytes, requests served so far).
+priv struct ConnState {
+    fd: std.os.Fd,
+    buffer: str,
+    served: u64,
+}
 
 priv fn content_type_for(name: str) -> str {
     if name.ends_with(".css") { return "text/css; charset=utf-8" }
@@ -1846,49 +2586,175 @@ priv fn content_type_for(name: str) -> str {
     "application/octet-stream"
 }
 
-pub fn App.serve(mut app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, Image, Sqlite } fails { std.os.Errno, std.sys.IoError } {
-    let _ = app.migrate_db()
-    let listener = std.os.tcp_listen(0, port, 128)?
+// Serve forever on config.port with a pool of config.workers
+// workers. The caller provides the AppFactory layer plus
+// std.tasks.PoolTasks, std.sys.Host and std.os.Libc at the root
+// (and DbHook/ImageHook layers when those packages are installed).
+// One probe App is built up front to migrate the DB and seed the
+// shared state (sessions/state/db_rows snapshot) workers start
+// from; workers then build their own equivalent Apps.
+pub fn serve(config: ServeConfig) needs { AppFactory, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } fails { std.os.Errno, std.sys.IoError } {
+    let probe = AppFactory.build()
+    let _ = probe.migrate_db()
+    let shared = shared_state_open()
+    defer std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.with_mutex(shared, { mut store =>
+        store.sessions = probe.sessions.clone()
+        store.state = probe.state.clone()
+        store.db_rows = probe.db_rows.clone()
+        store.request_counter = probe.request_counter
+    })
+    let listener = std.os.tcp_listen(0, config.port, 128)?
     defer std.os.close_quiet(move listener)
-    std.sys.Stdio.eprintln("astro-blood dev server on http://0.0.0.0:${port}")
-    while true {
-        let conn = try { std.os.accept(listener)? } catch { _ => continue }
-        serve_conn(mut app, move conn)
+    let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
+    // Room for reconnect bursts: connections beyond the cap are
+    // refused at accept time, so keep the cap well above workers.
+    let queue_cap: u64 = if workers * 64 < 256 { 256 } else { workers * 64 }
+    let queue = std.sync.Channel.new<ConnState>(queue_cap)
+    defer std.sync.Channel.close_drain(move queue, { move state => close_state(move state) })
+    std.sys.Stdio.eprintln("astro-blood server on http://0.0.0.0:${config.port} (${workers} workers)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < workers {
+            tasks.push(fork {
+                worker_loop(queue, config.clone(), move shared.share())
+            })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            enqueue_new(queue, move conn)
+        }
+        for task in move tasks {
+            task.join_ok()
+        }
     }
 }
 
-priv fn unix_now() -> u64 needs { std.sys.Clock } {
-    let ns: i64 = std.sys.Clock.wall().ns
-    if ns <= 0 { return 0 }
-    (ns / 1000000000).to_u64()
-}
-
-priv fn status_text(status: u64) -> str {
-    if status == 200 { return "OK" }
-    if status == 302 { return "Found" }
-    if status == 303 { return "See Other" }
-    if status == 401 { return "Unauthorized" }
-    if status == 404 { return "Not Found" }
-    if status == 405 { return "Method Not Allowed" }
-    if status == 422 { return "Unprocessable Entity" }
-    "OK"
-}
-
-priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, Image, Sqlite } {
-    let buffer: str = ""
-    while buffer.len() < 65536 && !buffer.contains("\r\n\r\n") {
-        let chunk = std.bytes.Bytes.with_capacity(16384)
-        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
-        if n == 0 { break }
-        buffer.push(chunk.to_str() ?? "")
+priv fn worker_loop(queue: std.sync.Channel<ConnState>, config: ServeConfig, move shared: std.sync.Shared<std.sync.Mutex<SharedState>>) needs { AppFactory, std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
+    let app = AppFactory.build()
+    let running: bool = true
+    while running {
+        let received: Option<ConnState> = try { .Some(queue.recv()?) } catch { _ => .None }
+        match move received {
+            .Some(state) => handle_conn(mut app, config, queue, shared, move state),
+            .None => running = false,
+        }
     }
-    let head_end: u64 = try { buffer.find("\r\n\r\n")? } catch { _ => buffer.len() }
-    let head: str = buffer[0..head_end].clone()
-    let body: str = if head_end + 4 <= buffer.len() { buffer[head_end + 4..buffer.len()].clone() } else { "" }
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn close_state(move state: ConnState) needs { std.os.Libc } {
+    std.os.close_quiet(move state.fd)
+}
+
+// Queue a freshly accepted connection; close it when the queue is
+// full (backpressure: excess connections are refused, not parked).
+priv fn enqueue_new(queue: std.sync.Channel<ConnState>, move conn: std.os.Fd) needs { std.os.Libc } {
+    let state = ConnState { fd: move conn, buffer: "", served: 0 }
+    match move requeue(queue, move state) {
+        .Some(full) => close_state(move full),
+        .None => (),
+    }
+}
+
+// Hand a connection back to the worker queue. Returns the state
+// when the queue is full (caller keeps serving inline), .None when
+// queued or when the queue is closed (fd closed here).
+priv fn requeue(queue: std.sync.Channel<ConnState>, move state: ConnState) -> Option<ConnState> needs { std.os.Libc } {
+    match move queue.try_send(move state) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => .Some(move item),
+        .Err(.Closed { item }) => {
+            close_state(move item)
+            .None
+        }
+    }
+}
+
+priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch_fd(std.os.Fd.borrow(conn), std.os.POLLIN)
+    let ready: i32 = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), timeout_ms)? } catch { _ => return true }
+    ready > 0
+}
+
+// Serve one request on a connection, then hand it back to the
+// queue (keep-alive) or close it. Recursion depth is bounded by
+// the 100-request keep-alive cap.
+priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState) needs { std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
+    let conn = move state.fd
+    let buffer: str = state.buffer.clone()
+    let served: u64 = state.served
+    if served >= 100 {
+        std.os.close_quiet(move conn)
+        return
+    }
+    // Never block in recv on an idle keep-alive connection: poll
+    // briefly, and if nothing arrives hand the connection back to
+    // the queue so this worker can serve a waiting connection.
+    // Poll returns immediately when data is ready, so loaded
+    // connections pay one syscall, not the timeout. A fresh
+    // connection (served == 0) skips the poll and blocks in recv
+    // as usual — its first request is already on its way.
+    if served > 0 && split_request(buffer) is .None && !wait_readable(conn, 10) {
+        let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+        match move requeue(queue, move back) {
+            .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+            .None => (),
+        }
+        return
+    }
+    let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
+    if extracted is .None {
+        std.os.close_quiet(move conn)
+        return
+    }
+    let req = extracted ?? {
+        std.os.close_quiet(move conn)
+        return
+    }
+    let close_after: bool = wants_close(req)
+    let resp: Response = dispatch(mut app, shared, req.method.clone(), req.path.clone(), req.headers.clone(), req.body.clone())
+    if config.access_log {
+        std.sys.Stdio.eprintln("${resp.status} ${req.method} ${req.path}")
+    }
+    let ok: bool = write_response(conn, resp, !close_after)
+    served += 1
+    if !ok || close_after || served >= 100 {
+        std.os.close_quiet(move conn)
+        return
+    }
+    let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+    if queue.len() > 0 {
+        match move requeue(queue, move back) {
+            .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+            .None => (),
+        }
+    } else {
+        handle_conn(mut app, config, queue, shared, move back)
+    }
+}
+
+pub struct ParsedRequest {
+    pub method: str = "GET",
+    pub path: str = "/",
+    pub version: str = "1.1",
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+}
+
+// Extract one complete request from a keep-alive buffer, returning
+// the leftover bytes (pipelining) alongside it. .None when the
+// buffer does not yet hold a whole request.
+pub fn split_request(raw: str) -> Option<(ParsedRequest, str)> {
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let head: str = raw[0..head_end].clone()
+    let rest: str = raw[head_end + 4..raw.len()].clone()
     let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0 { return .None }
     let parts: Vec<str> = lines[0].split(" ")
-    let method: str = if parts.len() > 0 { parts[0].clone() } else { "GET".clone() }
-    let path: str = if parts.len() > 1 { parts[1].clone() } else { "/".clone() }
+    if parts.len() < 2 { return .None }
     let headers: Vec<(str, str)> = []
     let content_length: u64 = 0
     let i: u64 = 1
@@ -1911,30 +2777,88 @@ priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.
         }
         i += 1
     }
-    while body.len() < content_length && body.len() < 1048576 {
-        let chunk = std.bytes.Bytes.with_capacity(16384)
-        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
-        if n == 0 { break }
-        body.push(chunk.to_str() ?? "")
+    if rest.len() < content_length { return .None }
+    let version: str = if parts.len() > 2 && parts[2].starts_with("HTTP/") {
+        parts[2][5..parts[2].len()].clone()
+    } else { "1.1" }
+    let req = ParsedRequest {
+        method: parts[0].clone(), path: parts[1].clone(), version,
+        headers, body: rest[0..content_length].clone(),
     }
-    let resp: Response = dispatch(mut app, method.clone(), path.clone(), headers, body)
-    std.sys.Stdio.eprintln("${resp.status} ${method} ${path}")
-    let payload_len: u64 = if resp.bytes.len() > 0 { resp.bytes.len() } else { resp.body.len() }
-    let out_head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${payload_len}\r\n"
-    for pair in resp.headers {
-        out_head.push("${pair.0}: ${pair.1}\r\n")
-    }
-    out_head.push("connection: close\r\n\r\n")
-    let _ = try { std.os.write_all(conn, std.bytes.of_str(out_head))? } catch { _ => () }
-    if resp.bytes.len() > 0 {
-        let _ = try { std.os.write_all(conn, resp.bytes)? } catch { _ => () }
-    } else {
-        let _ = try { std.os.write_all(conn, std.bytes.of_str(resp.body))? } catch { _ => () }
-    }
-    std.os.close_quiet(move conn)
+    .Some((req, rest[content_length..rest.len()].clone()))
 }
 
-priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, Image, Sqlite } {
+// HTTP/1.1 keeps alive unless asked to close; HTTP/1.0 closes
+// unless asked to keep alive.
+pub fn wants_close(req: ParsedRequest) -> bool {
+    for pair in req.headers {
+        if pair.0 == "connection" {
+            let value: str = pair.1.trim().lower()
+            if value == "close" { return true }
+            if value == "keep-alive" { return false }
+        }
+    }
+    req.version == "1.0"
+}
+
+priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<ParsedRequest> needs { std.sys.Net } fails { std.sys.IoError } {
+    while buffer.len() < 1048576 {
+        let split = split_request(buffer)
+        if split is .Some(parts) {
+            buffer = parts.1.clone()
+            return .Some(parts.0.clone())
+        }
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n = std.sys.Net.recv(conn, mut chunk)?
+        if n == 0 { return .None }
+        buffer.push(chunk.to_str() ?? "")
+    }
+    .None
+}
+
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+priv fn status_text(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 302 { return "Found" }
+    if status == 303 { return "See Other" }
+    if status == 401 { return "Unauthorized" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 415 { return "Unsupported Media Type" }
+    if status == 422 { return "Unprocessable Entity" }
+    if status == 501 { return "Not Implemented" }
+    "OK"
+}
+
+priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> bool needs { std.os.Libc } {
+    let payload_len: u64 = if resp.bytes.len() > 0 { resp.bytes.len() } else { resp.body.len() }
+    let head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${payload_len}\r\n"
+    for pair in resp.headers {
+        head.push("${pair.0}: ${pair.1}\r\n")
+    }
+    head.push(if keep_alive { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" })
+    // Head and body in ONE write: two small writes trip Nagle +
+    // delayed ACK and stall the body ~40 ms on some requests.
+    if resp.bytes.len() > 0 {
+        let out: Vec<u8> = std.bytes.of_str(head)
+        for byte in resp.bytes {
+            out.push(byte)
+        }
+        let _ = try { std.os.write_all(conn, out)? } catch { _ => return false }
+    } else {
+        head.push(resp.body)
+        let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
+    }
+    true
+}
+
+priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
     if q < clean.len() { clean = clean[0..q].clone() }
@@ -1961,7 +2885,7 @@ priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>,
         }
     }
     let started: i64 = std.sys.Clock.wall().ns
-    let resp: Response = app.handle_request(method, path, headers, body, unix_now())
+    let resp: Response = handle_shared(mut app, shared, method, path, headers, body, unix_now())
     // Middleware asked for timing (local astro.timing): fill in the
     // measured server time.
     let hi: u64 = 0
@@ -1980,13 +2904,147 @@ priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>,
     resp
 }
 
+// One request through the shared store: snapshot sessions/state/
+// db_rows into the worker app under the lock (assigning the unique
+// request sequence there), run the handler unlocked, then merge
+// the Outcome diffs back under the lock. DB inserts are applied
+// and the row snapshot refreshed inside that same critical
+// section, serializing SQLite writes across workers.
+priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { std.sys.Random, std.sys.Clock, std.sys.Stdio, DbHook } {
+    let request_seq: u64 = std.sync.Shared.with_mutex(shared, { mut store =>
+        store.request_counter += 1
+        app.sessions = store.sessions.clone()
+        app.state = store.state.clone()
+        app.db_rows = store.db_rows.clone()
+        app.request_counter = store.request_counter
+        store.request_counter
+    })
+    let db_rows: Vec<(str, Row)> = if app.db_path.is_empty() {
+        app.db_rows.clone()
+    } else {
+        DbHook.load_rows(app.db_path, app.db_tables.clone())
+    }
+    let outcome: Outcome = run_request(mut app, method, path, headers, body, now, db_rows, request_seq)
+    let token: str = if outcome.session_set.len() > 0 && !outcome.session_clear {
+        new_session_token()
+    } else { "" }
+    let session_ttl: u64 = app.session_ttl
+    let db_path: str = app.db_path.clone()
+    let db_tables: Vec<Table> = app.db_tables.clone()
+    let resp: Response = std.sync.Shared.with_mutex(shared, { mut store =>
+        let applied = apply_outcome_to(store.sessions.clone(), store.state.clone(), outcome, headers, now, session_ttl, token)
+        store.sessions = applied.0
+        store.state = applied.1
+        if outcome.db_insert.len() > 0 && !db_path.is_empty() {
+            // Serialized by this lock, but a concurrent reader can
+            // still make SQLite report busy: retry briefly instead
+            // of silently dropping the insert.
+            let applied_db: bool = false
+            let attempt: u64 = 0
+            while attempt < 10 && !applied_db {
+                applied_db = DbHook.apply_inserts(db_path, outcome.db_insert.clone())
+                if !applied_db {
+                    std.time.sleep(std.time.Duration { ns: 50000000 })
+                }
+                attempt += 1
+            }
+            if !applied_db {
+                std.sys.Stdio.eprintln("warning: db_insert not persisted after retries (${outcome.db_insert.len()} inserts)")
+            }
+            store.db_rows = DbHook.load_rows(db_path, db_tables)
+        }
+        applied.2
+    })
+    resp
+}
+
 // ------------------------------------------------------------------
 // MDX-like: .mdx entries embed components in markdown.
 //   <Counter start="5" />            -> counter island (client:load)
 //   <Callout type="warn">text</Callout> -> styled callout, inner
 //                                          markdown rendered
-// Unknown components are escaped, never passed through raw.
+//   <Badge>new</Badge>               -> badge span
+// Apps register their own components generically:
+//
+//   priv fn card(props: astro.MdxProps) -> str {
+//       "<section class=\"card\"><h3>${astro.esc(props.attr("title"))}</h3>${props.children_html}</section>"
+//   }
+//   app.register_component("Card", card)
+//
+// The renderer receives props (attrs as written: name="v",
+// name='v', name={expr}, name=bare, or a bare boolean name) plus
+// the children both as raw markdown and as rendered HTML (nested
+// registered components inside children render too). A registered
+// component wins over a built-in of the same name; re-registering
+// a name replaces the previous renderer. Unknown components are
+// escaped, never passed through raw.
 // ------------------------------------------------------------------
+
+pub struct MdxProps {
+    pub name: str = "",
+    pub attrs: Vec<(str, str)> = [],
+    pub children_md: str = "",
+    pub children_html: str = "",
+}
+
+pub fn MdxProps.attr(props: MdxProps, name: str) -> str {
+    for pair in props.attrs {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn MdxProps.has(props: MdxProps, name: str) -> bool {
+    for pair in props.attrs {
+        if pair.0 == name { return true }
+    }
+    false
+}
+
+pub struct MdxComponent {
+    pub name: str = "",
+    pub render: fn(MdxProps) -> str,
+}
+
+// Register (or replace) an MDX component renderer on the app.
+pub fn App.register_component(mut app: App, name: str, render: fn(MdxProps) -> str) {
+    let i: u64 = 0
+    while i < app.mdx_components.len() {
+        if app.mdx_components[i].name == name {
+            app.mdx_components[i] = MdxComponent { name: name.clone(), render }
+            return
+        }
+        i += 1
+    }
+    app.mdx_components.push(MdxComponent { name: name.clone(), render })
+}
+
+// Render MDX with this app's registered components.
+pub fn App.render_mdx(app: App, md: str) -> str {
+    mdx_to_html_with(md, app.mdx_components.clone())
+}
+
+// Render a collection entry with this app's registered components.
+pub fn App.render_entry(app: App, entry: Entry) -> str {
+    if entry.kind == "mdx" {
+        mdx_to_html_with(entry.body_md, app.mdx_components.clone())
+    } else {
+        markdown_to_html(entry.body_md)
+    }
+}
+
+// Same from a page handler: ctx carries the app registry.
+pub fn Context.render_entry(ctx: Context, entry: Entry) -> str {
+    if entry.kind == "mdx" {
+        mdx_to_html_with(entry.body_md, ctx.mdx_components.clone())
+    } else {
+        markdown_to_html(entry.body_md)
+    }
+}
+
+pub fn Context.render_mdx(ctx: Context, md: str) -> str {
+    mdx_to_html_with(md, ctx.mdx_components.clone())
+}
 
 priv fn mdx_attr(tag: str, name: str) -> str {
     let needle: str = "${name}=\""
@@ -1997,26 +3055,174 @@ priv fn mdx_attr(tag: str, name: str) -> str {
     rest[0..end].clone()
 }
 
-priv fn mdx_component(tag: str, inner: str) -> Option<str> {
-    if tag.starts_with("<Counter") {
+// Component name at the start of a tag ("<Card ...>" -> "Card"),
+// "" when the tag does not start with a name.
+priv fn mdx_tag_name(tag: str) -> str {
+    if tag.len() < 2 || tag.byte(0) != 60 { return "" }
+    let i: u64 = 1
+    while i < tag.len() {
+        let b: u8 = tag.byte(i)
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 46 || b == 45
+        if !ok { break }
+        i += 1
+    }
+    if i == 1 { return "" }
+    tag[1..i].clone()
+}
+
+// All attrs of a component tag, in source order. Values may be
+// double-quoted, single-quoted, {expression}, or a bare token; a
+// name with no value is a boolean prop ("true").
+priv fn mdx_attrs(tag: str) -> Vec<(str, str)> {
+    let attrs: Vec<(str, str)> = []
+    let name: str = mdx_tag_name(tag)
+    let i: u64 = 1 + name.len()
+    while i < tag.len() {
+        while i < tag.len() && (tag.byte(i) == 32 || tag.byte(i) == 9
+            || tag.byte(i) == 10 || tag.byte(i) == 13) {
+            i += 1
+        }
+        if i >= tag.len() || tag.byte(i) == 62 { break }
+        if tag.byte(i) == 47 { break }
+        let start: u64 = i
+        while i < tag.len() {
+            let b: u8 = tag.byte(i)
+            let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 58 || b == 46
+            if !ok { break }
+            i += 1
+        }
+        if i == start { break }
+        let key: str = tag[start..i].clone()
+        while i < tag.len() && tag.byte(i) == 32 { i += 1 }
+        if i < tag.len() && tag.byte(i) == 61 {
+            i += 1
+            while i < tag.len() && tag.byte(i) == 32 { i += 1 }
+            if i < tag.len() && (tag.byte(i) == 34 || tag.byte(i) == 39) {
+                let quote: u8 = tag.byte(i)
+                i += 1
+                let value_start: u64 = i
+                while i < tag.len() && tag.byte(i) != quote { i += 1 }
+                attrs.push((key, tag[value_start..i].clone()))
+                if i < tag.len() { i += 1 }
+            } else if i < tag.len() && tag.byte(i) == 123 {
+                i += 1
+                let value_start: u64 = i
+                let depth: u64 = 1
+                while i < tag.len() && depth > 0 {
+                    if tag.byte(i) == 123 { depth += 1 }
+                    if tag.byte(i) == 125 { depth -= 1 }
+                    if depth > 0 { i += 1 }
+                }
+                attrs.push((key, tag[value_start..i].clone()))
+                if i < tag.len() { i += 1 }
+            } else {
+                let value_start: u64 = i
+                while i < tag.len() && tag.byte(i) != 32 && tag.byte(i) != 62
+                    && tag.byte(i) != 47 {
+                    i += 1
+                }
+                attrs.push((key, tag[value_start..i].clone()))
+            }
+        } else {
+            attrs.push((key, "true".clone()))
+        }
+    }
+    move attrs
+}
+
+priv fn mdx_lookup(components: Vec<MdxComponent>, name: str) -> Option<fn(MdxProps) -> str> {
+    for component in components {
+        if component.name == name { return .Some(component.render) }
+    }
+    .None
+}
+
+priv fn mdx_component(tag: str, inner: str, components: Vec<MdxComponent>) -> Option<str> {
+    let components: Vec<MdxComponent> = components.clone()
+    let name: str = mdx_tag_name(tag)
+    // Registered user components win over the built-ins.
+    match mdx_lookup(components, name) {
+        .Some(render) => {
+            let props = MdxProps {
+                name: name.clone(),
+                attrs: mdx_attrs(tag),
+                children_md: inner.clone(),
+                children_html: mdx_to_html_with(inner, components),
+            }
+            let render_fn: fn(MdxProps) -> str = render
+            let html: str = render_fn(props).clone()
+            return .Some(html)
+        }
+        .None => (),
+    }
+    if name == "Counter" {
         let start: str = mdx_attr(tag, "start")
-        let n: str = if start.is_empty() { "0" } else { start }
+        let digits: bool = !start.is_empty()
+        let j: u64 = 0
+        while j < start.len() {
+            if start.byte(j) < 48 || start.byte(j) > 57 { digits = false }
+            j += 1
+        }
+        let n: str = if digits { start } else { "0".clone() }
         let html: Html = island_load("counter", "{\"start\": ${n}}",
             html_raw("<button type=\"button\">Count: ${esc(n)}</button>"))
         return .Some(html.render())
     }
-    if tag.starts_with("<Callout") {
+    if name == "Callout" {
         let kind: str = mdx_attr(tag, "type")
-        let cls: str = if kind.is_empty() { "callout" } else { "callout callout-${kind}" }
-        return .Some("<aside class=\"${esc(cls)}\">${markdown_to_html(inner)}</aside>")
+        let cls: str = if kind.is_empty() { "callout".clone() } else { "callout callout-${kind}" }
+        return .Some("<aside class=\"${esc(cls)}\">${mdx_to_html_with(inner, components)}</aside>")
     }
-    if tag.starts_with("<Badge") {
+    if name == "Badge" {
         return .Some("<span class=\"badge\">${esc(inner.trim())}</span>")
     }
     .None
 }
 
+// Index of the matching "</name>" in after, counting nested
+// same-name open tags; after.len() when there is none.
+priv fn mdx_close_at(after: str, name: str) -> u64 {
+    let close_tag: str = "</${name}>"
+    let open_tag: str = "<${name}"
+    let depth: u64 = 1
+    let i: u64 = 0
+    while i < after.len() {
+        let tail: str = after[i..after.len()].clone()
+        if tail.starts_with(close_tag) {
+            depth -= 1
+            if depth == 0 { return i }
+            i += close_tag.len()
+            continue
+        }
+        if tail.starts_with(open_tag) {
+            let next_at: u64 = open_tag.len()
+            let boundary: bool = next_at >= tail.len()
+                || tail.byte(next_at) == 32 || tail.byte(next_at) == 62
+                || tail.byte(next_at) == 47 || tail.byte(next_at) == 10
+                || tail.byte(next_at) == 9
+            if boundary {
+                let gt: u64 = try { tail.find(">")? } catch { _ => tail.len() }
+                if gt < tail.len() && !tail[0..gt + 1].ends_with("/>") {
+                    depth += 1
+                }
+                i += gt + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    after.len()
+}
+
 pub fn mdx_to_html(md: str) -> str {
+    mdx_to_html_with(md, [])
+}
+
+// MDX with an explicit component registry (App.register_component
+// stores one on the app; this is the underlying renderer).
+pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
     let rendered: Vec<str> = []
     let text: str = ""
     let rest: str = md.clone()
@@ -2034,17 +3240,23 @@ pub fn mdx_to_html(md: str) -> str {
         }
         let tag: str = tail[0..gt + 1].clone()
         let after: str = tail[gt + 1..tail.len()].clone()
-        let is_component: bool = tag.len() > 1 && tag.byte(1) >= 65 && tag.byte(1) <= 90
+        let name: str = mdx_tag_name(tag)
+        // Capitalized tags are component candidates; a registered
+        // name is one whatever its case. Anything else is literal
+        // text for the markdown renderer to escape.
+        let is_component: bool = !name.is_empty()
+            && ((name.byte(0) >= 65 && name.byte(0) <= 90)
+                || mdx_lookup(components, name).is_some())
         if !is_component {
             text.push(rest[0..open + 1])
             rest = rest[open + 1..rest.len()].clone()
             continue
         }
         if tag.ends_with("/>") {
-            match mdx_component(tag, "") {
+            match mdx_component(tag, "", components) {
                 .Some(html) => {
                     text.push(rest[0..open])
-                    text.push("\n\nASTROBLOODCOMPONENT${rendered.len()}\n\n")
+                    text.push("\n\nASTROBLOODMDXCOMPONENT${rendered.len()}X\n\n")
                     rendered.push(html)
                     rest = after
                 }
@@ -2056,20 +3268,18 @@ pub fn mdx_to_html(md: str) -> str {
             continue
         }
         // Paired component <Name ...>inner</Name>
-        let name_end: u64 = try { tag.find(" ")? } catch { _ => tag.len() - 1 }
-        let name: str = tag[1..name_end].clone()
         let close_tag: str = "</${name}>"
-        let close_at: u64 = try { after.find(close_tag)? } catch { _ => after.len() }
+        let close_at: u64 = mdx_close_at(after, name)
         if close_at >= after.len() {
             text.push(rest[0..open + 1])
             rest = rest[open + 1..rest.len()].clone()
             continue
         }
         let inner: str = after[0..close_at].clone()
-        match mdx_component(tag, inner) {
+        match mdx_component(tag, inner, components) {
             .Some(html) => {
                 text.push(rest[0..open])
-                text.push("\n\nASTROBLOODCOMPONENT${rendered.len()}\n\n")
+                text.push("\n\nASTROBLOODMDXCOMPONENT${rendered.len()}X\n\n")
                 rendered.push(html)
                 rest = after[close_at + close_tag.len()..after.len()].clone()
             }
@@ -2082,7 +3292,7 @@ pub fn mdx_to_html(md: str) -> str {
     let html: str = markdown_to_html(text)
     let i: u64 = 0
     while i < rendered.len() {
-        html = std.text.replace(html, "<p>ASTROBLOODCOMPONENT${i}</p>", rendered[i])
+        html = std.text.replace(html, "<p>ASTROBLOODMDXCOMPONENT${i}X</p>", rendered[i])
         i += 1
     }
     html
@@ -2227,9 +3437,11 @@ pub fn inject_dev_toolbar(body: str, route: str, locale: str, render_ms: u64, is
     "${body}${bar}"
 }
 
-// /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82 — real resize
-// of a file under static_dir, immutable cache headers.
-priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Image } {
+// /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82 — resize of a
+// file under static_dir via the installed ImageHook layer
+// (astro_image.ImageHook.Stb), immutable cache headers. No handler
+// installed (ImageHook.None): 501.
+priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, ImageHook } {
     let q: u64 = try { path.find("?")? } catch { _ => path.len() }
     let params: Vec<(str, str)> = if q < path.len() {
         parse_form(path[q + 1..path.len()].clone())
@@ -2251,13 +3463,15 @@ priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Imag
     if bytes.len() == 0 {
         return Response { status: 404, content_type: "text/plain", body: "image not found" }
     }
-    match image_resize_width(bytes, width, fmt, quality) {
-        .Some(out) => Response { status: 200,
+    match ImageHook.variant(bytes, width, fmt, quality) {
+        .Ok(out) => Response { status: 200,
             content_type: if fmt == "jpeg" || fmt == "jpg" { "image/jpeg" }
                 else if fmt == "bmp" { "image/bmp" } else { "image/png" },
             bytes: out,
             headers: [("cache-control", "public, max-age=31536000, immutable")] },
-        .None => Response { status: 415, content_type: "text/plain", body: "unsupported image" },
+        .Unsupported => Response { status: 415, content_type: "text/plain", body: "unsupported image" },
+        .NotInstalled => Response { status: 501, content_type: "text/plain",
+            body: "image handler not installed (add the astro-image package and provide astro_image.ImageHook.Stb)" },
     }
 }
 

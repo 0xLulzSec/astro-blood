@@ -58,7 +58,7 @@ pub fn login_page(ctx: astro.Context) -> str {
         .Some(error) => notice = "<p class=\"error\">${astro.esc(error)}</p>",
         .None => (),
     }
-    "<h1>Login</h1><p>Demo session login: any username works.</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/login")}\" data-action-form><label>Username <input name=\"username\" required></label><button type=\"submit\">Login</button><p data-action-result></p></form>"
+    "<h1>Login</h1><p>Demo login: username <code>demo</code>, password <code>astro-blood</code> (verified against a stored argon2id hash; session token is 32 CSPRNG bytes).</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/login")}\" data-action-form><label>Username <input name=\"username\" autocomplete=\"username\" required></label><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label><button type=\"submit\">Login</button><p data-action-result></p></form>"
 }
 
 pub fn account_page(ctx: astro.Context) -> str {

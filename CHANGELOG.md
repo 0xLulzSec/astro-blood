@@ -1,5 +1,62 @@
 # Changelog
 
+## v1.1.0 — split FFI packages, proxy HTTPS, worker pool, secure sessions, markdown/MDX/image
+
+- **FFI split**: core `astro` has no native code and no TLS dep.
+  SQLite moved to optional `astro-db` (`astro_db`), stb image to
+  `astro-image` (`astro_image`), remote/TLS content to
+  `astro-remote` (`astro_remote`); core exposes `DbHook`/`ImageHook`
+  service interfaces with `*.None` defaults (`/_image` answers 501
+  until astro-image is installed). Scaffold `new` fetches only core
+  `astro` from the v1.1.0 tag — verified against a local git tag
+  with no `sqlite3.c` in the tree: scaffold builds and serves
+  (home/blog 200). Example uses all three optional packages.
+- **HTTPS through proxy**: `astro_remote.https_get` honours
+  `HTTPS_PROXY`/`https_proxy` (HTTP CONNECT, Basic auth from
+  userinfo, `NO_PROXY` bypass, fail-closed). Verified live against
+  public internet: raw.githubusercontent.com remote.json fetched
+  over CONNECT+TLS (689 bytes, schema-validated).
+- **Markdown/MDX/image**: setext headings, reference-style links,
+  autolinks + bare URLs; `app.register_component` generic MDX
+  components (props/children, nested, unknown escaped); static
+  adapter pre-generates real image variants into `dist/_image/`
+  via the ImageHook (manifest records generated/copied/missing).
+  WebP: stb_image has no WebP codec, so no WebP decode/encode.
+- Tests 46/46. Package versions 1.1.0.
+
+## Worker pool + secure sessions (in v1.1.0)
+
+- **Worker pool replaces the sequential server**: `astro.serve(astro.ServeConfig { port, workers })`
+  (example `WORKERS` env, default 8). Each worker builds its own
+  App through the new shareable `astro.AppFactory` service (stored
+  handler fns cannot cross threads — vena pattern); connections
+  come from a shared queue. `App.serve(port)` is removed — provide
+  an AppFactory layer + `std.tasks.PoolTasks` at the root (CLI
+  scaffold updated; `.Scheduler` cap granted by the caller).
+- **Shared state stays consistent**: sessions/state/db_rows
+  snapshot/request counter live in one
+  `Shared<Mutex<astro.SharedState>>`, seeded from the first built
+  app. Workers snapshot in under the lock, run handlers unlocked,
+  and merge the mediated Outcome diffs back under the lock —
+  concurrent logins/appends never overwrite each other, DB inserts
+  are serialized + busy-retried. A slow handler blocks only its
+  worker (example `/api/slow`, ~1.6 s, while `/api/health` answers
+  in ~2 ms; 8 parallel health checks max ~7 ms during it).
+- **HTTP/1.1 keep-alive** with pipelined-leftover parsing
+  (`astro.split_request`/`wants_close`), fair requeue so idle
+  keep-alive connections never pin a worker, 100-request cap,
+  one-write responses.
+- **Secure sessions**: tokens are 32 bytes from the
+  `std.sys.Random` CSPRNG, hex-encoded (was BLAKE3 of
+  counter+time+username), fail-closed on CSPRNG error.
+  `App.handle_request`/`handle_request_outcome` now need
+  `std.sys.Random` — provide `std.sys.Host` at the root.
+- **Password auth**: `astro.hash_password`/`verify_password`
+  (argon2id, 19 MiB/t=2/p=1, constant-time compare). Example demo
+  login is `demo` / `astro-blood`, stored only as salt+hash;
+  wrong password/unknown user is rejected with no session cookie;
+  login page gained a password field.
+
 ## v1.0.0 — HTTPS remote content, standalone scaffold, hybrid rendering
 
 - HTTPS remote content: `astro.https_get` / `https_get_with_ca`
