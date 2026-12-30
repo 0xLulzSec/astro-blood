@@ -29,8 +29,15 @@ pub fn about_page(ctx: astro.Context) -> str {
 
 pub fn guestbook_page(ctx: astro.Context) -> str {
     let entries_html: str = ""
-    for entry in ctx.state_all("guestbook") {
-        entries_html.push("<li>${astro.esc(entry)}</li>")
+    let db_rows: Vec<astro.Row> = ctx.db_table_rows("guestbook")
+    if db_rows.len() > 0 {
+        for row in db_rows {
+            entries_html.push("<li>${astro.esc(row.text("name"))}: ${astro.esc(row.text("message"))}</li>")
+        }
+    } else {
+        for entry in ctx.state_all("guestbook") {
+            entries_html.push("<li>${astro.esc(entry)}</li>")
+        }
     }
     let notice: str = ""
     match ctx.query_get("error") {
@@ -40,7 +47,7 @@ pub fn guestbook_page(ctx: astro.Context) -> str {
     if (ctx.query_get("ok") ?? "").is_empty() == false {
         notice = "<p class=\"ok\">Thanks for signing!</p>"
     }
-    "<h1>Guestbook</h1><p>An Astro action: plain form without JS (PRG redirect), fetch JSON with JS.</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/guestbook")}\" data-action-form data-action-reload><label>Name <input name=\"name\" required></label><label>Message <input name=\"message\" required></label><button type=\"submit\">Sign</button><p data-action-result></p></form><ul>${entries_html}</ul>"
+    "<h1>Guestbook</h1><p>Entries persist in SQLite (Astro DB-like). An Astro action: plain form without JS (PRG redirect), fetch JSON with JS.</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/guestbook")}\" data-action-form data-action-reload><label>Name <input name=\"name\" required></label><label>Message <input name=\"message\" required></label><button type=\"submit\">Sign</button><p data-action-result></p></form><ul>${entries_html}</ul>"
 }
 
 pub fn login_page(ctx: astro.Context) -> str {

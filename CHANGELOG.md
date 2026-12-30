@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.5.0 — full markdown, Astro DB, env schema
+
+- Markdown GFM: tables with alignment, task lists, strikethrough,
+  nested lists/blockquotes, heading anchor ids + links, footnotes,
+  ordered lists, images, `javascript:` URL blocking, fenced code
+  with server-side syntax highlighting (keyword/string/comment/
+  number `tok-*` spans). Example post `markdown-full.md` uses all
+  of it; CSS classes in the example stylesheet.
+- Astro DB-like: real SQLite via vendored public-domain
+  amalgamation (fetch script + pinned SHA-256, `sqlite3.c` not
+  committed), schema builder, idempotent migrations, bound-
+  parameter query builder. Framework-mediated access for stored
+  handlers: `result.db_insert` writes, `ctx.db_table_rows` reads.
+  Example guestbook now persists across restarts (verified live).
+- Env schema: typed string/int/bool/url vars, required + defaults,
+  startup validation reporting all problems at once, typed
+  `astro.env`/`env_int`/`env_bool` access. Example declares
+  PORT/SITE_URL/ASTRO_DEV/PRERENDER/DIST_DIR/DB_PATH and refuses
+  to serve on invalid env.
+- Tests 23/23 (markdown GFM, DB CRUD/injection/persistence, env
+  validation, guestbook persistence across app instances).
+
 ## v0.4.0 — dev toolbar, image service, RSS
 
 - Dev toolbar: `ASTRO_DEV=1` (scripts/dev.sh) injects a bottom bar

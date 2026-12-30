@@ -59,12 +59,12 @@ test "frontmatter parsing and schema validation" {
 
 test "markdown subset renders and escapes" {
     let html: str = markdown_to_html("# Title\n\nHello **bold** and `code` and [link](/blog).\n\n- one\n- two\n\n> quote\n\n<script>alert(1)</script>")
-    assert html.contains("<h1>Title</h1>")
+    assert html.contains("<h1 id=\"title\">")
     assert html.contains("<strong>bold</strong>")
     assert html.contains("<code>code</code>")
     assert html.contains("<a href=\"/blog\">link</a>")
     assert html.contains("<li>one</li>")
-    assert html.contains("<blockquote>quote</blockquote>")
+    assert html.contains("<blockquote><p>quote</p></blockquote>")
     assert html.contains("&lt;script&gt;")
     assert !html.contains("<script>alert")
 }
@@ -193,7 +193,7 @@ test "view transitions head is native, no JS" {
 
 test "mdx components render, unknown escaped" {
     let html: str = mdx_to_html("# Hi\n\n<Callout type=\"warn\">Careful **now**</Callout>\n\n<Counter start=\"5\" />\n\n<Badge>new</Badge>\n\n<Nope />")
-    assert html.contains("<h1>Hi</h1>")
+    assert html.contains("<h1 id=\"hi\">")
     assert html.contains("callout-warn")
     assert html.contains("<strong>now</strong>")
     assert html.contains("data-island=\"counter\"")
@@ -253,6 +253,7 @@ test "i18n routing, t fallback, hreflang, localized static paths" {
 }
 
 test "actions: form PRG, JSON validation, session cookie flow" {
+  provide { Sqlite } {
     let app = App.new()
     app.page("/", i18n_home)
     app.action("echo", echo_action)
@@ -291,6 +292,7 @@ test "actions: form PRG, JSON validation, session cookie flow" {
         [("referer", "/guestbook")], "name=", 1000)
     assert form_bad.status == 303
     assert (form_bad.header("location") ?? "").contains("/guestbook?error=Name%20is%20required")
+  }
 }
 
 test "form and json field parsing" {
@@ -301,4 +303,101 @@ test "form and json field parsing" {
     assert json[0].1 == "ch"
     assert json[1].1 == "a\nb"
     assert url_encode("a b&c") == "a%20b%26c"
+}
+
+test "markdown full GFM: table task strike footnote nested quote highlight" {
+    let md: str = "# Judul Besar\n\nTeks ~~coret~~ dan catatan[^1].\n\n| Nama | Skor |\n| :--- | ---: |\n| **ch** | 10 |\n\n- [x] selesai\n- [ ] belum\n  - [x] sub\n\n> luar\n> > dalam\n\n```blood\n// komentar\nlet x: str = \"halo\"\nlet n: u64 = 42\n```\n\n[^1]: isi footnote"
+    let html: str = markdown_to_html(md)
+    assert html.contains("<h1 id=\"judul-besar\">")
+    assert html.contains("href=\"#judul-besar\"")
+    assert html.contains("<del>coret</del>")
+    assert html.contains("<table>")
+    assert html.contains("text-align:left")
+    assert html.contains("text-align:right")
+    assert html.contains("<td style=\"text-align:left\"><strong>ch</strong></td>")
+    assert html.contains("type=\"checkbox\" checked disabled")
+    assert html.contains("type=\"checkbox\" disabled")
+    assert html.contains("<blockquote><p>luar</p><blockquote><p>dalam</p></blockquote></blockquote>")
+    assert html.contains("tok-comment")
+    assert html.contains("tok-keyword")
+    assert html.contains("tok-string")
+    assert html.contains("tok-number")
+    assert html.contains("language-blood")
+    assert html.contains("id=\"fn-1\"")
+    assert html.contains("isi footnote")
+    assert html.contains("href=\"#fnref-1\"")
+    // Ordered list + image + javascript: URL blocked.
+    let html2: str = markdown_to_html("1. satu\n2. dua\n\n![alt](/hero.png)\n\n[x](javascript:alert(1))")
+    assert html2.contains("<ol>")
+    assert html2.contains("<img src=\"/hero.png\" alt=\"alt\"")
+    assert !html2.contains("javascript:")
+    assert markdown_to_html("em — dash ↩ ok").contains("—")
+}
+
+test "db sqlite CRUD, query builder, injection bound, persistence" {
+  provide { Sqlite } {
+    let path: str = "/tmp/astro-blood-test.db"
+    let table = Table.new("guestbook")
+    table.id()
+    table.text("name")
+    table.text("message")
+    table.integer("likes")
+    let db: Db = db_open(path)
+    assert db.raw != 0
+    assert db_migrate(db, [table.clone()])
+    let _ = db_query(db, "delete from guestbook", [])
+    let id1: i64 = db_insert(db, "guestbook",
+        [("name", .Text("ch")), ("message", .Text("halo")), ("likes", .Int(3))])
+    assert id1 > 0
+    // Injection attempt stored as data, table survives.
+    let evil: str = "x'); drop table guestbook; --"
+    let _ = db_insert(db, "guestbook",
+        [("name", .Text(evil.clone())), ("message", .Text("aman")), ("likes", .Int(0))])
+    assert db_count(db, "guestbook") == 2
+    let found: Option<Row> = db_find(db, "guestbook", id1)
+    match found {
+        .Some(row) => assert row.text("name") == "ch",
+        .None => assert false,
+    }
+    let q = Query.new("guestbook")
+    q.where_op("likes", ">", .Int(1))
+    q.order_desc("id")
+    q.limit(10)
+    let rows: Vec<Row> = db_select(db, q)
+    assert rows.len() == 1
+    assert rows[0].int("likes") == 3
+    let q2 = Query.new("guestbook")
+    q2.where_eq("name", .Text(evil.clone()))
+    assert db_select(db, q2).len() == 1
+    db_close(mut db)
+    // Reopen: rows persisted on disk.
+    let db2: Db = db_open(path)
+    assert db_count(db2, "guestbook") == 2
+    assert db_delete(db2, "guestbook", id1)
+    assert db_count(db2, "guestbook") == 1
+    db_close(mut db2)
+  }
+}
+
+test "env schema validation, defaults, typed access" {
+    let schema = EnvSchema.new()
+    schema.int("PORT", "4321")
+    schema.url("SITE_URL", "https://example.com")
+    schema.bool("ASTRO_DEV", "false")
+    schema.required_string("API_KEY")
+    // Missing required + bad int + bad url reported together.
+    let bad = validate_env(schema.clone(),
+        [("PORT", "abc"), ("SITE_URL", "ftp://x")])
+    assert bad.1.len() == 3
+    // Defaults applied, bool normalized from 1.
+    let ok = validate_env(schema,
+        [("API_KEY", "secret"), ("ASTRO_DEV", "1"), ("PORT", "8080")])
+    assert ok.1.len() == 0
+    assert env_value(ok.0, "PORT") == "8080"
+    assert env_value(ok.0, "SITE_URL") == "https://example.com"
+    assert env_value(ok.0, "ASTRO_DEV") == "true"
+    let ctx = Context { env: ok.0 }
+    assert env(ctx, "API_KEY") == "secret"
+    assert env_int(ctx, "PORT") == 8080
+    assert env_bool(ctx, "ASTRO_DEV")
 }

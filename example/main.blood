@@ -16,10 +16,27 @@ pub fn blog_schema() -> astro.Schema {
     }
 }
 
+pub fn guestbook_table() -> astro.Table {
+    let table = astro.Table.new("guestbook")
+    table.id()
+    table.text("name")
+    table.text("message")
+    table.timestamps()
+    move table
+}
+
 pub fn build_app(entries: Vec<astro.Entry>) -> astro.App {
+    build_app_with(entries, [], "")
+}
+
+pub fn build_app_with(entries: Vec<astro.Entry>, env_values: Vec<(str, str)>, db_path: str) -> astro.App {
     let app = astro.App.new()
     app.static_dir = "example/public"
     app.site_url = "https://astro-blood.example.com"
+    app.with_env(env_values)
+    if !db_path.is_empty() {
+        app.with_db(db_path, [guestbook_table()])
+    }
     app.rss_title = "astro-blood blog"
     app.rss_description = "Astro rewritten in pure Blood"
     app.with_layout(root_layout)
@@ -64,6 +81,10 @@ pub fn guestbook_action(input: astro.ActionInput) -> astro.ActionResult {
         return astro.action_error("message", "Message must be at least 3 characters")
     }
     let result: astro.ActionResult = astro.action_ok("Thanks, ${name}!")
+    // Persisted in SQLite when the app has a DB; state_push keeps the
+    // no-DB demo working. The page prefers DB rows when present.
+    result.db_insert.push(("guestbook",
+        [("name", .Text(name.clone())), ("message", .Text(message.clone()))]))
     result.state_push.push(("guestbook", "${name}: ${message}"))
     result
 }
@@ -86,8 +107,30 @@ pub fn logout_action(input: astro.ActionInput) -> astro.ActionResult {
     result
 }
 
+pub fn env_schema() -> astro.EnvSchema {
+    let schema = astro.EnvSchema.new()
+    schema.int("PORT", "4321")
+    schema.url("SITE_URL", "https://astro-blood.example.com")
+    schema.bool("ASTRO_DEV", "false")
+    schema.bool("PRERENDER", "false")
+    schema.string("DIST_DIR", "dist")
+    schema.string("DB_PATH", "example.db")
+    move schema
+}
+
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc, astro.Image } {
+    provide { std.sys.Host, std.os.Libc, astro.Image, astro.Sqlite } {
+        // Env schema validated at startup: fail fast, never serve
+        // with a bad configuration.
+        let loaded_env = astro.load_env(env_schema())
+        if loaded_env.1.len() > 0 {
+            for problem in loaded_env.1 {
+                std.sys.Stdio.eprintln("env error: ${problem}")
+            }
+            std.sys.Stdio.eprintln("refusing to start with invalid env")
+            return
+        }
+        let env_values: Vec<(str, str)> = loaded_env.0
         let loaded = astro.load_collection("example/src/content/blog", blog_schema())
         for problem in loaded.1 {
             std.sys.Stdio.eprintln("content error: ${problem}")
@@ -99,18 +142,18 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
             }
         }
         std.sys.Stdio.eprintln("loaded ${published.len()} blog entries")
-        let app = build_app(published)
+        let db_path: str = astro.env_value(env_values, "DB_PATH")
+        let app = build_app_with(published, env_values.clone(), db_path)
+        app.site_url = astro.env_value(env_values, "SITE_URL")
         // Dev toolbar only with ASTRO_DEV=1 (scripts/dev.sh sets it);
         // prerender/production never inject it.
-        app.dev = (std.sys.Env.var("ASTRO_DEV") ?? "") == "1"
-        let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
-        if prerender_flag == "1" {
-            let dist: str = std.sys.Env.var("DIST_DIR") ?? "dist"
+        app.dev = astro.env_value(env_values, "ASTRO_DEV") == "true"
+        if astro.env_value(env_values, "PRERENDER") == "true" {
+            let dist: str = astro.env_value(env_values, "DIST_DIR")
             let count: u64 = app.prerender(dist)?
             std.sys.Stdio.eprintln("prerendered ${count} pages to ${dist}/")
         } else {
-            let port_text: str = std.sys.Env.var("PORT") ?? "4321"
-            let port: u16 = (std.num.parse_u64(port_text) ?? 4321).to_u16()
+            let port: u16 = (std.num.parse_u64(astro.env_value(env_values, "PORT")) ?? 4321).to_u16()
             app.serve(port)?
         }
     }

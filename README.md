@@ -39,12 +39,18 @@ island components you write.
 | Sessions | Cookie session (`astro_session`, httpOnly, SameSite=Lax, TTL), in-memory store, `ctx.session_get(key)`; actions set/clear sessions, `app.guard("/account", check)` redirects when logged out |
 | Dev server + toolbar | Sequential HTTP/1.1 server in Blood, static files from `public/`; with `ASTRO_DEV=1` a dev toolbar shows route, locale, render ms, island count, sitemap/RSS links — never in prerender/production |
 | RSS | `/rss.xml` from the content collection (newest first, RFC 822 pubDate), alternate link in head, written by the static adapter |
+| Markdown (GFM) | Tables with alignment, task lists, strikethrough, nested lists/quotes, heading anchor ids + links, footnotes, fenced code with server-side syntax highlighting (`tok-*` CSS classes) |
+| Astro DB-like | Real SQLite (vendored amalgamation compiled in): schema builder, migrations, bound-parameter query builder (`where_eq`/`where_op`/`order`/`limit`); actions write via `result.db_insert`, pages read `ctx.db_table_rows("guestbook")` — the example guestbook persists across restarts |
+| Env schema | `astro.EnvSchema` typed vars (string/int/bool/url), required + defaults, validated at startup with fail-fast errors; typed access `astro.env(ctx, "SITE_URL")` / `env_int` / `env_bool` |
 
 ## Quick start
 
 Requires Blood 0.0.28 (`blood --version`).
 
 ```sh
+# one-time: fetch the SQLite amalgamation (public domain, checksum-pinned)
+scripts/fetch-sqlite.sh
+
 # run the example blog (dev server on http://localhost:4321)
 scripts/dev.sh
 # or: blood run example.main
@@ -125,10 +131,41 @@ let loaded = astro.load_collection("example/src/content/blog", schema)
 // loaded.0: valid entries, loaded.1: validation errors
 ```
 
-Markdown support is a safe subset: headings, paragraphs, bold,
-italic, inline code, links, lists, blockquotes, fenced code, and
-horizontal rules. Input is escaped before markup generation, so raw
-HTML in markdown never passes through.
+Markdown is GFM-flavoured: headings with anchor ids, paragraphs,
+bold/italic/strikethrough, inline code, links/images, ordered,
+unordered, nested and task lists, nested blockquotes, GFM tables
+with alignment, footnotes, horizontal rules, and fenced code with
+server-side syntax highlighting (keywords/strings/comments/numbers
+as `tok-*` spans). Input is escaped before markup generation, so
+raw HTML in markdown never passes through, and `javascript:` URLs
+are blocked.
+
+## Astro DB + env schema
+
+```blood
+let table = astro.Table.new("guestbook")
+table.id(); table.text("name"); table.text("message"); table.timestamps()
+app.with_db("example.db", [table])   // migrated on serve
+
+// in an action handler (stored fn, no service needed):
+result.db_insert.push(("guestbook", [("name", .Text(name))]))
+// in a page:
+for row in ctx.db_table_rows("guestbook") { row.text("name") }
+```
+
+Direct driver use (`provide { astro.Sqlite }`): `astro.db_open`,
+`db_migrate`, `db_insert`, `db_select` with `astro.Query`,
+`db_find`, `db_delete`, `db_count` — bound parameters everywhere.
+
+```blood
+let schema = astro.EnvSchema.new()
+schema.int("PORT", "4321")
+schema.url("SITE_URL", "https://example.com")
+schema.bool("ASTRO_DEV", "false")
+schema.required_string("API_KEY")
+let loaded = astro.load_env(schema)  // (values, errors); fail fast on errors
+app.with_env(loaded.0)               // astro.env(ctx, "SITE_URL")
+```
 
 ## Honest limits vs. real Astro
 
@@ -140,9 +177,18 @@ HTML in markdown never passes through.
 - **Codegen is a manual step.** Run `blood run astro_cli.main` after
   adding a page file (Astro watches automatically); page files must
   follow the namespace convention documented in `cli/main.blood`.
-- **Markdown/MDX is a subset**, not full CommonMark/MDX: three
-  built-in MDX components (Counter, Callout, Badge), no imports or
-  expressions inside `.mdx`.
+- **Markdown is GFM-flavoured, not full CommonMark**: no setext
+  headings, reference links, autolinks, or raw HTML blocks; syntax
+  highlighting is a small tokenizer (keywords/strings/comments/
+  numbers), not a grammar. MDX has three built-in components
+  (Counter, Callout, Badge), no imports or expressions.
+- **DB is SQLite only** (no remote/libSQL Astro DB), one file, and
+  the framework opens it per request to load rows / apply action
+  inserts — fine for the sequential dev server, not a connection
+  pool. SSG pages render without DB rows. `sqlite3.c` (8.9 MB) is
+  fetched by `scripts/fetch-sqlite.sh`, not committed.
+- **Env fail-fast prints errors and refuses to serve**, but the
+  process still exits 0 (no exit-code API used yet); check stderr.
 - **Image service is server-side**: `/_image` resizes/transcodes
   PNG/JPEG/BMP (stb) at request time; the static adapter copies
   originals but does not pre-generate variants, so `/_image` URLs
@@ -153,8 +199,7 @@ HTML in markdown never passes through.
   not production traffic. For production, deploy the prerendered
   `dist/` to any static host.
 - **Adapters are static + plain VPS only** (no Cloudflare Workers/
-  Vercel/Netlify Functions SSR adapter, no Tailwind integration,
-  no `astro:db`).
+  Vercel/Netlify Functions SSR adapter, no Tailwind integration).
 - **Sessions/actions state is in-memory, single process** (the
   sequential server owns the app): sessions and action state reset
   on restart and do not survive SSG — guarded/action pages need
@@ -172,7 +217,10 @@ astro/            framework package (namespace astro)
   lib.blood       routing, components, islands, collections,
                   markdown/MDX, SSG, adapters, dev server,
                   image service, RSS, dev toolbar
-  vendor/         stb single-header image libraries (public domain)
+  db.blood        SQLite driver, schema/query builder, migrations
+  env.blood       env schema validation + typed access
+  vendor/         stb image headers + sqlite3.h (public domain);
+                  sqlite3.c fetched, not committed
   lib_tests.blood
 cli/              astro-gen codegen (namespace astro_cli)
 example/          example blog (namespace example)
@@ -186,7 +234,7 @@ example/          example blog (namespace example)
   public/         style.css, counter.js, hero.png, hero.svg
 deploy/           systemd unit + nginx snippet (server adapter)
 docs/DEPLOY.md    static + server deploy guide
-scripts/          dev.sh, build.sh, gen.sh
+scripts/          dev.sh, build.sh, gen.sh, fetch-sqlite.sh, gen-hero.py
 ```
 
 ## Contributing

@@ -19,12 +19,13 @@ test "example site renders home with islands and blog" {
     assert about.status == 200
     assert !about.body.contains("<script")
     let post: astro.Response = app.handle("/blog/hello")
-    assert post.body.contains("<h1>Hello</h1>")
+    assert post.body.contains("<h1 id=\"hello\">")
     assert post.body.contains("<p>Body.</p>")
     assert !post.body.contains("<script")
 }
 
 test "example i18n, guestbook action, login session guard" {
+  provide { astro.Sqlite } {
     let app = build_app([])
     let id_home: astro.Response = app.handle("/id")
     assert id_home.status == 200
@@ -72,4 +73,27 @@ test "example i18n, guestbook action, login session guard" {
         assert path != "/id/account"
     }
     assert has_id
+  }
+}
+
+test "example guestbook persists in sqlite across app instances" {
+  provide { astro.Sqlite } {
+    let path: str = "/tmp/astro-blood-example-test.db"
+    let app = build_app_with([], [], path)
+    assert app.migrate_db()
+    let good: astro.Response = app.handle_request("POST", "/_actions/guestbook",
+        [("content-type", "application/json")],
+        "{\"name\":\"persist\",\"message\":\"tetap ada\"}", 1000)
+    assert good.status == 200
+    // Fresh app instance (simulated restart): entry comes from SQLite.
+    let app2 = build_app_with([], [], path)
+    let page: astro.Response = app2.handle_request("GET", "/guestbook", [], "", 2000)
+    assert page.status == 200
+    assert page.body.contains("persist: tetap ada")
+    // Env schema of the example validates with defaults.
+    let loaded = astro.validate_env(env_schema(), [("PORT", "9999")])
+    assert loaded.1.len() == 0
+    assert astro.env_value(loaded.0, "PORT") == "9999"
+    assert astro.env_value(loaded.0, "DB_PATH") == "example.db"
+  }
 }
