@@ -1,5 +1,60 @@
 # Benchmark: astro-blood vs Astro
 
+## Update 2026-12-31: equivalent sites, page cache, inline counter
+
+Fair head-to-head: **the same site on both frameworks** (`bench/`
+here vs `bench-sites/astro/`, Astro 7.5.5 + @astrojs/node standalone):
+home with a counter, about, one blog post, all prerendered/static,
+byte-equivalent content. Same Python asyncio load generator,
+32 keep-alive connections, 10 s per run, median of 3, interleaved.
+The VM (4 vCPU, 8 GB) was shared with other agent work (load
+average ~2-4), so absolute numbers are a floor for both and run
+variance is large; the interleaving keeps the comparison honest.
+
+What changed in astro-blood: cacheable static pages
+(`app.cache_page`) are rendered once per worker and served from
+memory with ETag/304 and a precompressed gzip variant (session or
+query requests always render fresh); static files and the
+`/_astro/*.js` loaders get the same treatment; loaders trimmed
+further; `astro.counter_island` is a self-contained inline island
+with no generic loader.
+
+### Serving (median of 3 x 10 s, 32 keep-alive, equivalent site)
+
+| Endpoint | astro-blood rps | p50 | p99 | Astro rps | p50 | p99 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET / | **13,314** | 1.3 ms | 53.8 ms | 1,822 | 7.2 ms | 81.3 ms |
+| GET /about | **14,866** | 1.4 ms | 39.4 ms | 5,014 | 3.2 ms | 57.5 ms |
+| GET /blog/hello-astro-blood | **18,138** | 1.3 ms | 6.5 ms | 4,515 | 3.6 ms | 58.6 ms |
+
+0 errors / 0 dropped connections on both sides, every run.
+The full example site (5,023 B home, i18n/middleware/server
+island, now page-cached) measured 8,263 rps median on the same
+generator; its gzip variant is 2,035 B on the wire.
+
+### Every other metric (equivalent site)
+
+| | astro-blood | Astro |
+| --- | ---: | ---: |
+| Home HTML | **191 B** | 233 B |
+| Home JS | **56 B** inline counter | 84 B inline |
+| Example home JS (3 islands + prefetch + server island) | 1,715 B | n/a |
+| Build, warm (median of 3) | **0.10 s** | 1.70 s |
+| dist size | **3,367 B** | 494,268 B (incl. server bundle) |
+| Cold start to first response | **0.007-0.037 s** | 0.21-0.39 s |
+| Server RSS | **3.1 MB** | 88 MB |
+| Connection drops | 0 | 0 |
+
+Honest read: on equivalent content astro-blood now wins every
+measured metric. Caveats: the build number is warm/incremental
+(Blood compiler cache; a cold full example build was 2.0 s), the
+load generator itself saturates around ~18k rps so astro-blood's
+ceiling was not reached, and Astro's dist includes its Node server
+bundle while astro-blood's binary (954 KB) is separate. The
+example site still ships 1,715 B of JS for its three islands +
+prefetch + server island — more than a trivial Astro counter,
+because it does more.
+
 ## Update 2026-12-31: build, shipped JS, connection drops
 
 Three weak points from the first run were fixed and re-measured on a

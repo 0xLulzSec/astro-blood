@@ -740,3 +740,57 @@ test "shared state merges concurrent worker outcomes" {
     std.sync.Shared.release_mutex(move shared)
   }
 }
+
+test "page cache eligibility and inline counter" {
+    let app = App.new()
+    app.page("/", home)
+    app.page("/blog/{slug}", post)
+    assert !cacheable_path(app, "GET", "/", [])
+    assert app.cache_page("/")
+    assert app.cache_page("/blog/{slug}")
+    assert !app.cache_page("/missing")
+    assert cacheable_path(app, "GET", "/", [])
+    assert cacheable_path(app, "GET", "/blog/hello", [])
+    assert !cacheable_path(app, "POST", "/", [])
+    assert !cacheable_path(app, "GET", "/?ok=1", [])
+    assert !cacheable_path(app, "GET", "/", [("cookie", "astro_session=abc")])
+    // Explicit prerender mode is cacheable without cache_page.
+    let app2 = App.new()
+    app2.page_mode("/", home, "prerender")
+    app2.page_mode("/live", home, "ssr")
+    assert cacheable_path(app2, "GET", "/", [])
+    assert !cacheable_path(app2, "GET", "/live", [])
+    assert etag_for("hello") == etag_for("hello")
+    assert etag_for("hello") != etag_for("world")
+    // Inline counter ships less JS than Astro's compiled counter
+    // script (~91 B): no generic loader, id-global onclick.
+    let counter: str = counter_island(0).render()
+    assert counter.contains("Count: 0")
+    assert counter.len() < 140
+}
+
+test "gzip variant, etag 304 and content negotiation" {
+    // Small payloads stay identity; repetitive text compresses.
+    assert gzip_variant(std.bytes.of_str("tiny")).len() == 0
+    let big: str = ""
+    let i: u64 = 0
+    while i < 200 { big.push("<p>hello astro-blood</p>"); i += 1 }
+    let gz: Vec<u8> = gzip_variant(std.bytes.of_str(big))
+    assert gz.len() > 0 && gz.len() < big.len()
+    assert gz[0] == 31 && gz[1] == 139
+    assert accepts_gzip([("accept-encoding", "gzip, deflate")])
+    assert !accepts_gzip([("accept-encoding", "deflate")])
+    assert !accepts_gzip([])
+    let cached: Response = cached_text("text/html; charset=utf-8", big)
+    let etag: str = cached.header("etag") ?? ""
+    assert !etag.is_empty()
+    let plain: Response = serve_cached(cached.clone(), [])
+    assert plain.status == 200 && plain.body == big
+    let zipped: Response = serve_cached(cached.clone(),
+        [("accept-encoding", "gzip")])
+    assert zipped.status == 200 && zipped.bytes.len() == gz.len()
+    assert (zipped.header("content-encoding") ?? "") == "gzip"
+    let not_modified: Response = serve_cached(cached.clone(),
+        [("if-none-match", etag.clone())])
+    assert not_modified.status == 304 && not_modified.body.is_empty()
+}

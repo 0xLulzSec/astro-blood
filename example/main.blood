@@ -78,6 +78,16 @@ pub fn build_app_with(entries: Vec<astro.Entry>, env_values: Vec<(str, str)>, db
     // except /now (prerender = false in its file -> SSR-only);
     // /changelog declares prerender = true.
     app.with_output("hybrid")
+    // Static pages served from the in-memory page cache with
+    // ETag/304 (session/query requests still render fresh).
+    // Dynamic pages (guestbook, login, account, admin, now) are
+    // deliberately not cached.
+    app.cache_page("/")
+    app.cache_page("/about")
+    app.cache_page("/blog")
+    app.cache_page("/blog/{slug}")
+    app.cache_page("/changelog")
+    app.cache_page("/remote")
     move app
 }
 

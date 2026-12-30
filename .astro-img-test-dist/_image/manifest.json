@@ -1,0 +1,4 @@
+[
+  {"src": "/hero.png", "width": 320, "format": "png", "quality": 82, "path": "/_image/hero-320.png", "status": "generated"},
+  {"src": "/hero.png", "width": 640, "format": "png", "quality": 82, "path": "/_image/hero-640.png", "status": "generated"}
+]

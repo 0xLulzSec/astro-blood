@@ -1,0 +1,52 @@
+namespace bench
+
+// Benchmark site: byte-equivalent content to bench/astro (the
+// Astro original) — home with counter, about, one blog post, all
+// prerendered/static. Prerender-mode pages are auto-cached,
+// answers from memory with ETag/304 like Astro's node adapter
+// serving prerendered files.
+
+pub fn home(ctx: astro.Context) -> str {
+    "<!DOCTYPE html><html><head><title>Home</title></head><body><h1>Home</h1>${astro.counter_island(0).render()}</body></html>"
+}
+
+pub fn about(ctx: astro.Context) -> str {
+    "<!DOCTYPE html><html><head><title>About</title></head><body><h1>About</h1></body></html>"
+}
+
+pub fn post(ctx: astro.Context) -> str {
+    "<!DOCTYPE html><html><head><title>Hello</title></head><body><h1>Hello</h1><p>Post body.</p></body></html>"
+}
+
+pub fn build_app() -> astro.App {
+    let app = astro.App.new()
+    app.static_dir = "bench/public"
+    app.page_mode("/", home, "prerender")
+    app.page_mode("/about", about, "prerender")
+    app.page_mode("/blog/hello-astro-blood", post, "prerender")
+    move app
+}
+
+pub layer BenchApp: astro.AppFactory {
+    fn build() -> astro.App {
+        build_app()
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, astro.ImageHook.None, astro.DbHook.None } {
+        let prerender: str = std.sys.Env.var("PRERENDER") ?? ""
+        if prerender == "1" {
+            let app = build_app()
+            let dist: str = std.sys.Env.var("DIST_DIR") ?? "bench/dist"
+            let report = app.prerender_report(dist)?
+            std.sys.Stdio.eprintln("prerendered ${report.pages} pages to ${dist}/")
+        } else {
+            let port: u16 = (std.num.parse_u64(std.sys.Env.var("PORT") ?? "4321") ?? 4321).to_u16()
+            let workers: u64 = std.num.parse_u64(std.sys.Env.var("WORKERS") ?? "8") ?? 8
+            provide { BenchApp, std.tasks.PoolTasks } {
+                astro.serve(astro.ServeConfig { port, workers, access_log: false })?
+            }
+        }
+    }
+}

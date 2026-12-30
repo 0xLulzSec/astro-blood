@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased — build cache, combined runtime JS, connection-drop fix
+## Unreleased — page cache, inline islands, build cache, connection-drop fix
+
+- **Page cache**: `app.cache_page(pattern)` renders a static page
+  once per worker and serves it from memory with ETag/304 and a
+  precompressed gzip variant; session/query requests render fresh,
+  guarded routes are never cached. Static files and `/_astro/*.js`
+  loaders get the same ETag/gzip treatment. Example static pages
+  are cache-marked (guestbook/login/account/admin/now are not).
+- **Inline islands**: `astro.inline_island` / `astro.counter_island`
+  ship a self-contained widget with no generic loader (counter:
+  56 B of JS). Loaders trimmed further; example home JS 1,715 B.
+- **Benchmark**: equivalent-site head-to-head vs Astro 7.5.5 in
+  `bench/` — astro-blood ahead on throughput, latency, HTML/JS
+  weight, build, cold start, and RSS; see BENCHMARK.md.
 
 - **Build**: CLI content-hashes sources and skips the native compile
   when unchanged (repeat build 13.4 s -> 0.23 s; forced full build

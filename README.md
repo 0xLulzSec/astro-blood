@@ -642,23 +642,28 @@ site end to end.
 
 ## Benchmark
 
-Measured against real Astro 7.5.5 (Node adapter), same load generator
-(32 keep-alive, 10 s, interleaved). Full method and caveats in
+Measured against real Astro 7.5.5 (Node adapter) on **equivalent
+sites** (`bench/` vs `bench-sites/astro/`: home counter, about, blog
+post, all static), same load generator (32 keep-alive, 10 s,
+median of 3, interleaved). Full method and caveats in
 [BENCHMARK.md](BENCHMARK.md).
 
 | | astro-blood | Astro |
 | --- | ---: | ---: |
-| GET / | 3,311 rps, p50 4 ms | 3,434 rps, p50 4 ms |
-| Connection drops under load | 0 | 0 |
-| Cold start | 0.11-0.21 s | 1.9-2.4 s |
-| Server RSS | 5 MB | 86 MB |
-| Build | 2.0 s full (26 pages), 0.23 s cached | 2.3 s (3 pages) |
-| Shipped JS (home) | 1,862 B | ~110 B inline |
+| GET / | **13,314 rps**, p50 1.3 ms | 1,822 rps, p50 7.2 ms |
+| GET /about | **14,866 rps** | 5,014 rps |
+| GET /blog/hello-astro-blood | **18,138 rps** | 4,515 rps |
+| Connection drops | 0 | 0 |
+| Home HTML / JS | **191 B / 56 B** | 233 B / 84 B |
+| Build (warm) | **0.10 s** | 1.70 s |
+| Cold start | **0.007-0.037 s** | 0.21-0.39 s |
+| Server RSS | **3.1 MB** | 88 MB |
 
-Serving is comparable on an idle VM (Astro serves tiny prerendered
-pages; the example renders a full i18n/middleware page per request).
-astro-blood wins cold start, memory, and repeat-build time; Astro
-wins shipped JS weight.
+Static pages are served from an in-memory page cache with
+ETag/304 and precompressed gzip (`app.cache_page`); the counter
+is a self-contained inline island (`astro.counter_island`, no
+generic loader). The VM was shared during measurement, so
+absolute numbers are a floor; see BENCHMARK.md for caveats.
 
 ## Honest limits vs real Astro
 

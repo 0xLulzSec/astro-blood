@@ -148,7 +148,22 @@ pub fn island_idle(name: str, props_json: str, fallback: Html) -> Html {
 }
 
 pub fn islands_loader_js() -> str {
-    "window.AstroBlood=window.AstroBlood||(()=>{let r=new Map(),h=e=>{if(e.dataset.hydrated)return;e.dataset.hydrated=1;let f=r.get(e.dataset.island);f&&f(e,JSON.parse(e.dataset.props||'{}'))},s=e=>{let d=e.dataset.directive;if(d=='client:visible'&&window.IntersectionObserver){let o=new IntersectionObserver(x=>x.forEach(y=>y.isIntersecting&&(o.disconnect(),h(e))));o.observe(e)}else d=='client:idle'&&window.requestIdleCallback?requestIdleCallback(()=>h(e)):h(e)},y=()=>document.querySelectorAll('[data-island]').forEach(s);document.readyState=='loading'?addEventListener('DOMContentLoaded',y):y();return{register:(n,f)=>{r.set(n,f);y()},hydrate:y}})();"
+    "window.AstroBlood=window.AstroBlood||(()=>{let r={},h=e=>{let d=e.dataset;if(d.hydrated)return;d.hydrated=1;let f=r[d.island];f&&f(e,JSON.parse(d.props||'{}'))},s=e=>{let d=e.dataset.directive;d=='client:visible'&&window.IntersectionObserver?new IntersectionObserver((x,o)=>x.map(y=>y.isIntersecting&&(o.disconnect(),h(e)))).observe(e):d=='client:idle'&&window.requestIdleCallback?requestIdleCallback(()=>h(e)):h(e)},y=()=>document.querySelectorAll('[data-island]').forEach(s);document.readyState=='loading'?addEventListener('DOMContentLoaded',y):y();return{register:(n,f)=>{r[n]=f;y()},hydrate:y}})();"
+}
+
+// Inline island: self-contained HTML + its own tiny script, no
+// generic loader. For a single trivial widget this ships far less
+// JS than the island registry (a counter is ~57 B of script).
+// The script is author code, emitted verbatim — never pass
+// untrusted input as js.
+pub fn inline_island(html: str, js: str) -> Html {
+    Html { raw: "${html}<script>${js}</script>" }
+}
+
+// Counter widget as an inline island (one per page: id="c").
+pub fn counter_island(start: u64) -> Html {
+    inline_island("<button id=\"c\">Count: ${start}</button>",
+        "let n=${start};c.onclick=e=>e.target.textContent='Count: '+ ++n")
 }
 
 // Script tags for a page body: the loader plus the island component
@@ -1471,6 +1486,10 @@ pub struct Response {
     pub content_type: str = "text/html; charset=utf-8",
     pub body: str = "",
     pub bytes: Vec<u8> = [],
+    // Precompressed gzip variant of body/bytes, computed once when
+    // the response enters a cache (never per request). Empty when
+    // compression does not pay (small or incompressible payload).
+    pub gz_bytes: Vec<u8> = [],
     pub headers: Vec<(str, str)> = [],
 }
 
@@ -1494,6 +1513,12 @@ pub struct Route {
     // (follow app.output), "prerender" = always static, "ssr" =
     // server-only, excluded from dist/ and the sitemap.
     pub mode: str = "",
+    // Serve from the in-memory page cache: rendered once per
+    // worker, then answered from memory with ETag/304 + gzip,
+    // like a prerendered file. Implied by mode "prerender";
+    // App.cache_page opts an auto-mode page in explicitly. Only
+    // for pages whose HTML does not depend on session/state/db.
+    pub cache: bool = false,
 }
 
 pub struct Guard {
@@ -1546,6 +1571,11 @@ pub struct App {
     // given a variant request + original bytes, return variant
     // bytes, or .None to copy the original into dist/_image/.
     pub image_variant_hook: Option<fn(ImageVariantRequest, Vec<u8>) -> Option<Vec<u8>>> = .None,
+    // Rendered page cache, per worker App: path -> response.
+    pub page_cache: Vec<(str, Response)> = [],
+    // Static file cache, per worker App: path -> response (bytes,
+    // ETag, gzip variant). Files are read from disk once.
+    pub static_cache: Vec<(str, Response)> = [],
 }
 
 pub fn App.new() -> App {
@@ -1555,7 +1585,7 @@ pub fn App.new() -> App {
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
         env_values: [], db_path: "", db_tables: [], db_rows: [],
         middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid",
-        mdx_components: [], image_variant_hook: .None }
+        mdx_components: [], image_variant_hook: .None, page_cache: [], static_cache: [] }
 }
 
 // App factory service (vena pattern): stored handler fns are not
@@ -1667,6 +1697,24 @@ pub fn App.set_page_mode(mut app: App, pattern: str, mode: str) -> bool {
     while i < app.routes.len() {
         if app.routes[i].pattern == pattern {
             app.routes[i].mode = mode.clone()
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Mark a registered page cacheable: the server renders it once
+// per worker and then serves it from memory with an ETag
+// (If-None-Match -> 304), bypassing middleware/session/db — the
+// same treatment Astro gives a prerendered page. Requests with a
+// session cookie or a query string always render fresh. Returns
+// false when no route matches the pattern.
+pub fn App.cache_page(mut app: App, pattern: str) -> bool {
+    let i: u64 = 0
+    while i < app.routes.len() {
+        if app.routes[i].pattern == pattern {
+            app.routes[i].cache = true
             return true
         }
         i += 1
@@ -2176,7 +2224,7 @@ priv fn run_action(app: App, name: str, ctx: Context, headers: Vec<(str, str)>, 
 // JSON, show the structured result inline. Without JS the same form
 // posts normally and the server redirects (PRG).
 pub fn actions_js() -> str {
-    "document.querySelectorAll('form[data-action-form]').forEach(f=>{f.addEventListener('submit',async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(f));const r=await fetch(f.action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});const d=await r.json().catch(()=>({}));let out=f.querySelector('[data-action-result]');if(!out){out=document.createElement('p');out.dataset.actionResult='';f.appendChild(out)}out.textContent=d.ok?(d.message||'OK'):Object.values(d.errors||{}).join(' ')||d.message||'Error';if(d.ok&&f.dataset.actionReload!==undefined)location.reload()})});"
+    "document.querySelectorAll('form[data-action-form]').forEach(f=>f.onsubmit=async e=>{e.preventDefault();let r=await fetch(f.action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(f)))}),d=await r.json().catch(()=>({})),o=f.querySelector('[data-action-result]');if(!o){o=document.createElement('p');o.dataset.actionResult='';f.append(o)}o.textContent=d.ok?d.message||'OK':Object.values(d.errors||{}).join(' ')||d.message||'Error';if(d.ok&&f.dataset.actionReload!==undefined)location.reload()});"
 }
 
 pub fn url_encode(text: str) -> str {
@@ -2719,7 +2767,7 @@ priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.L
 // the 100-request keep-alive cap.
 priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState) needs { std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
     let conn = move state.fd
-    let buffer: str = state.buffer.clone()
+    let buffer: str = move state.buffer
     let served: u64 = state.served
     if served >= 10000 {
         std.os.close_quiet(move conn)
@@ -2798,11 +2846,14 @@ pub fn split_request(raw: str) -> Option<(ParsedRequest, str)> {
         if colon < lines[i].len() {
             let name: str = lines[i][0..colon].trim().clone()
             let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
-            let lower: str = ""
+            // Lowercase only when the name actually has capitals
+            // (most clients already send lowercase): one scan, no
+            // per-byte rebuild on the common path.
+            let lower: str = name.clone()
             let j: u64 = 0
             while j < name.len() {
                 let b: u8 = name.byte(j)
-                lower.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+                if b >= 65 && b <= 90 { lower = name.lower(); break }
                 j += 1
             }
             if lower == "content-length" {
@@ -2862,6 +2913,7 @@ priv fn status_text(status: u64) -> str {
     if status == 201 { return "Created" }
     if status == 302 { return "Found" }
     if status == 303 { return "See Other" }
+    if status == 304 { return "Not Modified" }
     if status == 401 { return "Unauthorized" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
@@ -2882,9 +2934,7 @@ priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> boo
     // delayed ACK and stall the body ~40 ms on some requests.
     if resp.bytes.len() > 0 {
         let out: Vec<u8> = std.bytes.of_str(head)
-        for byte in resp.bytes {
-            out.push(byte)
-        }
+        out.push_bytes(resp.bytes)
         let _ = try { std.os.write_all(conn, out)? } catch { _ => return false }
     } else {
         head.push(resp.body)
@@ -2893,33 +2943,136 @@ priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> boo
     true
 }
 
+// Page-cache eligibility: GET, no query string, no session cookie,
+// not dev, and the matched route opted in with App.cache_page and
+// is not behind a guard. Everything else renders fresh.
+priv fn cacheable_path(app: App, method: str, path: str, headers: Vec<(str, str)>) -> bool {
+    if method != "GET" || app.dev || path.contains("?") { return false }
+    if !cookie_value(headers, "astro_session").is_empty() { return false }
+    let split = split_locale(app, path)
+    for guard in app.guards {
+        if match_pattern(guard.pattern, split.1).is_some() { return false }
+    }
+    for route in app.routes {
+        if (route.cache || route.mode == "prerender")
+            && match_pattern(route.pattern, split.1).is_some() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn etag_for(body: str) -> str {
+    etag_for_bytes(std.bytes.of_str(body))
+}
+
+priv fn etag_for_bytes(bytes: Vec<u8>) -> str {
+    "\"${std.enc.hex_str(std.hash.blake3(bytes))[0..16]}\""
+}
+
+// Below this size gzip framing eats the win; serve identity.
+priv fn gzip_variant(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.len() < 512 { return [] }
+    let gz: Vec<u8> = std.compress.gzip.compress(bytes)
+    if gz.len() >= bytes.len() { return [] }
+    move gz
+}
+
+priv fn accepts_gzip(headers: Vec<(str, str)>) -> bool {
+    header_value(headers, "accept-encoding").lower().contains("gzip")
+}
+
+// Answer a cached response: 304 on a matching If-None-Match, the
+// precompressed variant when the client accepts gzip, else the
+// stored response as-is. The stored entry is never mutated.
+priv fn serve_cached(move hit: Response, headers: Vec<(str, str)>) -> Response {
+    if header_value(headers, "if-none-match") == (hit.header("etag") ?? "") {
+        return Response { status: 304, content_type: hit.content_type.clone(),
+            body: "", headers: hit.headers.clone() }
+    }
+    if hit.gz_bytes.len() > 0 && accepts_gzip(headers) {
+        let resp: Response = hit.clone()
+        resp.bytes = resp.gz_bytes.clone()
+        resp.body = ""
+        resp.gz_bytes = []
+        resp.headers.push(("content-encoding", "gzip"))
+        resp.headers.push(("vary", "accept-encoding"))
+        return resp
+    }
+    hit
+}
+
+// A cache-ready text response (loaders, static text): ETag +
+// must-revalidate + precompressed variant, built once.
+priv fn cached_text(content_type: str, body: str) -> Response {
+    Response { status: 200, content_type: content_type.clone(), body: body.clone(),
+        gz_bytes: gzip_variant(std.bytes.of_str(body)),
+        headers: [("etag", etag_for(body)),
+            ("cache-control", "public, max-age=0, must-revalidate")] }
+}
+
 priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
     if q < clean.len() { clean = clean[0..q].clone() }
     if clean == "/_astro/islands.js" {
-        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: islands_loader_js() }
+        return serve_cached(cached_text("text/javascript; charset=utf-8", islands_loader_js()), headers)
     }
     if clean == "/_astro/actions.js" {
-        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: actions_js() }
+        return serve_cached(cached_text("text/javascript; charset=utf-8", actions_js()), headers)
     }
     if clean == "/_astro/prefetch.js" {
-        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: prefetch_js() }
+        return serve_cached(cached_text("text/javascript; charset=utf-8", prefetch_js()), headers)
     }
     if clean == "/_astro/server-islands.js" {
-        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: server_islands_js() }
+        return serve_cached(cached_text("text/javascript; charset=utf-8", server_islands_js()), headers)
     }
     if method == "GET" && clean == "/_image" {
         return image_endpoint(app, path)
     }
     if method == "GET" && clean.contains(".") && !clean.contains("..") {
+        for pair in app.static_cache {
+            if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
+        }
         let file: str = "${app.static_dir}${clean}"
         let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
         if bytes.len() > 0 {
-            return Response { status: 200, content_type: content_type_for(clean), bytes }
+            let content_type: str = content_type_for(clean)
+            let compressible: bool = content_type.starts_with("text/")
+                || content_type == "image/svg+xml"
+            let stored = Response { status: 200, content_type,
+                gz_bytes: if compressible { gzip_variant(bytes.clone()) } else { [] },
+                headers: [("etag", etag_for_bytes(bytes.clone())),
+                    ("cache-control", "public, max-age=0, must-revalidate")],
+                bytes }
+            app.static_cache.push((clean.clone(), stored.clone()))
+            return serve_cached(stored, headers)
         }
     }
     let started: i64 = std.sys.Clock.wall().ns
+    // Fast path: cacheable static pages answer from memory.
+    if cacheable_path(app, method, path, headers) {
+        for pair in app.page_cache {
+            if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
+        }
+        let fresh: Response = handle_shared(mut app, shared, method, path, headers, body, unix_now())
+        if fresh.status == 200 && fresh.content_type.contains("text/html")
+            && fresh.header("set-cookie").is_none() {
+            let stored: Response = fresh.clone()
+            stored.headers = []
+            for pair in fresh.headers {
+                if pair.0 != "x-request-id" && pair.0 != "x-response-time-ms" {
+                    stored.headers.push(pair.clone())
+                }
+            }
+            stored.headers.push(("etag", etag_for(stored.body)))
+            stored.headers.push(("cache-control", "public, max-age=0, must-revalidate"))
+            stored.gz_bytes = gzip_variant(std.bytes.of_str(stored.body))
+            app.page_cache.push((clean.clone(), stored.clone()))
+            return serve_cached(stored, headers)
+        }
+        return fresh
+    }
     let resp: Response = handle_shared(mut app, shared, method, path, headers, body, unix_now())
     // Middleware asked for timing (local astro.timing): fill in the
     // measured server time.
@@ -3598,7 +3751,7 @@ pub fn server_island(name: str, fallback: Html) -> Html {
 }
 
 pub fn server_islands_js() -> str {
-    "document.querySelectorAll('[data-server-island]').forEach(e=>fetch('/_server-island/'+encodeURIComponent(e.dataset.serverIsland)).then(r=>r.ok?r.text():Promise.reject()).then(h=>e.innerHTML=h).catch(()=>{}));"
+    "document.querySelectorAll('[data-server-island]').forEach(e=>fetch('/_server-island/'+e.dataset.serverIsland).then(r=>r.ok&&r.text()).then(h=>h&&(e.innerHTML=h)).catch(()=>{}));"
 }
 
 // Script tag for server islands, emitted only when the page body
@@ -3622,7 +3775,7 @@ pub fn prefetch_link(href: str, text: str, mode: str) -> Html {
 }
 
 pub fn prefetch_js() -> str {
-    "(()=>{let c=navigator.connection;if(c&&(c.saveData||/2g/.test(c.effectiveType||'')))return;let d=new Set(),w=h=>{let u=new URL(h,location.href);if(u.origin!=location.origin||d.has(u.href))return;d.add(u.href);let l=document.createElement('link');l.rel='prefetch';l.href=u;document.head.append(l)},o=window.IntersectionObserver&&new IntersectionObserver(x=>x.forEach(e=>e.isIntersecting&&w(e.target.href)));document.querySelectorAll('a[data-astro-prefetch]').forEach(a=>{let m=a.dataset.astroPrefetch||'hover';m=='viewport'&&o?o.observe(a):m=='load'?requestIdleCallback(()=>w(a.href)):m!='false'&&(a.onmouseenter=()=>w(a.href))})})();"
+    "(()=>{let c=navigator.connection;if(c&&(c.saveData||/2g/.test(c.effectiveType||'')))return;let d=new Set,w=h=>{let u=new URL(h,location);if(u.origin==location.origin&&!d.has(u+'')){d.add(u+'');let l=document.createElement('link');l.rel='prefetch';l.href=u;document.head.append(l)}},o=window.IntersectionObserver&&new IntersectionObserver(x=>x.map(e=>e.isIntersecting&&w(e.target.href)));document.querySelectorAll('a[data-astro-prefetch]').forEach(a=>{let m=a.dataset.astroPrefetch;m=='viewport'&&o?o.observe(a):m=='load'?requestIdleCallback(()=>w(a.href)):m!='false'&&(a.onmouseenter=()=>w(a.href))})})();"
 }
 
 pub fn prefetch_scripts(body: str) -> str {
