@@ -1,7 +1,15 @@
 Package {
     name: "astro"
-    version: "0.3.0"
-    ffi: Ffi {}
+    version: "0.4.0"
+    ffi: Ffi {
+        symbols: ["astro_img_*", "memcpy"]
+        common: Link {
+            c_sources: ["vendor/astro_image.c"]
+            include_dirs: ["vendor"]
+        }
+        linux: Link { libs: ["m"] }
+        macos: Link { libs: ["m"] }
+    }
     caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
 }

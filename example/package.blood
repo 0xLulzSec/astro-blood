@@ -1,11 +1,11 @@
 Package {
     name: "example"
-    version: "0.3.0"
+    version: "0.4.0"
     entry: "example.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Stdio]
     deps: [
-        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio] }
+        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Clock, .Env, .Fs, .Net, .Stdio], allow_ffi: true }
     ]
 }

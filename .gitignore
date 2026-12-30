@@ -1,3 +1,4 @@
 dist/
 .blood/
 package.lock
+example/public/hero.png

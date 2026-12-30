@@ -7,7 +7,7 @@ file-based routing, content collections, static generation — rebuilt
 as a native Blood framework that compiles to **one binary** with no
 Node.js, no npm, and no runtime dependencies.
 
-> Status: early proof of concept (v0.3.0), built and tested on
+> Status: early proof of concept (v0.4.0), built and tested on
 > Blood 0.0.28. This is an independent reimplementation of Astro's
 > *concepts*; it is not affiliated with or endorsed by the Astro
 > project.
@@ -32,12 +32,13 @@ island components you write.
 | `.astro` components, props, slots | Components are plain Blood functions returning `astro.Html`; props are parameters, the default slot is an `Html` parameter, named slots are extra parameters. Text is escaped by default |
 | Static generation (SSG) | `app.prerender("dist")` writes every static route plus one page per collection entry, copies `public/`, emits the island loader |
 | Deploy adapters | Static: dist/ ships `404.html`, `_headers`, `sitemap.xml`, `robots.txt` for Cloudflare Pages/Netlify/GitHub Pages. Server: same binary under systemd + nginx (templates in `deploy/`, guide `docs/DEPLOY.md`) |
-| `<Image>` component | `astro.image(src, alt, widths)` emits responsive `srcset`/`sizes` markup with lazy loading |
+| `<Image>` component + image service | `astro.image(src, alt, widths)` emits `srcset` to `/_image?src=&w=&fmt=` — a real resize/transcode endpoint (vendored stb, compiled into the binary) with immutable cache headers; SVG passes through |
 | View transitions | `astro.view_transitions_head()` — native same-origin transitions, no JavaScript |
 | i18n routing | `app.with_i18n(["en", "id"], "en")` — default locale unprefixed (`/about`), others prefixed (`/id/about`); `astro.t(ctx, key)` dictionaries with fallback, `astro.hreflang_head(ctx)` alternate + x-default links, SSG prerenders every locale |
 | Actions | `app.action("guestbook", handler)` at `POST /_actions/<name>` — plain HTML form works without JS (PRG redirect, `?ok=1` / `?error=…`), fetch JSON gets structured `{ok, message, errors}` with 422 on validation failure; `/_astro/actions.js` progressively enhances `data-action-form` forms |
 | Sessions | Cookie session (`astro_session`, httpOnly, SameSite=Lax, TTL), in-memory store, `ctx.session_get(key)`; actions set/clear sessions, `app.guard("/account", check)` redirects when logged out |
-| Dev server | Sequential HTTP/1.1 server in Blood, static files from `public/` |
+| Dev server + toolbar | Sequential HTTP/1.1 server in Blood, static files from `public/`; with `ASTRO_DEV=1` a dev toolbar shows route, locale, render ms, island count, sitemap/RSS links — never in prerender/production |
+| RSS | `/rss.xml` from the content collection (newest first, RFC 822 pubDate), alternate link in head, written by the static adapter |
 
 ## Quick start
 
@@ -81,7 +82,7 @@ action validates (422 JSON), accepts form posts (303 PRG), and lists
 entries; `/account` redirects to `/login` until the demo login sets
 a session cookie, logout clears it; SSG writes 20 pages (both
 locales, guarded routes excluded) plus assets to `dist/`;
-`blood test` passes 16/16.
+`blood test` passes 19/19.
 
 ## Writing a page
 
@@ -142,8 +143,11 @@ HTML in markdown never passes through.
 - **Markdown/MDX is a subset**, not full CommonMark/MDX: three
   built-in MDX components (Counter, Callout, Badge), no imports or
   expressions inside `.mdx`.
-- **Image component emits markup only** (`?w=` variant convention);
-  it does not resize or transcode images.
+- **Image service is server-side**: `/_image` resizes/transcodes
+  PNG/JPEG/BMP (stb) at request time; the static adapter copies
+  originals but does not pre-generate variants, so `/_image` URLs
+  need the server adapter (or a CDN in front). No WebP/AVIF encode,
+  no EXIF handling.
 - **Dev server is sequential** (one connection at a time,
   connection-close), meant for local development and SSG preview —
   not production traffic. For production, deploy the prerendered
@@ -166,7 +170,9 @@ HTML in markdown never passes through.
 ```
 astro/            framework package (namespace astro)
   lib.blood       routing, components, islands, collections,
-                  markdown/MDX, SSG, adapters, dev server
+                  markdown/MDX, SSG, adapters, dev server,
+                  image service, RSS, dev toolbar
+  vendor/         stb single-header image libraries (public domain)
   lib_tests.blood
 cli/              astro-gen codegen (namespace astro_cli)
 example/          example blog (namespace example)
@@ -177,7 +183,7 @@ example/          example blog (namespace example)
   layouts.blood   root layout
   components.blood
   src/content/blog/*.md, *.mdx
-  public/         style.css, counter.js, hero.svg
+  public/         style.css, counter.js, hero.png, hero.svg
 deploy/           systemd unit + nginx snippet (server adapter)
 docs/DEPLOY.md    static + server deploy guide
 scripts/          dev.sh, build.sh, gen.sh

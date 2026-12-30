@@ -164,20 +164,69 @@ pub fn island_scripts(body: str, component_srcs: Vec<str>) -> str {
 }
 
 // ------------------------------------------------------------------
-// Image component: responsive srcset markup. Variants are requested
-// with the ?w= convention (serve them from your image pipeline or
-// pre-generate the files); the component only emits markup.
+// Image service: real resize/transcode via the public-domain stb
+// single-header libraries vendored in astro/vendor (compiled into
+// the binary, FFI). The dev/server adapter serves variants at
+//   /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82
+// with immutable cache headers; the image component emits srcset
+// URLs pointing there. SVG sources are passed through untouched.
 // ------------------------------------------------------------------
 
+pub shareable extern service Image {
+    fn info(@ptr data: [u8], len: i32, mut w: i32, mut h: i32, mut comp: i32) -> i32 = "astro_img_info"
+    fn transform(@ptr data: [u8], len: i32, mode: i32, tw: i32, th: i32, quality: i32, format: i32, mut out_len: i32) -> u64 = "astro_img_transform"
+    fn free(ptr: u64) = "astro_img_free"
+    fn memcpy(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+}
+
+pub struct ImageInfo {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub channels: u64 = 0,
+}
+
+pub fn image_info(bytes: Vec<u8>) -> Option<ImageInfo> needs { Image } {
+    let w: i32 = 0
+    let h: i32 = 0
+    let comp: i32 = 0
+    if Image.info(bytes, bytes.len().to_i32(), mut w, mut h, mut comp) == 0 { return .None }
+    .Some(ImageInfo { width: w.to_u64(), height: h.to_u64(), channels: comp.to_u64() })
+}
+
+// Resize to width (aspect kept), encode png|jpeg|bmp. .None on
+// undecodable input or bad parameters.
+pub fn image_resize_width(bytes: Vec<u8>, width: u64, format: str, quality: u64) -> Option<Vec<u8>> needs { Image } {
+    if width == 0 || width > 8192 { return .None }
+    let code: i32 = if format == "jpeg" || format == "jpg" { 1 } else if format == "bmp" { 2 } else { 0 }
+    let q: u64 = if quality == 0 { 82 } else if quality > 100 { 100 } else { quality }
+    let out_len: i32 = 0
+    let ptr: u64 = Image.transform(bytes, bytes.len().to_i32(), 1, width.to_i32(), 0, q.to_i32(), code, mut out_len)
+    if ptr == 0 || out_len <= 0 { return .None }
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < out_len.to_u64() { buf.push(0); i += 1 }
+    let _ = Image.memcpy(mut buf, ptr, out_len.to_u64())
+    Image.free(ptr)
+    .Some(buf)
+}
+
+pub fn image_variant_url(src: str, width: u64) -> str {
+    "/_image?src=${url_encode(src)}&w=${width}"
+}
+
 pub fn image(src: str, alt: str, widths: Vec<u64>) -> Html {
+    if src.ends_with(".svg") {
+        return Html { raw: "<img src=\"${esc(src)}\" alt=\"${esc(alt)}\" loading=\"lazy\" decoding=\"async\">" }
+    }
     let srcset: str = ""
     let first: bool = true
     for w in widths {
         if !first { srcset.push(", ") }
         first = false
-        srcset.push("${src}?w=${w} ${w}w")
+        srcset.push("${image_variant_url(src, w)} ${w}w")
     }
-    Html { raw: "<img src=\"${esc(src)}\" srcset=\"${esc(srcset)}\" sizes=\"(max-width: 720px) 100vw, 720px\" alt=\"${esc(alt)}\" loading=\"lazy\" decoding=\"async\">" }
+    let fallback: str = if widths.len() > 0 { image_variant_url(src, widths[widths.len() - 1]) } else { src.clone() }
+    Html { raw: "<img src=\"${esc(fallback)}\" srcset=\"${esc(srcset)}\" sizes=\"(max-width: 720px) 100vw, 720px\" alt=\"${esc(alt)}\" loading=\"lazy\" decoding=\"async\">" }
 }
 
 // ------------------------------------------------------------------
@@ -514,6 +563,7 @@ pub struct Response {
     pub status: u64 = 200,
     pub content_type: str = "text/html; charset=utf-8",
     pub body: str = "",
+    pub bytes: Vec<u8> = [],
     pub headers: Vec<(str, str)> = [],
 }
 
@@ -562,12 +612,17 @@ pub struct App {
     pub session_ttl: u64 = 86400,
     pub session_counter: u64 = 0,
     pub state: Vec<(str, str)> = [],
+    pub dev: bool = false,
+    pub rss_title: str = "astro-blood",
+    pub rss_description: str = "Latest posts",
+    pub rss_base: str = "/blog",
 }
 
 pub fn App.new() -> App {
     App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "",
         locales: [], default_locale: "en", translations: [], actions: [], guards: [],
-        sessions: [], session_ttl: 86400, session_counter: 0, state: [] }
+        sessions: [], session_ttl: 86400, session_counter: 0, state: [],
+        dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog" }
 }
 
 // i18n: default locale unprefixed (/about), other locales prefixed
@@ -752,6 +807,14 @@ priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>,
         translations: app.translations.clone(), site_url: app.site_url.clone(),
         query, session_id: session.0.clone(), session_data: session.1.clone(),
         state: app.state.clone(),
+    }
+    if method == "GET" && split.1 == "/rss.xml" {
+        return Outcome { resp: Response { status: 200,
+            content_type: "application/rss+xml; charset=utf-8", body: rss_xml(app) } }
+    }
+    if method == "GET" && split.1 == "/sitemap.xml" {
+        return Outcome { resp: Response { status: 200,
+            content_type: "application/xml; charset=utf-8", body: sitemap_xml(app) } }
     }
     if method == "POST" && split.1.starts_with("/_actions/") {
         let name: str = split.1[10..split.1.len()].clone()
@@ -1099,7 +1162,7 @@ priv fn content_type_for(name: str) -> str {
     "application/octet-stream"
 }
 
-pub fn App.serve(mut app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
+pub fn App.serve(mut app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, Image } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, port, 128)?
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("astro-blood dev server on http://0.0.0.0:${port}")
@@ -1124,7 +1187,7 @@ priv fn status_text(status: u64) -> str {
     "OK"
 }
 
-priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, Image } {
     let buffer: str = ""
     while buffer.len() < 65536 && !buffer.contains("\r\n\r\n") {
         let chunk = std.bytes.Bytes.with_capacity(16384)
@@ -1169,16 +1232,22 @@ priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.
     }
     let resp: Response = dispatch(mut app, method.clone(), path.clone(), headers, body)
     std.sys.Stdio.eprintln("${resp.status} ${method} ${path}")
-    let out_head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\n"
+    let payload_len: u64 = if resp.bytes.len() > 0 { resp.bytes.len() } else { resp.body.len() }
+    let out_head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${payload_len}\r\n"
     for pair in resp.headers {
         out_head.push("${pair.0}: ${pair.1}\r\n")
     }
     out_head.push("connection: close\r\n\r\n")
-    let _ = try { std.os.write_all(conn, std.bytes.of_str("${out_head}${resp.body}"))? } catch { _ => () }
+    let _ = try { std.os.write_all(conn, std.bytes.of_str(out_head))? } catch { _ => () }
+    if resp.bytes.len() > 0 {
+        let _ = try { std.os.write_all(conn, resp.bytes)? } catch { _ => () }
+    } else {
+        let _ = try { std.os.write_all(conn, std.bytes.of_str(resp.body))? } catch { _ => () }
+    }
     std.os.close_quiet(move conn)
 }
 
-priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
+priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, Image } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
     if q < clean.len() { clean = clean[0..q].clone() }
@@ -1188,17 +1257,24 @@ priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>,
     if clean == "/_astro/actions.js" {
         return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: actions_js() }
     }
+    if method == "GET" && clean == "/_image" {
+        return image_endpoint(app, path)
+    }
     if method == "GET" && clean.contains(".") && !clean.contains("..") {
         let file: str = "${app.static_dir}${clean}"
         let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
         if bytes.len() > 0 {
-            let text: str = try { str.from_utf8(bytes)? } catch { _ => "" }
-            if !text.is_empty() {
-                return Response { status: 200, content_type: content_type_for(clean), body: text }
-            }
+            return Response { status: 200, content_type: content_type_for(clean), bytes }
         }
     }
-    app.handle_request(method, path, headers, body, unix_now())
+    let started: i64 = std.sys.Clock.wall().ns
+    let resp: Response = app.handle_request(method, path, headers, body, unix_now())
+    if app.dev && resp.status == 200 && resp.content_type.contains("text/html") {
+        let elapsed_ms: u64 = ((std.sys.Clock.wall().ns - started) / 1000000).to_u64()
+        let split = split_locale(app, clean)
+        resp.body = inject_dev_toolbar(resp.body, clean, split.0, elapsed_ms, count_islands(resp.body))
+    }
+    resp
 }
 
 // ------------------------------------------------------------------
@@ -1348,5 +1424,136 @@ priv fn write_adapter_files(app: App, dist: str) needs { std.sys.Fs, std.sys.Std
     std.sys.Fs.write_atomic("${dist}/_headers", std.bytes.of_str(headers_file()))?
     std.sys.Fs.write_atomic("${dist}/sitemap.xml", std.bytes.of_str(sitemap_xml(app)))?
     std.sys.Fs.write_atomic("${dist}/robots.txt", std.bytes.of_str(robots_txt(app)))?
-    std.sys.Stdio.write_out("adapter: 404.html _headers sitemap.xml robots.txt\n")?
+    std.sys.Fs.write_atomic("${dist}/rss.xml", std.bytes.of_str(rss_xml(app)))?
+    std.sys.Stdio.write_out("adapter: 404.html _headers sitemap.xml robots.txt rss.xml\n")?
+}
+
+// ------------------------------------------------------------------
+// RSS feed from the content collection: /rss.xml (also written by
+// the static adapter). Items sorted newest first; pubDate is
+// RFC 822 derived from the YYYY-MM-DD frontmatter date.
+// ------------------------------------------------------------------
+
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy: i64 = if m <= 2 { y - 1 } else { y }
+    let era: i64 = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe: i64 = yy - era * 400
+    let mp: i64 = if m > 2 { m - 3 } else { m + 9 }
+    let doy: i64 = (153 * mp + 2) / 5 + d - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn rfc822_date(ymd: str) -> str {
+    if ymd.len() != 10 { return "" }
+    let y: i64 = (std.num.parse_u64(ymd[0..4].clone()) ?? 1970).to_i64()
+    let m: i64 = (std.num.parse_u64(ymd[5..7].clone()) ?? 1).to_i64()
+    let d: i64 = (std.num.parse_u64(ymd[8..10].clone()) ?? 1).to_i64()
+    let days: i64 = days_from_civil(y, m, d)
+    let dow: i64 = ((days % 7) + 11) % 7
+    let dow_names: Vec<str> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    let mon_names: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let mon: str = if m >= 1 && m <= 12 { mon_names[(m - 1).to_u64()].clone() } else { "Jan" }
+    "${dow_names[dow.to_u64()]} ${d} ${mon} ${y} 00:00:00 GMT"
+}
+
+pub fn rss_xml(app: App) -> str {
+    let entries: Vec<Entry> = app.entries.clone()
+    let i: u64 = 0
+    while i < entries.len() {
+        let j: u64 = 0
+        while j + 1 < entries.len() - i {
+            if entries[j].field("date") < entries[j + 1].field("date") {
+                let tmp: Entry = entries[j].clone()
+                entries[j] = entries[j + 1].clone()
+                entries[j + 1] = tmp
+            }
+            j += 1
+        }
+        i += 1
+    }
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>"
+    out.push("<title>${esc(app.rss_title)}</title>")
+    out.push("<link>${esc(app.site_url)}/</link>")
+    out.push("<description>${esc(app.rss_description)}</description>")
+    for entry in entries {
+        let link: str = "${app.site_url}${app.rss_base}/${entry.slug}"
+        out.push("<item><title>${esc(entry.field("title"))}</title>")
+        out.push("<link>${esc(link)}</link><guid>${esc(link)}</guid>")
+        out.push("<description>${esc(entry.field("description"))}</description>")
+        let pub_date: str = rfc822_date(entry.field("date"))
+        if !pub_date.is_empty() { out.push("<pubDate>${pub_date}</pubDate>") }
+        out.push("</item>")
+    }
+    out.push("</channel></rss>\n")
+    out
+}
+
+pub fn rss_head(ctx: Context) -> str {
+    "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"RSS\" href=\"/rss.xml\">"
+}
+
+// ------------------------------------------------------------------
+// Dev toolbar: injected by the dev server only (app.dev, set from
+// ASTRO_DEV=1). Prerender/production never see it — prerender uses
+// App.handle, which does not inject.
+// ------------------------------------------------------------------
+
+pub fn count_islands(body: str) -> u64 {
+    let count: u64 = 0
+    let rest: str = body.clone()
+    while true {
+        let at: u64 = try { rest.find("data-island=")? } catch { _ => rest.len() }
+        if at >= rest.len() { break }
+        count += 1
+        rest = rest[at + 12..rest.len()].clone()
+    }
+    count
+}
+
+pub fn dev_toolbar_html(route: str, locale: str, render_ms: u64, islands: u64) -> str {
+    "<div data-astro-dev-toolbar style=\"position:fixed;left:0;right:0;bottom:0;z-index:9999;background:#111;color:#eee;font:12px monospace;padding:6px 10px;display:flex;gap:14px;flex-wrap:wrap\"><strong>astro-blood dev</strong><span>route ${esc(route)}</span><span>locale ${esc(locale)}</span><span>render ${render_ms}ms</span><span>islands ${islands}</span><a style=\"color:#f66\" href=\"/sitemap.xml\">sitemap</a><a style=\"color:#f66\" href=\"/rss.xml\">rss</a></div>"
+}
+
+pub fn inject_dev_toolbar(body: str, route: str, locale: str, render_ms: u64, islands: u64) -> str {
+    let bar: str = dev_toolbar_html(route, locale, render_ms, islands)
+    if body.contains("</body>") {
+        return std.text.replace(body, "</body>", "${bar}</body>")
+    }
+    "${body}${bar}"
+}
+
+// /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82 — real resize
+// of a file under static_dir, immutable cache headers.
+priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Image } {
+    let q: u64 = try { path.find("?")? } catch { _ => path.len() }
+    let params: Vec<(str, str)> = if q < path.len() {
+        parse_form(path[q + 1..path.len()].clone())
+    } else { [] }
+    let src: str = ""
+    let width: u64 = 0
+    let fmt: str = "png"
+    let quality: u64 = 82
+    for pair in params {
+        if pair.0 == "src" { src = pair.1.clone() }
+        if pair.0 == "w" { width = std.num.parse_u64(pair.1) ?? 0 }
+        if pair.0 == "fmt" { fmt = pair.1.clone() }
+        if pair.0 == "q" { quality = std.num.parse_u64(pair.1) ?? 82 }
+    }
+    if !src.starts_with("/") || src.contains("..") || width == 0 {
+        return Response { status: 400, content_type: "text/plain", body: "bad image request" }
+    }
+    let bytes = try { std.sys.Fs.read("${app.static_dir}${src}")? } catch { _ => [] }
+    if bytes.len() == 0 {
+        return Response { status: 404, content_type: "text/plain", body: "image not found" }
+    }
+    match image_resize_width(bytes, width, fmt, quality) {
+        .Some(out) => Response { status: 200,
+            content_type: if fmt == "jpeg" || fmt == "jpg" { "image/jpeg" }
+                else if fmt == "bmp" { "image/bmp" } else { "image/png" },
+            bytes: out,
+            headers: [("cache-control", "public, max-age=31536000, immutable")] },
+        .None => Response { status: 415, content_type: "text/plain", body: "unsupported image" },
+    }
 }

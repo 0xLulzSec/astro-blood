@@ -20,6 +20,8 @@ pub fn build_app(entries: Vec<astro.Entry>) -> astro.App {
     let app = astro.App.new()
     app.static_dir = "example/public"
     app.site_url = "https://astro-blood.example.com"
+    app.rss_title = "astro-blood blog"
+    app.rss_description = "Astro rewritten in pure Blood"
     app.with_layout(root_layout)
     app.with_entries(entries)
     // i18n: en default unprefixed, id under /id/...
@@ -85,7 +87,7 @@ pub fn logout_action(input: astro.ActionInput) -> astro.ActionResult {
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, astro.Image } {
         let loaded = astro.load_collection("example/src/content/blog", blog_schema())
         for problem in loaded.1 {
             std.sys.Stdio.eprintln("content error: ${problem}")
@@ -98,6 +100,9 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         }
         std.sys.Stdio.eprintln("loaded ${published.len()} blog entries")
         let app = build_app(published)
+        // Dev toolbar only with ASTRO_DEV=1 (scripts/dev.sh sets it);
+        // prerender/production never inject it.
+        app.dev = (std.sys.Env.var("ASTRO_DEV") ?? "") == "1"
         let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
         if prerender_flag == "1" {
             let dist: str = std.sys.Env.var("DIST_DIR") ?? "dist"
