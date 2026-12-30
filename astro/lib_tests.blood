@@ -120,3 +120,87 @@ test "static adapter files: sitemap robots headers" {
     assert headers_file().contains("X-Content-Type-Options: nosniff")
     assert headers_file().contains("immutable")
 }
+
+priv fn i18n_home(ctx: Context) -> str {
+    "<h1>${esc(t(ctx, "hello"))}</h1>${hreflang_head(ctx)}"
+}
+
+priv fn echo_action(input: ActionInput) -> ActionResult {
+    let name: str = input.field("name").trim().clone()
+    if name.is_empty() { return action_error("name", "Name is required") }
+    let result: ActionResult = action_ok("hi ${name}")
+    result.state_push.push(("greetings", name.clone()))
+    result.session_set.push(("user", name.clone()))
+    result
+}
+
+test "i18n routing, t fallback, hreflang, localized static paths" {
+    let app = App.new()
+    app.site_url = "https://example.com"
+    app.with_i18n(["en", "id"], "en")
+    app.add_translation("en", "hello", "Hello")
+    app.add_translation("id", "hello", "Halo")
+    app.page("/", i18n_home)
+    let en: Response = app.handle("/")
+    assert en.body.contains("<h1>Hello</h1>")
+    assert en.body.contains("hreflang=\"id\" href=\"https://example.com/id\"")
+    assert en.body.contains("hreflang=\"x-default\" href=\"https://example.com/\"")
+    let id: Response = app.handle("/id")
+    assert id.status == 200
+    assert id.body.contains("<h1>Halo</h1>")
+    assert app.handle("/fr").status == 404
+    let paths: Vec<str> = app.static_paths()
+    assert paths.len() == 2
+    assert paths[1] == "/id"
+}
+
+test "actions: form PRG, JSON validation, session cookie flow" {
+    let app = App.new()
+    app.page("/", i18n_home)
+    app.action("echo", echo_action)
+    // JSON validation error is structured 422.
+    let bad: Response = app.handle_request("POST", "/_actions/echo",
+        [("content-type", "application/json")], "{\"name\": \"\"}", 1000)
+    assert bad.status == 422
+    assert bad.body.contains("\"ok\":false")
+    assert bad.body.contains("Name is required")
+    // Form post redirects back with ?ok=1 and sets session cookie.
+    let ok: Response = app.handle_request("POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"), ("referer", "/guestbook")],
+        "name=ch", 1000)
+    assert ok.status == 303
+    assert (ok.header("location") ?? "") == "/guestbook?ok=1"
+    let cookie: str = ok.header("set-cookie") ?? ""
+    assert cookie.contains("astro_session=")
+    assert cookie.contains("HttpOnly")
+    assert cookie.contains("SameSite=Lax")
+    assert app.state.len() == 1
+    // Session snapshot reaches pages; expired session does not.
+    let token: str = cookie[14..cookie.len()].clone().split(";")[0].clone()
+    let authed = App.new()
+    authed.sessions = app.sessions.clone()
+    authed.page("/", i18n_home)
+    let page: Response = authed.handle_request("GET", "/",
+        [("cookie", "astro_session=${token}")], "", 2000)
+    assert page.status == 200
+    let expired: Response = authed.handle_request("GET", "/",
+        [("cookie", "astro_session=${token}")], "", 1000 + 86400 + 1)
+    assert expired.status == 200
+    assert authed.sessions.len() == 0
+    // Unknown action 404 JSON; form error redirects with ?error=
+    assert app.handle_request("POST", "/_actions/nope", [], "", 1000).status == 404
+    let form_bad: Response = app.handle_request("POST", "/_actions/echo",
+        [("referer", "/guestbook")], "name=", 1000)
+    assert form_bad.status == 303
+    assert (form_bad.header("location") ?? "").contains("/guestbook?error=Name%20is%20required")
+}
+
+test "form and json field parsing" {
+    let fields: Vec<(str, str)> = parse_form("name=a+b&msg=halo%20dunia%21")
+    assert fields[0].1 == "a b"
+    assert fields[1].1 == "halo dunia!"
+    let json: Vec<(str, str)> = parse_json_fields("{\"name\": \"ch\", \"msg\": \"a\\nb\"}")
+    assert json[0].1 == "ch"
+    assert json[1].1 == "a\nb"
+    assert url_encode("a b&c") == "a%20b%26c"
+}

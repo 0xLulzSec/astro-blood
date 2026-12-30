@@ -12,19 +12,49 @@ pub fn home_page(ctx: astro.Context) -> str {
         astro.html_raw("<p class=\"clock\">Clock island hydrates when visible.</p>"))
     let note: astro.Html = astro.island_idle("note", "{\"text\": \"hydrated on idle\"}",
         astro.html_raw("<p class=\"note\">Note island hydrates on idle.</p>"))
-    let intro: astro.Html = card("Zero-JS by default, islands when you ask",
+    let intro: astro.Html = card(astro.t(ctx, "home.intro"),
         astro.html_raw("<p>This page is server-rendered HTML from a native Blood binary. The counter, clock, and note below are islands: only they ship JavaScript, each with its own hydration directive.</p>"))
     let latest: str = ""
     for entry in ctx.entries {
         latest.push(post_card(entry).render())
     }
-    "<h1>Astro, rewritten in Blood</h1>${hero.render()}${intro.render()}<h2>Islands</h2>${counter.render()}${clock.render()}${note.render()}<h2>Latest posts</h2>${latest}"
+    "<h1>${astro.esc(astro.t(ctx, "home.title"))}</h1>${hero.render()}${intro.render()}<h2>Islands</h2>${counter.render()}${clock.render()}${note.render()}<h2>Latest posts</h2>${latest}"
 }
 
 pub fn about_page(ctx: astro.Context) -> str {
-    let body: astro.Html = card("About this site",
-        astro.html_raw("<p>This page contains no island, so it ships <strong>zero JavaScript</strong>. View source: HTML and CSS only.</p>"))
-    "<h1>About</h1>${body.render()}"
+    let body: astro.Html = card(astro.t(ctx, "about.title"),
+        astro.html_raw("<p>${astro.esc(astro.t(ctx, "about.body"))}</p>"))
+    "<h1>${astro.esc(astro.t(ctx, "about.title"))}</h1>${body.render()}"
+}
+
+pub fn guestbook_page(ctx: astro.Context) -> str {
+    let entries_html: str = ""
+    for entry in ctx.state_all("guestbook") {
+        entries_html.push("<li>${astro.esc(entry)}</li>")
+    }
+    let notice: str = ""
+    match ctx.query_get("error") {
+        .Some(error) => notice = "<p class=\"error\">${astro.esc(error)}</p>",
+        .None => (),
+    }
+    if (ctx.query_get("ok") ?? "").is_empty() == false {
+        notice = "<p class=\"ok\">Thanks for signing!</p>"
+    }
+    "<h1>Guestbook</h1><p>An Astro action: plain form without JS (PRG redirect), fetch JSON with JS.</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/guestbook")}\" data-action-form data-action-reload><label>Name <input name=\"name\" required></label><label>Message <input name=\"message\" required></label><button type=\"submit\">Sign</button><p data-action-result></p></form><ul>${entries_html}</ul>"
+}
+
+pub fn login_page(ctx: astro.Context) -> str {
+    let notice: str = ""
+    match ctx.query_get("error") {
+        .Some(error) => notice = "<p class=\"error\">${astro.esc(error)}</p>",
+        .None => (),
+    }
+    "<h1>Login</h1><p>Demo session login: any username works.</p>${notice}<form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/login")}\" data-action-form><label>Username <input name=\"username\" required></label><button type=\"submit\">Login</button><p data-action-result></p></form>"
+}
+
+pub fn account_page(ctx: astro.Context) -> str {
+    let user: str = ctx.session_get("user")
+    "<h1>Account</h1><p>Logged in as <strong>${astro.esc(user)}</strong> (session cookie, httpOnly).</p><form method=\"post\" action=\"${astro.localized_path(ctx, ctx.locale, "/_actions/logout")}\" data-action-form><button type=\"submit\">Logout</button></form>"
 }
 
 pub fn blog_index_page(ctx: astro.Context) -> str {

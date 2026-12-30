@@ -22,8 +22,66 @@ pub fn build_app(entries: Vec<astro.Entry>) -> astro.App {
     app.site_url = "https://astro-blood.example.com"
     app.with_layout(root_layout)
     app.with_entries(entries)
+    // i18n: en default unprefixed, id under /id/...
+    app.with_i18n(["en", "id"], "en")
+    app.add_translation("en", "nav.home", "Home")
+    app.add_translation("id", "nav.home", "Beranda")
+    app.add_translation("en", "nav.about", "About")
+    app.add_translation("id", "nav.about", "Tentang")
+    app.add_translation("en", "home.title", "Astro, rewritten in Blood")
+    app.add_translation("id", "home.title", "Astro, ditulis ulang pakai Blood")
+    app.add_translation("en", "home.intro", "Zero-JS by default, islands when you ask")
+    app.add_translation("id", "home.intro", "Zero-JS secara default, island saat dibutuhkan")
+    app.add_translation("en", "about.title", "About")
+    app.add_translation("id", "about.title", "Tentang")
+    app.add_translation("en", "about.body", "This page contains no island, so it ships zero JavaScript. View source: HTML and CSS only.")
+    app.add_translation("id", "about.body", "Halaman ini tidak punya island, jadi zero JavaScript. Lihat source: hanya HTML dan CSS.")
+    // Actions + session guard.
+    app.action("guestbook", guestbook_action)
+    app.action("login", login_action)
+    app.action("logout", logout_action)
+    app.guard("/account", require_login)
     register_pages(mut app)
     move app
+}
+
+pub fn require_login(ctx: astro.Context) -> Option<str> {
+    if ctx.session_get("user").is_empty() {
+        return .Some(astro.localized_path(ctx, ctx.locale, "/login"))
+    }
+    .None
+}
+
+pub fn guestbook_action(input: astro.ActionInput) -> astro.ActionResult {
+    let name: str = input.field("name").trim().clone()
+    let message: str = input.field("message").trim().clone()
+    if name.is_empty() {
+        return astro.action_error("name", "Name is required")
+    }
+    if message.len() < 3 {
+        return astro.action_error("message", "Message must be at least 3 characters")
+    }
+    let result: astro.ActionResult = astro.action_ok("Thanks, ${name}!")
+    result.state_push.push(("guestbook", "${name}: ${message}"))
+    result
+}
+
+pub fn login_action(input: astro.ActionInput) -> astro.ActionResult {
+    let username: str = input.field("username").trim().clone()
+    if username.is_empty() {
+        return astro.action_error("username", "Username is required")
+    }
+    let result: astro.ActionResult = astro.action_ok("Welcome, ${username}")
+    result.session_set.push(("user", username.clone()))
+    result.redirect = astro.localized_path(input.ctx, input.ctx.locale, "/account")
+    result
+}
+
+pub fn logout_action(input: astro.ActionInput) -> astro.ActionResult {
+    let result: astro.ActionResult = astro.action_ok("Logged out")
+    result.session_clear = true
+    result.redirect = astro.localized_path(input.ctx, input.ctx.locale, "/")
+    result
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {

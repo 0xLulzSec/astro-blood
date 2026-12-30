@@ -7,7 +7,7 @@ file-based routing, content collections, static generation — rebuilt
 as a native Blood framework that compiles to **one binary** with no
 Node.js, no npm, and no runtime dependencies.
 
-> Status: early proof of concept (v0.2.0), built and tested on
+> Status: early proof of concept (v0.3.0), built and tested on
 > Blood 0.0.28. This is an independent reimplementation of Astro's
 > *concepts*; it is not affiliated with or endorsed by the Astro
 > project.
@@ -34,6 +34,9 @@ island components you write.
 | Deploy adapters | Static: dist/ ships `404.html`, `_headers`, `sitemap.xml`, `robots.txt` for Cloudflare Pages/Netlify/GitHub Pages. Server: same binary under systemd + nginx (templates in `deploy/`, guide `docs/DEPLOY.md`) |
 | `<Image>` component | `astro.image(src, alt, widths)` emits responsive `srcset`/`sizes` markup with lazy loading |
 | View transitions | `astro.view_transitions_head()` — native same-origin transitions, no JavaScript |
+| i18n routing | `app.with_i18n(["en", "id"], "en")` — default locale unprefixed (`/about`), others prefixed (`/id/about`); `astro.t(ctx, key)` dictionaries with fallback, `astro.hreflang_head(ctx)` alternate + x-default links, SSG prerenders every locale |
+| Actions | `app.action("guestbook", handler)` at `POST /_actions/<name>` — plain HTML form works without JS (PRG redirect, `?ok=1` / `?error=…`), fetch JSON gets structured `{ok, message, errors}` with 422 on validation failure; `/_astro/actions.js` progressively enhances `data-action-form` forms |
+| Sessions | Cookie session (`astro_session`, httpOnly, SameSite=Lax, TTL), in-memory store, `ctx.session_get(key)`; actions set/clear sessions, `app.guard("/account", check)` redirects when logged out |
 | Dev server | Sequential HTTP/1.1 server in Blood, static files from `public/` |
 
 ## Quick start
@@ -72,8 +75,13 @@ blood test
   loads the collection, serves or prerenders
 
 Verified behavior: home/blog/post/island-loader/static assets all
-serve 200; the about page contains zero `<script>` tags; SSG writes
-5 pages plus assets to `dist/`; `blood test` passes 9/9.
+serve 200; the about page contains zero `<script>` tags; `/id` and
+`/id/about` render Indonesian with hreflang links; the guestbook
+action validates (422 JSON), accepts form posts (303 PRG), and lists
+entries; `/account` redirects to `/login` until the demo login sets
+a session cookie, logout clears it; SSG writes 20 pages (both
+locales, guarded routes excluded) plus assets to `dist/`;
+`blood test` passes 16/16.
 
 ## Writing a page
 
@@ -142,7 +150,15 @@ HTML in markdown never passes through.
   `dist/` to any static host.
 - **Adapters are static + plain VPS only** (no Cloudflare Workers/
   Vercel/Netlify Functions SSR adapter, no Tailwind integration,
-  no `astro:db`, no actions, no i18n routing yet).
+  no `astro:db`).
+- **Sessions/actions state is in-memory, single process** (the
+  sequential server owns the app): sessions and action state reset
+  on restart and do not survive SSG — guarded/action pages need
+  the server adapter. Session tokens are BLAKE3 of counter + time +
+  username (demo-grade, not a CSPRNG); demo login accepts any
+  username, there is no password auth.
+- **i18n is routing + dictionaries only**: no locale content
+  collections, pluralization, or Accept-Language negotiation.
 - Blood itself is pre-alpha; expect upstream breaking changes.
 
 ## Project layout
@@ -156,7 +172,7 @@ cli/              astro-gen codegen (namespace astro_cli)
 example/          example blog (namespace example)
   main.blood      wiring: collection load, register_pages, serve/prerender
   routes.gen.blood  generated page registration (astro-gen)
-  pages.blood     home / about / blog index / blog post bodies
+  pages.blood     home / about / blog / guestbook / login / account
   src/pages/**    page files discovered by astro-gen
   layouts.blood   root layout
   components.blood

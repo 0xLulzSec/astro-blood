@@ -23,3 +23,53 @@ test "example site renders home with islands and blog" {
     assert post.body.contains("<p>Body.</p>")
     assert !post.body.contains("<script")
 }
+
+test "example i18n, guestbook action, login session guard" {
+    let app = build_app([])
+    let id_home: astro.Response = app.handle("/id")
+    assert id_home.status == 200
+    assert id_home.body.contains("Astro, ditulis ulang pakai Blood")
+    assert id_home.body.contains("lang=\"id\"")
+    assert id_home.body.contains("hreflang=\"en\"")
+    let id_about: astro.Response = app.handle("/id/about")
+    assert id_about.body.contains("Tentang")
+    assert !id_about.body.contains("<script")
+    // Account guarded when logged out.
+    let blocked: astro.Response = app.handle_request("GET", "/account", [], "", 1000)
+    assert blocked.status == 303
+    assert (blocked.header("location") ?? "") == "/login"
+    // Guestbook JSON validation + success lands in state.
+    let bad: astro.Response = app.handle_request("POST", "/_actions/guestbook",
+        [("content-type", "application/json")], "{\"name\":\"ch\",\"message\":\"x\"}", 1000)
+    assert bad.status == 422
+    let good: astro.Response = app.handle_request("POST", "/_actions/guestbook",
+        [("content-type", "application/json")], "{\"name\":\"ch\",\"message\":\"halo\"}", 1000)
+    assert good.status == 200
+    assert app.handle("/guestbook").body.contains("ch: halo")
+    // Login sets session; account opens with cookie; logout clears.
+    let login: astro.Response = app.handle_request("POST", "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")], "username=ch", 1000)
+    assert login.status == 303
+    assert (login.header("location") ?? "") == "/account?ok=1"
+    let cookie: str = login.header("set-cookie") ?? ""
+    let token: str = cookie[14..cookie.len()].clone().split(";")[0].clone()
+    let account: astro.Response = app.handle_request("GET", "/account",
+        [("cookie", "astro_session=${token}")], "", 2000)
+    assert account.status == 200
+    assert account.body.contains("Logged in as")
+    let logout: astro.Response = app.handle_request("POST", "/_actions/logout",
+        [("cookie", "astro_session=${token}")], "", 2000)
+    assert (logout.header("set-cookie") ?? "").contains("Max-Age=0")
+    let blocked2: astro.Response = app.handle_request("GET", "/account",
+        [("cookie", "astro_session=${token}")], "", 2000)
+    assert blocked2.status == 303
+    // Prerender paths cover both locales, not guarded /account.
+    let paths: Vec<str> = app.static_paths()
+    let has_id: bool = false
+    for path in paths {
+        if path == "/id/about" { has_id = true }
+        assert path != "/account"
+        assert path != "/id/account"
+    }
+    assert has_id
+}

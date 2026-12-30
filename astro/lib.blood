@@ -429,8 +429,71 @@ pub fn markdown_to_html(md: str) -> str {
 
 pub struct Context {
     pub path: str = "/",
+    pub route_path: str = "/",
     pub params: Vec<(str, str)> = [],
     pub entries: Vec<Entry> = [],
+    pub locale: str = "en",
+    pub locales: Vec<str> = [],
+    pub default_locale: str = "en",
+    pub translations: Vec<(str, str, str)> = [],
+    pub site_url: str = "",
+    pub query: Vec<(str, str)> = [],
+    pub session_id: str = "",
+    pub session_data: Vec<(str, str)> = [],
+    pub state: Vec<(str, str)> = [],
+}
+
+pub fn Context.query_get(ctx: Context, name: str) -> Option<str> {
+    for pair in ctx.query {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+// ctx.session get: value from the session snapshot, "" when absent.
+pub fn Context.session_get(ctx: Context, key: str) -> str {
+    for pair in ctx.session_data {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn Context.state_all(ctx: Context, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for pair in ctx.state {
+        if pair.0 == key { out.push(pair.1.clone()) }
+    }
+    move out
+}
+
+// t(ctx, key): translation for ctx.locale, falling back to the
+// default locale, then to the key itself.
+pub fn t(ctx: Context, key: str) -> str {
+    for tr in ctx.translations {
+        if tr.0 == ctx.locale && tr.1 == key { return tr.2.clone() }
+    }
+    for tr in ctx.translations {
+        if tr.0 == ctx.default_locale && tr.1 == key { return tr.2.clone() }
+    }
+    key.clone()
+}
+
+pub fn localized_path(ctx: Context, locale: str, path: str) -> str {
+    if locale == ctx.default_locale { return path.clone() }
+    if path == "/" { return "/${locale}" }
+    "/${locale}${path}"
+}
+
+// hreflang alternate links for the current route, every locale
+// plus x-default (the default locale, unprefixed).
+pub fn hreflang_head(ctx: Context) -> str {
+    if ctx.locales.len() < 2 { return "" }
+    let out: str = ""
+    for locale in ctx.locales {
+        out.push("<link rel=\"alternate\" hreflang=\"${esc(locale)}\" href=\"${esc(ctx.site_url)}${esc(localized_path(ctx, locale, ctx.route_path))}\">")
+    }
+    out.push("<link rel=\"alternate\" hreflang=\"x-default\" href=\"${esc(ctx.site_url)}${esc(ctx.route_path)}\">")
+    out
 }
 
 pub fn Context.param(ctx: Context, name: str) -> Option<str> {
@@ -451,11 +514,36 @@ pub struct Response {
     pub status: u64 = 200,
     pub content_type: str = "text/html; charset=utf-8",
     pub body: str = "",
+    pub headers: Vec<(str, str)> = [],
+}
+
+pub fn Response.header(resp: Response, name: str) -> Option<str> {
+    for pair in resp.headers {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn redirect_response(location: str) -> Response {
+    Response { status: 303, content_type: "text/html; charset=utf-8",
+        body: "<p>Redirecting to <a href=\"${esc(location)}\">${esc(location)}</a></p>",
+        headers: [("location", location.clone())] }
 }
 
 pub struct Route {
     pub pattern: str = "/",
     pub page: fn(Context) -> str,
+}
+
+pub struct Guard {
+    pub pattern: str = "/",
+    pub check: fn(Context) -> Option<str>,
+}
+
+pub struct Session {
+    pub token: str = "",
+    pub data: Vec<(str, str)> = [],
+    pub expires: u64 = 0,
 }
 
 pub struct App {
@@ -465,10 +553,37 @@ pub struct App {
     pub static_dir: str = "public",
     pub island_srcs: Vec<str> = [],
     pub site_url: str = "",
+    pub locales: Vec<str> = [],
+    pub default_locale: str = "en",
+    pub translations: Vec<(str, str, str)> = [],
+    pub actions: Vec<Action> = [],
+    pub guards: Vec<Guard> = [],
+    pub sessions: Vec<Session> = [],
+    pub session_ttl: u64 = 86400,
+    pub session_counter: u64 = 0,
+    pub state: Vec<(str, str)> = [],
 }
 
 pub fn App.new() -> App {
-    App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "" }
+    App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "",
+        locales: [], default_locale: "en", translations: [], actions: [], guards: [],
+        sessions: [], session_ttl: 86400, session_counter: 0, state: [] }
+}
+
+// i18n: default locale unprefixed (/about), other locales prefixed
+// (/id/about), Astro i18n routing style.
+pub fn App.with_i18n(mut app: App, locales: Vec<str>, default_locale: str) {
+    app.locales = locales.clone()
+    app.default_locale = default_locale.clone()
+}
+
+pub fn App.add_translation(mut app: App, locale: str, key: str, value: str) {
+    app.translations.push((locale.clone(), key.clone(), value.clone()))
+}
+
+// Guard a route pattern: check returns .Some(redirect_to) to block.
+pub fn App.guard(mut app: App, pattern: str, check: fn(Context) -> Option<str>) {
+    app.guards.push(Guard { pattern: pattern.clone(), check })
 }
 
 pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
@@ -524,42 +639,387 @@ priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
     .Some(move params)
 }
 
+// GET page render (prerender + tests). Full request handling with
+// actions/sessions is App.handle_request.
 pub fn App.handle(app: App, path: str) -> Response {
+    handle_inner(app, "GET", path, [], "", 0).resp
+}
+
+// Full request: i18n locale stripping, session cookie, guards,
+// POST /_actions/<name>, pages. Mutations (session create/clear,
+// action state) are applied to the app — the dev server is
+// sequential and owns the app, so in-memory stores stay coherent.
+pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response {
+    if now > 0 {
+        let kept: Vec<Session> = []
+        for session in app.sessions {
+            if session.expires == 0 || session.expires > now { kept.push(session.clone()) }
+        }
+        app.sessions = kept
+    }
+    let outcome: Outcome = handle_inner(app, method, path, headers, body, now)
+    for pair in outcome.state_push {
+        app.state.push(pair.clone())
+    }
+    let resp: Response = outcome.resp
+    if outcome.session_clear {
+        let token: str = cookie_value(headers, "astro_session")
+        let kept: Vec<Session> = []
+        for session in app.sessions {
+            if session.token != token { kept.push(session.clone()) }
+        }
+        app.sessions = kept
+        resp.headers.push(("set-cookie", "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
+    } else if outcome.session_set.len() > 0 {
+        app.session_counter += 1
+        let material: str = "astro-session:${app.session_counter}:${now}:${outcome.session_set[0].1}"
+        let token: str = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+        let expires: u64 = if now > 0 { now + app.session_ttl } else { 0 }
+        app.sessions.push(Session { token: token.clone(), data: outcome.session_set.clone(), expires })
+        resp.headers.push(("set-cookie",
+            "astro_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${app.session_ttl}"))
+    }
+    resp
+}
+
+pub struct Outcome {
+    pub resp: Response,
+    pub session_set: Vec<(str, str)> = [],
+    pub session_clear: bool = false,
+    pub state_push: Vec<(str, str)> = [],
+}
+
+priv fn header_value(headers: Vec<(str, str)>, name: str) -> str {
+    for pair in headers {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn cookie_value(headers: Vec<(str, str)>, name: str) -> str {
+    let cookie: str = header_value(headers, "cookie")
+    for part in cookie.split(";") {
+        let trimmed: str = part.trim().clone()
+        if trimmed.starts_with("${name}=") {
+            return trimmed[name.len() + 1..trimmed.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn session_snapshot(app: App, headers: Vec<(str, str)>, now: u64) -> (str, Vec<(str, str)>) {
+    let token: str = cookie_value(headers, "astro_session")
+    if token.is_empty() { return ("", []) }
+    for session in app.sessions {
+        if session.token == token {
+            if now > 0 && session.expires > 0 && session.expires <= now {
+                return ("", [])
+            }
+            return (token, session.data.clone())
+        }
+    }
+    ("", [])
+}
+
+priv fn split_locale(app: App, path: str) -> (str, str) {
+    for locale in app.locales {
+        if locale == app.default_locale { continue }
+        if path == "/${locale}" { return (locale.clone(), "/") }
+        if path.starts_with("/${locale}/") {
+            return (locale.clone(), path[locale.len() + 1..path.len()].clone())
+        }
+    }
+    (app.default_locale.clone(), path.clone())
+}
+
+priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Outcome {
     let clean: str = path.clone()
+    let query: Vec<(str, str)> = []
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
-    if q < clean.len() { clean = clean[0..q].clone() }
+    if q < clean.len() {
+        query = parse_form(clean[q + 1..clean.len()].clone())
+        clean = clean[0..q].clone()
+    }
     if clean.len() > 1 && clean.ends_with("/") {
         clean = clean[0..clean.len() - 1].clone()
     }
-    for route in app.routes {
-        match match_pattern(route.pattern, clean) {
-            .Some(params) => {
-                let ctx = Context { path: clean.clone(), params, entries: app.entries.clone() }
-                let page_fn: fn(Context) -> str = route.page
-                let children: str = page_fn(ctx.clone()).clone()
-                let body: str = match app.layout {
-                    .Some(layout) => layout(ctx, move children).clone(),
-                    .None => children.clone(),
+    let session = session_snapshot(app, headers, now)
+    let split = split_locale(app, clean)
+    let ctx = Context {
+        path: clean.clone(), route_path: split.1.clone(), params: [],
+        entries: app.entries.clone(), locale: split.0.clone(),
+        locales: app.locales.clone(), default_locale: app.default_locale.clone(),
+        translations: app.translations.clone(), site_url: app.site_url.clone(),
+        query, session_id: session.0.clone(), session_data: session.1.clone(),
+        state: app.state.clone(),
+    }
+    if method == "POST" && split.1.starts_with("/_actions/") {
+        let name: str = split.1[10..split.1.len()].clone()
+        return run_action(app, name, ctx, headers, body)
+    }
+    for guard in app.guards {
+        match match_pattern(guard.pattern, split.1) {
+            .Some(_) => {
+                let check: fn(Context) -> Option<str> = guard.check
+                match check(ctx.clone()) {
+                    .Some(to) => return Outcome { resp: redirect_response(to.clone()) },
+                    .None => (),
                 }
-                return Response { status: 200, content_type: "text/html; charset=utf-8", body: body.clone() }
             }
             .None => (),
         }
     }
-    Response { status: 404, content_type: "text/html; charset=utf-8", body: "<h1>404</h1><p>Not found: ${esc(clean)}</p>" }
+    for route in app.routes {
+        match match_pattern(route.pattern, split.1) {
+            .Some(params) => {
+                ctx.params = params
+                let page_fn: fn(Context) -> str = route.page
+                let children: str = page_fn(ctx.clone()).clone()
+                let page_body: str = match app.layout {
+                    .Some(layout) => layout(ctx, move children).clone(),
+                    .None => children.clone(),
+                }
+                return Outcome { resp: Response { status: 200, content_type: "text/html; charset=utf-8", body: page_body } }
+            }
+            .None => (),
+        }
+    }
+    Outcome { resp: Response { status: 404, content_type: "text/html; charset=utf-8", body: "<h1>404</h1><p>Not found: ${esc(clean)}</p>" } }
+}
+
+// ------------------------------------------------------------------
+// Actions: server functions callable from a plain HTML form (no JS,
+// PRG redirect) or fetch JSON. POST /_actions/<name>.
+// Handler validates input and returns a structured result; the
+// framework renders JSON for fetch and redirects for forms, and
+// applies session/state mutations the result asks for.
+// ------------------------------------------------------------------
+
+pub struct ActionInput {
+    pub fields: Vec<(str, str)> = [],
+    pub ctx: Context,
+}
+
+pub fn ActionInput.field(input: ActionInput, name: str) -> str {
+    for pair in input.fields {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+pub struct ActionResult {
+    pub ok: bool = true,
+    pub message: str = "",
+    pub errors: Vec<(str, str)> = [],
+    pub redirect: str = "",
+    pub session_set: Vec<(str, str)> = [],
+    pub session_clear: bool = false,
+    pub state_push: Vec<(str, str)> = [],
+}
+
+pub fn action_ok(message: str) -> ActionResult {
+    ActionResult { ok: true, message: message.clone() }
+}
+
+pub fn action_error(field: str, message: str) -> ActionResult {
+    ActionResult { ok: false, errors: [(field.clone(), message.clone())] }
+}
+
+pub struct Action {
+    pub name: str = "",
+    pub handler: fn(ActionInput) -> ActionResult,
+}
+
+pub fn App.action(mut app: App, name: str, handler: fn(ActionInput) -> ActionResult) {
+    app.actions.push(Action { name: name.clone(), handler })
+}
+
+priv fn json_escape(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b < 32 { out.push(" ") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out
+}
+
+priv fn action_json(result: ActionResult) -> str {
+    let out: str = "{\"ok\":${if result.ok { "true" } else { "false" }},\"message\":\"${json_escape(result.message)}\",\"errors\":{"
+    let first: bool = true
+    for pair in result.errors {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${json_escape(pair.0)}\":\"${json_escape(pair.1)}\"")
+    }
+    out.push("}}")
+    out
+}
+
+priv fn run_action(app: App, name: str, ctx: Context, headers: Vec<(str, str)>, body: str) -> Outcome {
+    let content_type: str = header_value(headers, "content-type")
+    let is_json: bool = content_type.contains("application/json")
+    let fields: Vec<(str, str)> = if is_json { parse_json_fields(body) } else { parse_form(body) }
+    for action in app.actions {
+        if action.name != name { continue }
+        let handler: fn(ActionInput) -> ActionResult = action.handler
+        let result: ActionResult = handler(ActionInput { fields: fields.clone(), ctx: ctx.clone() })
+        let back: str = header_value(headers, "referer")
+        let fallback: str = "/"
+        let target: str = if !result.redirect.is_empty() { result.redirect.clone() }
+            else if !back.is_empty() { back } else { fallback }
+        let resp: Response = if is_json {
+            Response { status: if result.ok { 200 } else { 422 },
+                content_type: "application/json", body: action_json(result) }
+        } else if result.ok {
+            redirect_response(if target.contains("?") { "${target}&ok=1" } else { "${target}?ok=1" })
+        } else {
+            let sep: str = if target.contains("?") { "&" } else { "?" }
+            let detail: str = if result.errors.len() > 0 { result.errors[0].1.clone() } else { result.message.clone() }
+            redirect_response("${target}${sep}error=${url_encode(detail)}")
+        }
+        return Outcome { resp, session_set: result.session_set.clone(),
+            session_clear: result.session_clear, state_push: result.state_push.clone() }
+    }
+    Outcome { resp: Response { status: 404, content_type: "application/json",
+        body: "{\"ok\":false,\"message\":\"unknown action\",\"errors\":{}}" } }
+}
+
+// Progressive enhancement for action forms: intercept submit, POST
+// JSON, show the structured result inline. Without JS the same form
+// posts normally and the server redirects (PRG).
+pub fn actions_js() -> str {
+    "document.querySelectorAll('form[data-action-form]').forEach(f=>{f.addEventListener('submit',async e=>{e.preventDefault();const data=Object.fromEntries(new FormData(f));const r=await fetch(f.action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)});const d=await r.json().catch(()=>({}));let out=f.querySelector('[data-action-result]');if(!out){out=document.createElement('p');out.dataset.actionResult='';f.appendChild(out)}out.textContent=d.ok?(d.message||'OK'):Object.values(d.errors||{}).join(' ')||d.message||'Error';if(d.ok&&f.dataset.actionReload!==undefined)location.reload()})});"
+}
+
+pub fn url_encode(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let safe: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126
+        if safe { out.push_byte(b) }
+        else { out.push("%${hex_digit(b / 16)}${hex_digit(b % 16)}") }
+        i += 1
+    }
+    out
+}
+
+priv fn hex_digit(n: u8) -> str {
+    if n < 10 { return "${n}" }
+    let letters: str = "ABCDEF"
+    letters[n.to_u64() - 10..n.to_u64() - 9].clone()
+}
+
+priv fn hex_value(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    0
+}
+
+pub fn url_decode(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 43 { out.push_byte(32); i += 1 }
+        else if b == 37 && i + 2 < text.len() {
+            out.push_byte(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
+            i += 3
+        } else { out.push_byte(b); i += 1 }
+    }
+    out.to_str() ?? text.clone()
+}
+
+// application/x-www-form-urlencoded (also used for query strings).
+pub fn parse_form(body: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    if body.is_empty() { return move fields }
+    for part in body.split("&") {
+        let eq: u64 = try { part.find("=")? } catch { _ => part.len() }
+        if eq < part.len() {
+            fields.push((url_decode(part[0..eq].clone()), url_decode(part[eq + 1..part.len()].clone())))
+        } else if !part.is_empty() {
+            fields.push((url_decode(part.clone()), ""))
+        }
+    }
+    move fields
+}
+
+// Flat JSON object of string values (action fetch payloads).
+pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    let rest: str = body.clone()
+    while true {
+        let open: u64 = try { rest.find("\"")? } catch { _ => rest.len() }
+        if open >= rest.len() { break }
+        let after_key: str = rest[open + 1..rest.len()].clone()
+        let key_end: u64 = try { after_key.find("\"")? } catch { _ => after_key.len() }
+        if key_end >= after_key.len() { break }
+        let key: str = after_key[0..key_end].clone()
+        let after_colon: str = after_key[key_end + 1..after_key.len()].clone()
+        let colon: u64 = try { after_colon.find(":")? } catch { _ => after_colon.len() }
+        if colon >= after_colon.len() { break }
+        let value_part: str = after_colon[colon + 1..after_colon.len()].trim().clone()
+        if !value_part.starts_with("\"") { break }
+        let value_rest: str = value_part[1..value_part.len()].clone()
+        let value: str = ""
+        let i: u64 = 0
+        let closed: bool = false
+        while i < value_rest.len() {
+            let b: u8 = value_rest.byte(i)
+            if b == 92 && i + 1 < value_rest.len() {
+                let next: u8 = value_rest.byte(i + 1)
+                if next == 110 { value.push_byte(10) }
+                else if next == 116 { value.push_byte(9) }
+                else { value.push_byte(next) }
+                i += 2
+            } else if b == 34 {
+                closed = true
+                break
+            } else {
+                value.push_byte(b)
+                i += 1
+            }
+        }
+        if !closed { break }
+        fields.push((key, value))
+        rest = value_rest[i + 1..value_rest.len()].clone()
+    }
+    move fields
 }
 
 // All concrete paths for SSG: static routes plus one path per entry
 // for {slug} routes.
 pub fn App.static_paths(app: App) -> Vec<str> {
-    let paths: Vec<str> = []
+    let base: Vec<str> = []
     for route in app.routes {
+        let guarded: bool = false
+        for guard in app.guards {
+            if guard.pattern == route.pattern { guarded = true }
+        }
+        if guarded { continue }
         if route.pattern.contains("{slug}") {
             for entry in app.entries {
-                paths.push(std.text.replace(route.pattern, "{slug}", entry.slug))
+                base.push(std.text.replace(route.pattern, "{slug}", entry.slug))
             }
         } else if !route.pattern.contains("{") {
-            paths.push(route.pattern.clone())
+            base.push(route.pattern.clone())
+        }
+    }
+    let paths: Vec<str> = []
+    for path in base { paths.push(path.clone()) }
+    for locale in app.locales {
+        if locale == app.default_locale { continue }
+        for path in base {
+            paths.push(if path == "/" { "/${locale}" } else { "/${locale}${path}" })
         }
     }
     move paths
@@ -639,17 +1099,32 @@ priv fn content_type_for(name: str) -> str {
     "application/octet-stream"
 }
 
-pub fn App.serve(app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+pub fn App.serve(mut app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     let listener = std.os.tcp_listen(0, port, 128)?
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("astro-blood dev server on http://0.0.0.0:${port}")
     while true {
         let conn = try { std.os.accept(listener)? } catch { _ => continue }
-        serve_conn(app.clone(), move conn)
+        serve_conn(mut app, move conn)
     }
 }
 
-priv fn serve_conn(app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+priv fn unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+priv fn status_text(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 302 { return "Found" }
+    if status == 303 { return "See Other" }
+    if status == 404 { return "Not Found" }
+    if status == 422 { return "Unprocessable Entity" }
+    "OK"
+}
+
+priv fn serve_conn(mut app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock } {
     let buffer: str = ""
     while buffer.len() < 65536 && !buffer.contains("\r\n\r\n") {
         let chunk = std.bytes.Bytes.with_capacity(16384)
@@ -657,24 +1132,63 @@ priv fn serve_conn(app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.
         if n == 0 { break }
         buffer.push(chunk.to_str() ?? "")
     }
-    let first_line: str = buffer.split("\r\n")[0].clone()
-    let parts: Vec<str> = first_line.split(" ")
+    let head_end: u64 = try { buffer.find("\r\n\r\n")? } catch { _ => buffer.len() }
+    let head: str = buffer[0..head_end].clone()
+    let body: str = if head_end + 4 <= buffer.len() { buffer[head_end + 4..buffer.len()].clone() } else { "" }
+    let lines: Vec<str> = head.split("\r\n")
+    let parts: Vec<str> = lines[0].split(" ")
+    let method: str = if parts.len() > 0 { parts[0].clone() } else { "GET".clone() }
     let path: str = if parts.len() > 1 { parts[1].clone() } else { "/".clone() }
-    let resp: Response = dispatch(app, path.clone())
-    std.sys.Stdio.eprintln("${resp.status} ${path}")
-    let head: str = "HTTP/1.1 ${resp.status} OK\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\nconnection: close\r\n\r\n"
-    let _ = try { std.os.write_all(conn, std.bytes.of_str("${head}${resp.body}"))? } catch { _ => () }
+    let headers: Vec<(str, str)> = []
+    let content_length: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
+        let colon: u64 = try { lines[i].find(":")? } catch { _ => lines[i].len() }
+        if colon < lines[i].len() {
+            let name: str = lines[i][0..colon].trim().clone()
+            let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
+            let lower: str = ""
+            let j: u64 = 0
+            while j < name.len() {
+                let b: u8 = name.byte(j)
+                lower.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+                j += 1
+            }
+            if lower == "content-length" {
+                content_length = std.num.parse_u64(value) ?? 0
+            }
+            headers.push((lower, value))
+        }
+        i += 1
+    }
+    while body.len() < content_length && body.len() < 1048576 {
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        body.push(chunk.to_str() ?? "")
+    }
+    let resp: Response = dispatch(mut app, method.clone(), path.clone(), headers, body)
+    std.sys.Stdio.eprintln("${resp.status} ${method} ${path}")
+    let out_head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\n"
+    for pair in resp.headers {
+        out_head.push("${pair.0}: ${pair.1}\r\n")
+    }
+    out_head.push("connection: close\r\n\r\n")
+    let _ = try { std.os.write_all(conn, std.bytes.of_str("${out_head}${resp.body}"))? } catch { _ => () }
     std.os.close_quiet(move conn)
 }
 
-priv fn dispatch(app: App, path: str) -> Response needs { std.sys.Fs } {
+priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
     if q < clean.len() { clean = clean[0..q].clone() }
     if clean == "/_astro/islands.js" {
         return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: islands_loader_js() }
     }
-    if clean.contains(".") && !clean.contains("..") {
+    if clean == "/_astro/actions.js" {
+        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: actions_js() }
+    }
+    if method == "GET" && clean.contains(".") && !clean.contains("..") {
         let file: str = "${app.static_dir}${clean}"
         let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
         if bytes.len() > 0 {
@@ -684,7 +1198,7 @@ priv fn dispatch(app: App, path: str) -> Response needs { std.sys.Fs } {
             }
         }
     }
-    app.handle(path)
+    app.handle_request(method, path, headers, body, unix_now())
 }
 
 // ------------------------------------------------------------------

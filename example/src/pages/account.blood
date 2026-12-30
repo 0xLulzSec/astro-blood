@@ -1,0 +1,5 @@
+namespace example.pages.account
+
+pub fn page(ctx: astro.Context) -> str {
+    example.account_page(ctx)
+}
