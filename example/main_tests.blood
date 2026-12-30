@@ -17,11 +17,14 @@ test "example site renders home with islands and blog" {
     assert home.body.contains("srcset=")
     let about: astro.Response = app.handle("/about")
     assert about.status == 200
-    assert !about.body.contains("<script")
+    // No island JS; only the opt-in prefetch script for nav links.
+    assert !about.body.contains("islands.js")
+    assert about.body.contains("data-astro-prefetch=\"viewport\"")
+    assert about.body.contains("/_astro/prefetch.js")
     let post: astro.Response = app.handle("/blog/hello")
     assert post.body.contains("<h1 id=\"hello\">")
     assert post.body.contains("<p>Body.</p>")
-    assert !post.body.contains("<script")
+    assert !post.body.contains("islands.js")
 }
 
 test "example i18n, guestbook action, login session guard" {
@@ -34,7 +37,7 @@ test "example i18n, guestbook action, login session guard" {
     assert id_home.body.contains("hreflang=\"en\"")
     let id_about: astro.Response = app.handle("/id/about")
     assert id_about.body.contains("Tentang")
-    assert !id_about.body.contains("<script")
+    assert !id_about.body.contains("islands.js")
     // Account guarded when logged out.
     let blocked: astro.Response = app.handle_request("GET", "/account", [], "", 1000)
     assert blocked.status == 303
@@ -95,5 +98,54 @@ test "example guestbook persists in sqlite across app instances" {
     assert loaded.1.len() == 0
     assert astro.env_value(loaded.0, "PORT") == "9999"
     assert astro.env_value(loaded.0, "DB_PATH") == "example.db"
+  }
+}
+
+test "example phase 6: middleware, api, server island, prefetch" {
+  provide { astro.Sqlite } {
+    let entry = astro.Entry {
+        slug: "hello",
+        fields: [("title", "Hello"), ("description", "First"), ("date", "2026-12-30")],
+        body_md: "# Hello",
+    }
+    let app = build_app([entry])
+    // Middleware: request-id + timing headers, id reaches the page.
+    let home: astro.Response = app.handle_request("GET", "/", [], "", 1000)
+    assert home.status == 200
+    assert (home.header("x-request-id") ?? "").len() == 16
+    assert home.body.contains(home.header("x-request-id") ?? "none")
+    assert (home.header("x-response-time-ms") ?? "") == "0"
+    // Prefetch nav + server island placeholder on home.
+    assert home.body.contains("data-astro-prefetch=\"viewport\"")
+    assert home.body.contains("/_astro/prefetch.js")
+    assert home.body.contains("data-server-island=\"stats\"")
+    assert home.body.contains("/_astro/server-islands.js")
+    // Admin wall: 401 logged out.
+    let admin: astro.Response = app.handle_request("GET", "/admin", [], "", 1000)
+    assert admin.status == 401
+    // API: health/posts/guestbook + 405.
+    let health: astro.Response = app.handle_request("GET", "/api/health", [], "", 1000)
+    assert health.status == 200
+    assert health.body.contains("\"ok\":true")
+    assert health.body.contains("\"request_id\":\"")
+    let posts: astro.Response = app.handle_request("GET", "/api/posts", [], "", 1000)
+    assert posts.body.contains("\"slug\":\"hello\"")
+    let wrong: astro.Response = app.handle_request("DELETE", "/api/posts", [], "", 1000)
+    assert wrong.status == 405
+    assert (wrong.header("allow") ?? "") == "GET"
+    let created: astro.Response = app.handle_request("POST", "/api/guestbook",
+        [("content-type", "application/json")],
+        "{\"name\":\"api\",\"message\":\"via api\"}", 1000)
+    assert created.status == 201
+    let list: astro.Response = app.handle_request("GET", "/api/guestbook", [], "", 1000)
+    assert list.body.contains("api: via api")
+    let bad: astro.Response = app.handle_request("POST", "/api/guestbook",
+        [("content-type", "application/json")], "{\"name\":\"\",\"message\":\"x\"}", 1000)
+    assert bad.status == 422
+    // Server island fragment: fresh time + guestbook count.
+    let frag: astro.Response = app.handle_request("GET", "/_server-island/stats", [], "", 4242)
+    assert frag.status == 200
+    assert frag.body.contains("unix time <strong>4242</strong>")
+    assert frag.body.contains("guestbook entries <strong>1</strong>")
   }
 }

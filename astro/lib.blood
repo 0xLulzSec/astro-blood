@@ -843,6 +843,51 @@ pub struct Context {
     pub state: Vec<(str, str)> = [],
     pub env: Vec<(str, str)> = [],
     pub db_rows: Vec<(str, Row)> = [],
+    pub method: str = "GET",
+    pub headers: Vec<(str, str)> = [],
+    pub body: str = "",
+    pub locals: Vec<(str, str)> = [],
+    pub now: u64 = 0,
+    pub request_seq: u64 = 0,
+}
+
+// ctx.locals: per-request data middleware shares with later
+// middleware, pages, API handlers and server islands (Astro.locals).
+pub fn Context.local(ctx: Context, key: str) -> str {
+    for pair in ctx.locals {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn Context.set_local(mut ctx: Context, key: str, value: str) {
+    let i: u64 = 0
+    while i < ctx.locals.len() {
+        if ctx.locals[i].0 == key {
+            ctx.locals[i] = (key.clone(), value.clone())
+            return
+        }
+        i += 1
+    }
+    ctx.locals.push((key.clone(), value.clone()))
+}
+
+pub fn Context.header(ctx: Context, name: str) -> str {
+    header_value(ctx.headers, name)
+}
+
+// One field from the request body: JSON object or form encoding,
+// decided by content-type.
+pub fn Context.body_field(ctx: Context, name: str) -> str {
+    let fields: Vec<(str, str)> = if ctx.header("content-type").contains("application/json") {
+        parse_json_fields(ctx.body)
+    } else {
+        parse_form(ctx.body)
+    }
+    for pair in fields {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
 }
 
 // Rows the framework loaded from SQLite for one table (see App.with_db).
@@ -981,6 +1026,10 @@ pub struct App {
     pub env_values: Vec<(str, str)> = [],
     pub db_path: str = "",
     pub db_tables: Vec<Table> = [],
+    pub middlewares: Vec<Middleware> = [],
+    pub apis: Vec<ApiRoute> = [],
+    pub server_islands: Vec<ServerIsland> = [],
+    pub request_counter: u64 = 0,
 }
 
 pub fn App.new() -> App {
@@ -988,7 +1037,8 @@ pub fn App.new() -> App {
         locales: [], default_locale: "en", translations: [], actions: [], guards: [],
         sessions: [], session_ttl: 86400, session_counter: 0, state: [],
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
-        env_values: [], db_path: "", db_tables: [] }
+        env_values: [], db_path: "", db_tables: [],
+        middlewares: [], apis: [], server_islands: [], request_counter: 0 }
 }
 
 // i18n: default locale unprefixed (/about), other locales prefixed
@@ -1097,7 +1147,7 @@ priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
 // GET page render (prerender + tests). Full request handling with
 // actions/sessions is App.handle_request.
 pub fn App.handle(app: App, path: str) -> Response {
-    handle_inner(app, "GET", path, [], "", 0, []).resp
+    handle_inner(app, "GET", path, [], "", 0, [], 0).resp
 }
 
 // Full request: i18n locale stripping, session cookie, guards,
@@ -1112,8 +1162,9 @@ pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(st
         }
         app.sessions = kept
     }
+    app.request_counter += 1
     let db_rows: Vec<(str, Row)> = app_load_db_rows(app)
-    let outcome: Outcome = handle_inner(app, method, path, headers, body, now, db_rows)
+    let outcome: Outcome = handle_inner(app, method, path, headers, body, now, db_rows, app.request_counter)
     for pair in outcome.state_push {
         app.state.push(pair.clone())
     }
@@ -1196,7 +1247,7 @@ priv fn split_locale(app: App, path: str) -> (str, str) {
     (app.default_locale.clone(), path.clone())
 }
 
-priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64, db_rows: Vec<(str, Row)>) -> Outcome {
+priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64, db_rows: Vec<(str, Row)>, request_seq: u64) -> Outcome {
     let clean: str = path.clone()
     let query: Vec<(str, str)> = []
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
@@ -1216,7 +1267,41 @@ priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>,
         translations: app.translations.clone(), site_url: app.site_url.clone(),
         query, session_id: session.0.clone(), session_data: session.1.clone(),
         state: app.state.clone(), env: app.env_values.clone(), db_rows: db_rows.clone(),
+        method: method.clone(), headers: headers.clone(), body: body.clone(),
+        locals: [], now, request_seq,
     }
+    // Middleware chain runs before every route (pages, API, actions,
+    // server islands). A middleware returning .Some(response)
+    // short-circuits; locals it sets reach everything after it.
+    // Locals named "header:<name>" become response headers.
+    for mw in app.middlewares {
+        let handler: fn(mut Context) -> Option<Response> = mw.handler
+        match handler(mut ctx) {
+            .Some(resp) => return Outcome { resp: apply_local_headers(resp, ctx) },
+            .None => (),
+        }
+    }
+    let route_ctx: Context = ctx.clone()
+    let outcome: Outcome = route_inner(app, method, split, mut route_ctx, headers, body)
+    outcome.resp = apply_local_headers(outcome.resp, ctx)
+    outcome
+}
+
+priv fn apply_local_headers(resp: Response, ctx: Context) -> Response {
+    let out: Response = resp.clone()
+    for pair in ctx.locals {
+        if pair.0.starts_with("header:") {
+            out.headers.push((pair.0[7..pair.0.len()].clone(), pair.1.clone()))
+        }
+    }
+    if ctx.local("astro.timing") == "1" {
+        out.headers.push(("x-response-time-ms", "0"))
+    }
+    out
+}
+
+priv fn route_inner(app: App, method: str, split: (str, str), mut ctx: Context, headers: Vec<(str, str)>, body: str) -> Outcome {
+    let clean: str = ctx.path.clone()
     if method == "GET" && split.1 == "/rss.xml" {
         return Outcome { resp: Response { status: 200,
             content_type: "application/rss+xml; charset=utf-8", body: rss_xml(app) } }
@@ -1228,6 +1313,47 @@ priv fn handle_inner(app: App, method: str, path: str, headers: Vec<(str, str)>,
     if method == "POST" && split.1.starts_with("/_actions/") {
         let name: str = split.1[10..split.1.len()].clone()
         return run_action(app, name, ctx, headers, body)
+    }
+    if method == "GET" && split.1.starts_with("/_server-island/") {
+        let name: str = split.1[16..split.1.len()].clone()
+        for island in app.server_islands {
+            if island.name == name {
+                let render: fn(Context) -> str = island.render
+                let fragment: str = render(ctx.clone()).clone()
+                return Outcome { resp: Response { status: 200,
+                    content_type: "text/html; charset=utf-8", body: fragment } }
+            }
+        }
+        return Outcome { resp: Response { status: 404, content_type: "text/html; charset=utf-8",
+            body: "<p>Unknown server island: ${esc(name)}</p>" } }
+    }
+    // API routes: pattern match first, method second (405 + Allow).
+    let allowed: Vec<str> = []
+    for api in app.apis {
+        match match_pattern(api.pattern, split.1) {
+            .Some(params) => {
+                if api.method == method {
+                    ctx.params = params
+                    let handler: fn(Context) -> ApiResult = api.handler
+                    let result: ApiResult = handler(ctx.clone())
+                    return Outcome { resp: result.resp, session_set: result.session_set.clone(),
+                        session_clear: result.session_clear, state_push: result.state_push.clone(),
+                        db_insert: result.db_insert.clone() }
+                }
+                allowed.push(api.method.clone())
+            }
+            .None => (),
+        }
+    }
+    if allowed.len() > 0 {
+        let allow: str = ""
+        for m in allowed {
+            if !allow.is_empty() { allow.push(", ") }
+            allow.push(m)
+        }
+        return Outcome { resp: Response { status: 405, content_type: "application/json",
+            body: "{\"ok\":false,\"error\":\"method not allowed\"}",
+            headers: [("allow", allow)] } }
     }
     for guard in app.guards {
         match match_pattern(guard.pattern, split.1) {
@@ -1316,7 +1442,14 @@ priv fn json_escape(text: str) -> str {
         else if b == 92 { out.push("\\\\") }
         else if b == 10 { out.push("\\n") }
         else if b < 32 { out.push(" ") }
-        else { out.push_byte(b) }
+        else {
+            // Copy whole UTF-8 characters; push_byte on a lone
+            // continuation byte traps.
+            let step: u64 = md_char_len(b)
+            out.push(text[i..i + step].clone())
+            i += step
+            continue
+        }
         i += 1
     }
     out
@@ -1442,7 +1575,19 @@ pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
         let colon: u64 = try { after_colon.find(":")? } catch { _ => after_colon.len() }
         if colon >= after_colon.len() { break }
         let value_part: str = after_colon[colon + 1..after_colon.len()].trim().clone()
-        if !value_part.starts_with("\"") { break }
+        if !value_part.starts_with("\"") {
+            // Number / bool / null literal: take the raw token.
+            let end: u64 = 0
+            while end < value_part.len() {
+                let b: u8 = value_part.byte(end)
+                if b == 44 || b == 125 || b == 32 || b == 10 { break }
+                end += 1
+            }
+            if end == 0 { break }
+            fields.push((key, value_part[0..end].clone()))
+            rest = value_part[end..value_part.len()].clone()
+            continue
+        }
         let value_rest: str = value_part[1..value_part.len()].clone()
         let value: str = ""
         let i: u64 = 0
@@ -1476,7 +1621,7 @@ pub fn App.static_paths(app: App) -> Vec<str> {
     let base: Vec<str> = []
     for route in app.routes {
         let guarded: bool = false
-        for guard in app.guards {
+    for guard in app.guards {
             if guard.pattern == route.pattern { guarded = true }
         }
         if guarded { continue }
@@ -1541,6 +1686,8 @@ pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Std
     }
     ensure_dir("${dist}/_astro")
     std.sys.Fs.write_atomic("${dist}/_astro/islands.js", std.bytes.of_str(islands_loader_js()))?
+    std.sys.Fs.write_atomic("${dist}/_astro/prefetch.js", std.bytes.of_str(prefetch_js()))?
+    std.sys.Fs.write_atomic("${dist}/_astro/server-islands.js", std.bytes.of_str(server_islands_js()))?
     write_adapter_files(app, dist)?
     let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => return count }
     for item in listing {
@@ -1594,7 +1741,9 @@ priv fn status_text(status: u64) -> str {
     if status == 200 { return "OK" }
     if status == 302 { return "Found" }
     if status == 303 { return "See Other" }
+    if status == 401 { return "Unauthorized" }
     if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
     if status == 422 { return "Unprocessable Entity" }
     "OK"
 }
@@ -1669,6 +1818,12 @@ priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>,
     if clean == "/_astro/actions.js" {
         return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: actions_js() }
     }
+    if clean == "/_astro/prefetch.js" {
+        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: prefetch_js() }
+    }
+    if clean == "/_astro/server-islands.js" {
+        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: server_islands_js() }
+    }
     if method == "GET" && clean == "/_image" {
         return image_endpoint(app, path)
     }
@@ -1681,6 +1836,16 @@ priv fn dispatch(mut app: App, method: str, path: str, headers: Vec<(str, str)>,
     }
     let started: i64 = std.sys.Clock.wall().ns
     let resp: Response = app.handle_request(method, path, headers, body, unix_now())
+    // Middleware asked for timing (local astro.timing): fill in the
+    // measured server time.
+    let hi: u64 = 0
+    while hi < resp.headers.len() {
+        if resp.headers[hi].0 == "x-response-time-ms" {
+            let elapsed: u64 = ((std.sys.Clock.wall().ns - started) / 1000000).to_u64()
+            resp.headers[hi] = ("x-response-time-ms", "${elapsed}")
+        }
+        hi += 1
+    }
     if app.dev && resp.status == 200 && resp.content_type.contains("text/html") {
         let elapsed_ms: u64 = ((std.sys.Clock.wall().ns - started) / 1000000).to_u64()
         let split = split_locale(app, clean)
@@ -1968,4 +2133,124 @@ priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Imag
             headers: [("cache-control", "public, max-age=31536000, immutable")] },
         .None => Response { status: 415, content_type: "text/plain", body: "unsupported image" },
     }
+}
+
+// ------------------------------------------------------------------
+// Middleware: app.use(fn(mut ctx) -> Option<Response>) runs before
+// every route, in registration order. Return .Some(response) to
+// short-circuit (auth walls, maintenance), .None to continue.
+// ctx.set_local(k, v) shares data with later middleware, pages, API
+// handlers and server islands; locals named "header:<name>" are
+// copied onto the response, and local "astro.timing" = "1" asks the
+// server for an x-response-time-ms header with the measured time.
+// ------------------------------------------------------------------
+
+pub struct Middleware {
+    pub handler: fn(mut Context) -> Option<Response>,
+}
+
+pub fn App.use(mut app: App, handler: fn(mut Context) -> Option<Response>) {
+    app.middlewares.push(Middleware { handler })
+}
+
+// ------------------------------------------------------------------
+// API routes: app.api("GET", "/api/posts", handler) — JSON endpoints
+// beside pages, Astro endpoint style. The handler reads ctx.params,
+// ctx.query, ctx.body_field (JSON or form), ctx.locals, entries and
+// db_rows, and returns an ApiResult (response plus optional
+// session/state/db mutations, same mediation as actions).
+// A path matching a pattern with the wrong method is 405 + Allow.
+// ------------------------------------------------------------------
+
+pub struct ApiResult {
+    pub resp: Response,
+    pub session_set: Vec<(str, str)> = [],
+    pub session_clear: bool = false,
+    pub state_push: Vec<(str, str)> = [],
+    pub db_insert: Vec<(str, Vec<(str, DbValue)>)> = [],
+}
+
+pub struct ApiRoute {
+    pub method: str = "GET",
+    pub pattern: str = "/api",
+    pub handler: fn(Context) -> ApiResult,
+}
+
+pub fn App.api(mut app: App, method: str, pattern: str, handler: fn(Context) -> ApiResult) {
+    app.apis.push(ApiRoute { method: method.clone(), pattern: pattern.clone(), handler })
+}
+
+pub fn json_response(status: u64, body: str) -> Response {
+    Response { status, content_type: "application/json", body: body.clone() }
+}
+
+pub fn api_json(status: u64, body: str) -> ApiResult {
+    ApiResult { resp: json_response(status, body) }
+}
+
+pub fn api_error(status: u64, message: str) -> ApiResult {
+    api_json(status, "{\"ok\":false,\"error\":\"${json_escape(message)}\"}")
+}
+
+// JSON string literal (quoted + escaped) for building API payloads.
+pub fn json_string(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+// ------------------------------------------------------------------
+// Server islands (server:defer): a component rendered on the server
+// in a separate request, so the page shell ships immediately with a
+// fallback placeholder and the island HTML swaps in on load.
+//   app.server_island("stats", render_stats)
+//   astro.server_island("stats", fallback_html)  in a page
+//   GET /_server-island/stats                    fragment, no layout
+// The render function gets the full Context (session, locals,
+// db_rows, now). Static adapter: only the fallback is prerendered;
+// the endpoint needs the server adapter.
+// ------------------------------------------------------------------
+
+pub struct ServerIsland {
+    pub name: str = "",
+    pub render: fn(Context) -> str,
+}
+
+pub fn App.server_island(mut app: App, name: str, render: fn(Context) -> str) {
+    app.server_islands.push(ServerIsland { name: name.clone(), render })
+}
+
+pub fn server_island(name: str, fallback: Html) -> Html {
+    el("div", [("data-server-island", name.clone())], [fallback.clone()])
+}
+
+pub fn server_islands_js() -> str {
+    "document.querySelectorAll('[data-server-island]').forEach(el=>{fetch('/_server-island/'+encodeURIComponent(el.dataset.serverIsland),{headers:{accept:'text/html'}}).then(r=>r.ok?r.text():Promise.reject(r.status)).then(html=>{el.innerHTML=html}).catch(()=>{})});"
+}
+
+// Script tag for server islands, emitted only when the page body
+// contains one (same zero-JS rule as client islands).
+pub fn server_island_scripts(body: str) -> str {
+    if !body.contains("data-server-island=") { return "" }
+    "<script src=\"/_astro/server-islands.js\" defer></script>"
+}
+
+// ------------------------------------------------------------------
+// Prefetch: <a href="/blog" data-astro-prefetch="viewport"> warms
+// the next page before the click, Astro prefetch style. Modes:
+// hover (default, mouseenter/touchstart), viewport (link scrolls
+// into view), load (immediately, idle), false (opt out). The script
+// respects data-saver and 2g connections, same-origin links only,
+// each URL once. Emitted only on pages containing a prefetch link.
+// ------------------------------------------------------------------
+
+pub fn prefetch_link(href: str, text: str, mode: str) -> Html {
+    Html { raw: "<a href=\"${esc(href)}\" data-astro-prefetch=\"${esc(mode)}\">${esc(text)}</a>" }
+}
+
+pub fn prefetch_js() -> str {
+    "(()=>{const c=navigator.connection;if(c&&(c.saveData||/(^|-)2g$/.test(c.effectiveType||'')))return;const done=new Set();function warm(href){try{const u=new URL(href,location.href);if(u.origin!==location.origin||done.has(u.href))return;done.add(u.href);const l=document.createElement('link');l.rel='prefetch';l.href=u.href;document.head.appendChild(l)}catch(_){}}const io='IntersectionObserver'in window?new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){io.unobserve(e.target);warm(e.target.href)}}),{rootMargin:'200px'}):null;document.querySelectorAll('a[data-astro-prefetch]').forEach(a=>{const mode=a.dataset.astroPrefetch||'hover';if(mode==='false')return;if(mode==='viewport'&&io)io.observe(a);else if(mode==='load'){if('requestIdleCallback'in window)requestIdleCallback(()=>warm(a.href));else warm(a.href)}else{a.addEventListener('mouseenter',()=>warm(a.href),{once:true});a.addEventListener('touchstart',()=>warm(a.href),{once:true,passive:true})}})})();"
+}
+
+pub fn prefetch_scripts(body: str) -> str {
+    if !body.contains("data-astro-prefetch") { return "" }
+    "<script src=\"/_astro/prefetch.js\" defer></script>"
 }

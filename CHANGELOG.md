@@ -1,5 +1,29 @@
 # Changelog
 
+## v0.6.0 — prefetch, middleware, API routes, server islands
+
+- Prefetch: `data-astro-prefetch="hover|viewport|load|false"` links
+  warmed by `/_astro/prefetch.js` (same-origin, deduped, respects
+  data-saver/2g); example nav uses viewport (guestbook hover).
+  Script emitted only on pages containing a prefetch link.
+- Middleware: `app.use(fn(mut ctx) -> Option<Response>)` chain
+  before every route with short-circuit; `ctx.locals`
+  (`set_local`/`local`) shared with pages/API/server islands;
+  `header:<name>` locals become response headers. Example:
+  request-id + `x-response-time-ms` on every response, `/admin`
+  401 wall (also guarded so SSG/sitemap exclude it).
+- API routes: `app.api(method, pattern, handler)` JSON endpoints,
+  `ctx.body_field` JSON/form parsing (flat fields incl.
+  number/bool), 405 + `Allow` on wrong method. Example
+  `/api/health`, `/api/posts`, `/api/guestbook` GET/POST persisted
+  in SQLite. Fixed a UTF-8 trap in JSON escaping (em dash).
+- Server islands (`server:defer`): fallback placeholder in the
+  page, fragment from `/_server-island/<name>` rendered with full
+  Context; example stats widget (server time + guestbook count).
+  Static adapter prerenders the fallback only.
+- Tests 28/28 (middleware locals/short-circuit, API 405/body,
+  server island fragment, prefetch modes, example phase-6 flow).
+
 ## v0.5.0 — full markdown, Astro DB, env schema
 
 - Markdown GFM: tables with alignment, task lists, strikethrough,

@@ -12,17 +12,21 @@ pub fn root_layout(ctx: astro.Context, move children: str) -> str {
     if children.contains("data-action-form") {
         scripts.push("<script src=\"/_astro/actions.js\" defer></script>")
     }
+    scripts.push(astro.server_island_scripts(children))
+    scripts.push(astro.prefetch_scripts("data-astro-prefetch"))
     let user: str = ctx.session_get("user")
     let account_link: str = if user.is_empty() {
         "<a href=\"${astro.localized_path(ctx, ctx.locale, "/login")}\">Login</a>"
     } else {
         "<a href=\"${astro.localized_path(ctx, ctx.locale, "/account")}\">${astro.esc(user)}</a>"
     }
+    let request_note: str = if ctx.local("request_id").is_empty() { "" }
+        else { " Request <code>${astro.esc(ctx.local("request_id"))}</code>." }
     let switcher: str = ""
     for locale in ctx.locales {
         if locale != ctx.locale {
             switcher.push("<a href=\"${astro.localized_path(ctx, locale, ctx.route_path)}\">${astro.esc(locale)}</a>")
         }
     }
-    "<!doctype html><html lang=\"${astro.esc(ctx.locale)}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${astro.esc(title)}</title><meta name=\"description\" content=\"Astro rewritten in pure Blood: zero-JS pages, islands, content collections, SSG.\">${astro.hreflang_head(ctx)}${astro.rss_head(ctx)}${astro.view_transitions_head()}<link rel=\"stylesheet\" href=\"/style.css\"></head><body><header><a class=\"brand\" href=\"${astro.localized_path(ctx, ctx.locale, "/")}\">astro-blood</a><nav><a href=\"${astro.localized_path(ctx, ctx.locale, "/")}\">${astro.esc(astro.t(ctx, "nav.home"))}</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/blog")}\">Blog</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/about")}\">${astro.esc(astro.t(ctx, "nav.about"))}</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/guestbook")}\">Guestbook</a>${account_link}${switcher}</nav></header><main>${children}</main><footer>Built with astro-blood — one native Blood binary.</footer>${scripts}</body></html>"
+    "<!doctype html><html lang=\"${astro.esc(ctx.locale)}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>${astro.esc(title)}</title><meta name=\"description\" content=\"Astro rewritten in pure Blood: zero-JS pages, islands, content collections, SSG.\">${astro.hreflang_head(ctx)}${astro.rss_head(ctx)}${astro.view_transitions_head()}<link rel=\"stylesheet\" href=\"/style.css\"></head><body><header><a class=\"brand\" href=\"${astro.localized_path(ctx, ctx.locale, "/")}\">astro-blood</a><nav><a href=\"${astro.localized_path(ctx, ctx.locale, "/")}\" data-astro-prefetch=\"viewport\">${astro.esc(astro.t(ctx, "nav.home"))}</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/blog")}\" data-astro-prefetch=\"viewport\">Blog</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/about")}\" data-astro-prefetch=\"viewport\">${astro.esc(astro.t(ctx, "nav.about"))}</a><a href=\"${astro.localized_path(ctx, ctx.locale, "/guestbook")}\" data-astro-prefetch=\"hover\">Guestbook</a>${account_link}${switcher}</nav></header><main>${children}</main><footer>Built with astro-blood — one native Blood binary.${request_note}</footer>${scripts}</body></html>"
 }

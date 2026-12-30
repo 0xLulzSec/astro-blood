@@ -55,11 +55,23 @@ pub fn build_app_with(entries: Vec<astro.Entry>, env_values: Vec<(str, str)>, db
     app.add_translation("id", "about.title", "Tentang")
     app.add_translation("en", "about.body", "This page contains no island, so it ships zero JavaScript. View source: HTML and CSS only.")
     app.add_translation("id", "about.body", "Halaman ini tidak punya island, jadi zero JavaScript. Lihat source: hanya HTML dan CSS.")
+    // Middleware: request-id + timing on every response, /admin wall.
+    app.use(request_id_middleware)
+    app.use(admin_middleware)
+    // API routes (JSON endpoints beside pages).
+    app.api("GET", "/api/health", api_health)
+    app.api("GET", "/api/posts", api_posts)
+    app.api("GET", "/api/guestbook", api_guestbook_list)
+    app.api("POST", "/api/guestbook", api_guestbook_create)
+    // Server island: deferred stats widget (server:defer).
+    app.server_island("stats", stats_island)
     // Actions + session guard.
     app.action("guestbook", guestbook_action)
     app.action("login", login_action)
     app.action("logout", logout_action)
     app.guard("/account", require_login)
+    // Also guarded so SSG/sitemap exclude it; middleware wall runs first.
+    app.guard("/admin", require_login)
     register_pages(mut app)
     move app
 }
@@ -157,4 +169,81 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
             app.serve(port)?
         }
     }
+}
+
+// Middleware 1: request-id local + header, timing header opt-in.
+// Skipped in prerender (now == 0) so static HTML stays clean.
+pub fn request_id_middleware(mut ctx: astro.Context) -> Option<astro.Response> {
+    if ctx.now == 0 { return .None }
+    let material: str = "astro-req:${ctx.now}:${ctx.request_seq}:${ctx.path}"
+    let id: str = std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))[0..16].clone()
+    ctx.set_local("request_id", id.clone())
+    ctx.set_local("header:x-request-id", id)
+    ctx.set_local("astro.timing", "1")
+    .None
+}
+
+// Middleware 2: /admin requires a session (short-circuit 401).
+pub fn admin_middleware(mut ctx: astro.Context) -> Option<astro.Response> {
+    if ctx.route_path == "/admin" && ctx.session_get("user").is_empty() {
+        return .Some(astro.Response { status: 401,
+            content_type: "text/html; charset=utf-8",
+            body: "<h1>401</h1><p>Admin area: <a href=\"/login\">login</a> first. (middleware short-circuit)</p>" })
+    }
+    .None
+}
+
+pub fn api_health(ctx: astro.Context) -> astro.ApiResult {
+    astro.api_json(200, "{\"ok\":true,\"framework\":\"astro-blood\",\"request_id\":${astro.json_string(ctx.local("request_id"))}}")
+}
+
+pub fn api_posts(ctx: astro.Context) -> astro.ApiResult {
+    let out: str = "{\"posts\":["
+    let first: bool = true
+    for entry in ctx.entries {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"slug\":${astro.json_string(entry.slug)},\"title\":${astro.json_string(entry.field("title"))},\"date\":${astro.json_string(entry.field("date"))},\"description\":${astro.json_string(entry.field("description"))}}")
+    }
+    out.push("]}")
+    astro.api_json(200, out)
+}
+
+pub fn api_guestbook_list(ctx: astro.Context) -> astro.ApiResult {
+    let out: str = "{\"entries\":["
+    let first: bool = true
+    for row in ctx.db_table_rows("guestbook") {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"name\":${astro.json_string(row.text("name"))},\"message\":${astro.json_string(row.text("message"))}}")
+    }
+    if first {
+        for entry in ctx.state_all("guestbook") {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"entry\":${astro.json_string(entry)}}")
+        }
+    }
+    out.push("]}")
+    astro.api_json(200, out)
+}
+
+pub fn api_guestbook_create(ctx: astro.Context) -> astro.ApiResult {
+    let name: str = ctx.body_field("name").trim().clone()
+    let message: str = ctx.body_field("message").trim().clone()
+    if name.is_empty() { return astro.api_error(422, "name is required") }
+    if message.len() < 3 { return astro.api_error(422, "message must be at least 3 characters") }
+    let result: astro.ApiResult = astro.api_json(201,
+        "{\"ok\":true,\"name\":${astro.json_string(name)}}")
+    result.db_insert.push(("guestbook",
+        [("name", .Text(name.clone())), ("message", .Text(message.clone()))]))
+    result.state_push.push(("guestbook", "${name}: ${message}"))
+    result
+}
+
+// Server island render: fresh server data per request, no layout.
+pub fn stats_island(ctx: astro.Context) -> str {
+    let count: u64 = ctx.db_table_rows("guestbook").len()
+    if count == 0 { count = ctx.state_all("guestbook").len() }
+    "<p class=\"stats\">Server island: unix time <strong>${ctx.now}</strong> · guestbook entries <strong>${count}</strong> · request <code>${astro.esc(ctx.local("request_id"))}</code></p>"
 }

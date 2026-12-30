@@ -401,3 +401,102 @@ test "env schema validation, defaults, typed access" {
     assert env_int(ctx, "PORT") == 8080
     assert env_bool(ctx, "ASTRO_DEV")
 }
+
+priv fn mw_locals(mut ctx: Context) -> Option<Response> {
+    ctx.set_local("who", "middleware")
+    ctx.set_local("header:x-from-mw", "yes")
+    ctx.set_local("astro.timing", "1")
+    .None
+}
+
+priv fn mw_wall(mut ctx: Context) -> Option<Response> {
+    if ctx.route_path == "/private" {
+        return .Some(Response { status: 401, content_type: "text/plain", body: "no" })
+    }
+    .None
+}
+
+priv fn locals_page(ctx: Context) -> str {
+    "<h1>${esc(ctx.local("who"))}</h1>${server_island("clock", html_text("loading")).render()}"
+}
+
+priv fn clock_island(ctx: Context) -> str {
+    "<p>now=${ctx.now} who=${esc(ctx.local("who"))}</p>"
+}
+
+priv fn api_echo(ctx: Context) -> ApiResult {
+    api_json(200, "{\"name\":${json_string(ctx.body_field("name"))},\"n\":${json_string(ctx.body_field("n"))},\"who\":${json_string(ctx.local("who"))}}")
+}
+
+test "middleware locals, header locals, short-circuit" {
+  provide { Sqlite } {
+    let app = App.new()
+    app.use(mw_locals)
+    app.use(mw_wall)
+    app.page("/", locals_page)
+    app.page("/private", locals_page)
+    let resp: Response = app.handle_request("GET", "/", [], "", 1000)
+    assert resp.status == 200
+    assert resp.body.contains("<h1>middleware</h1>")
+    assert (resp.header("x-from-mw") ?? "") == "yes"
+    assert (resp.header("x-response-time-ms") ?? "") == "0"
+    let blocked: Response = app.handle_request("GET", "/private", [], "", 1000)
+    assert blocked.status == 401
+    assert (blocked.header("x-from-mw") ?? "") == "yes"
+  }
+}
+
+test "api routes json body, locals, 405 allow" {
+  provide { Sqlite } {
+    let app = App.new()
+    app.use(mw_locals)
+    app.api("POST", "/api/echo", api_echo)
+    app.api("GET", "/api/echo", api_echo)
+    let ok: Response = app.handle_request("POST", "/api/echo",
+        [("content-type", "application/json")], "{\"name\":\"ch\",\"n\":42}", 1000)
+    assert ok.status == 200
+    assert ok.content_type == "application/json"
+    assert ok.body.contains("\"name\":\"ch\"")
+    assert ok.body.contains("\"n\":\"42\"")
+    assert ok.body.contains("\"who\":\"middleware\"")
+    let wrong: Response = app.handle_request("DELETE", "/api/echo", [], "", 1000)
+    assert wrong.status == 405
+    assert (wrong.header("allow") ?? "").contains("POST")
+    assert (wrong.header("allow") ?? "").contains("GET")
+  }
+}
+
+test "server island placeholder, fragment endpoint, unknown 404" {
+  provide { Sqlite } {
+    let app = App.new()
+    app.use(mw_locals)
+    app.page("/", locals_page)
+    app.server_island("clock", clock_island)
+    let page: Response = app.handle_request("GET", "/", [], "", 1000)
+    assert page.body.contains("data-server-island=\"clock\"")
+    assert page.body.contains("loading")
+    assert server_island_scripts(page.body).contains("server-islands.js")
+    assert server_island_scripts("<p>x</p>").is_empty()
+    let frag: Response = app.handle_request("GET", "/_server-island/clock", [], "", 1234)
+    assert frag.status == 200
+    assert frag.body.contains("now=1234")
+    assert frag.body.contains("who=middleware")
+    assert app.handle_request("GET", "/_server-island/nope", [], "", 1000).status == 404
+    assert server_islands_js().contains("/_server-island/")
+  }
+}
+
+test "prefetch link, script modes, data-saver guard" {
+    let link: str = prefetch_link("/blog", "Blog", "viewport").render()
+    assert link.contains("data-astro-prefetch=\"viewport\"")
+    assert prefetch_scripts(link).contains("/_astro/prefetch.js")
+    assert prefetch_scripts("<p>static</p>").is_empty()
+    let js: str = prefetch_js()
+    assert js.contains("saveData")
+    assert js.contains("2g")
+    assert js.contains("IntersectionObserver")
+    assert js.contains("mouseenter")
+    assert js.contains("requestIdleCallback")
+    // UTF-8 survives JSON escaping (em dash regression).
+    assert json_string("a — b").contains("—")
+}

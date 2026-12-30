@@ -18,7 +18,9 @@ pub fn home_page(ctx: astro.Context) -> str {
     for entry in ctx.entries {
         latest.push(post_card(entry).render())
     }
-    "<h1>${astro.esc(astro.t(ctx, "home.title"))}</h1>${hero.render()}${intro.render()}<h2>Islands</h2>${counter.render()}${clock.render()}${note.render()}<h2>Latest posts</h2>${latest}"
+    let stats: astro.Html = astro.server_island("stats",
+        astro.html_raw("<p class=\"stats\">Loading server stats…</p>"))
+    "<h1>${astro.esc(astro.t(ctx, "home.title"))}</h1>${hero.render()}${stats.render()}${intro.render()}<h2>Islands</h2>${counter.render()}${clock.render()}${note.render()}<h2>Latest posts</h2>${latest}"
 }
 
 pub fn about_page(ctx: astro.Context) -> str {
@@ -78,4 +80,9 @@ pub fn blog_post_page(ctx: astro.Context) -> str {
         .Some(entry) => "<article><h1>${astro.esc(entry.field("title"))}</h1><p class=\"meta\">${astro.esc(entry.field("date"))} · ${astro.esc(entry.field("description"))}</p>${astro.render_entry(entry)}</article>",
         .None => "<h1>Post not found</h1><p>No entry named ${astro.esc(slug)}.</p>",
     }
+}
+
+pub fn admin_page(ctx: astro.Context) -> str {
+    let user: str = ctx.session_get("user")
+    "<h1>Admin</h1><p>Welcome, <strong>${astro.esc(user)}</strong>. This page is protected by middleware, not a route guard.</p>"
 }

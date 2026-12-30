@@ -1,6 +1,6 @@
 Package {
     name: "astro_cli"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "astro_cli.main"
     ffi: Ffi {}
     caps: [.Env, .Fs, .Stdio]

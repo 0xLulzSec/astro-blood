@@ -26,7 +26,7 @@ island components you write.
 | Astro concept | astro-blood |
 | --- | --- |
 | File-based routing `src/pages/**` | Drop a file in `src/pages/`, run `astro-gen`, route appears — codegen scans the tree and generates `routes.gen.blood` (including `[slug]` and `[...rest]`) |
-| Zero-JS by default | Pages are server-rendered HTML. Island scripts are emitted **only** on pages containing an island; other pages ship no `<script>` at all |
+| Zero-JS by default | Pages are server-rendered HTML. Island scripts are emitted **only** on pages containing an island; other pages ship no island JS (opt-in prefetch/server-island scripts only where used) |
 | Islands + `client:load` / `client:visible` / `client:idle` | `astro.island_load` / `island_visible` / `island_idle`, hydrated by a tiny loader (`/_astro/islands.js`) using IntersectionObserver / requestIdleCallback |
 | Content collections | Markdown **and MDX-like** files with frontmatter, validated against a schema (required fields, booleans, `YYYY-MM-DD` dates) at load time; invalid entries are reported and excluded. `.mdx` embeds components: `<Counter start="5" />` island, `<Callout type="warn">…</Callout>`, `<Badge>` |
 | `.astro` components, props, slots | Components are plain Blood functions returning `astro.Html`; props are parameters, the default slot is an `Html` parameter, named slots are extra parameters. Text is escaped by default |
@@ -42,6 +42,10 @@ island components you write.
 | Markdown (GFM) | Tables with alignment, task lists, strikethrough, nested lists/quotes, heading anchor ids + links, footnotes, fenced code with server-side syntax highlighting (`tok-*` CSS classes) |
 | Astro DB-like | Real SQLite (vendored amalgamation compiled in): schema builder, migrations, bound-parameter query builder (`where_eq`/`where_op`/`order`/`limit`); actions write via `result.db_insert`, pages read `ctx.db_table_rows("guestbook")` — the example guestbook persists across restarts |
 | Env schema | `astro.EnvSchema` typed vars (string/int/bool/url), required + defaults, validated at startup with fail-fast errors; typed access `astro.env(ctx, "SITE_URL")` / `env_int` / `env_bool` |
+| Prefetch | `<a data-astro-prefetch="viewport">` (or `hover` / `load` / `false`) warms the next page via `/_astro/prefetch.js` — same-origin only, each URL once, respects data-saver and 2g; script emitted only on pages with a prefetch link |
+| Middleware | `app.use(fn(mut ctx) -> Option<Response>)` chain before every route; `.Some(response)` short-circuits, `ctx.set_local` / `ctx.local` shares data with pages/API/islands, `header:<name>` locals become response headers. Example: request-id + `x-response-time-ms`, `/admin` 401 wall |
+| API routes | `app.api("GET", "/api/posts", handler)` JSON endpoints beside pages; `ctx.body_field` parses JSON/form bodies, wrong method is 405 + `Allow`. Example: `/api/health`, `/api/posts`, `/api/guestbook` (GET/POST, SQLite-backed) |
+| Server islands | `server:defer`: `app.server_island("stats", render)` + `astro.server_island("stats", fallback)` — page ships with fallback, fragment loads from `/_server-island/stats` with full Context (session, locals, DB rows, now) |
 
 ## Quick start
 
@@ -208,6 +212,16 @@ app.with_env(loaded.0)               // astro.env(ctx, "SITE_URL")
   username, there is no password auth.
 - **i18n is routing + dictionaries only**: no locale content
   collections, pluralization, or Accept-Language negotiation.
+- **Middleware is before-only**: it can short-circuit and set
+  locals/headers, but cannot rewrite the response body after the
+  route runs. Timing is measured by the dev server around the
+  whole dispatch.
+- **API routes return `ApiResult`**, not a bare `Response`, so the
+  framework can apply session/state/DB mutations for stored
+  handlers. JSON body parsing is flat string/number/bool fields.
+- **Server islands need the server adapter** for the fragment
+  endpoint; the static adapter prerenders only the fallback.
+  Prefetch uses `<link rel=prefetch>` (no Speculation Rules).
 - Blood itself is pre-alpha; expect upstream breaking changes.
 
 ## Project layout
