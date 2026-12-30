@@ -1,0 +1,11 @@
+Package {
+    name: "example"
+    version: "0.1.0"
+    entry: "example.main"
+    ffi: Ffi {}
+    caps: [.Env, .Fs, .Net, .Stdio]
+    test_caps: [.Env, .Fs, .Net, .Stdio]
+    deps: [
+        Dep { name: "astro", source: .Path { path: "../astro" }, caps: [.Env, .Fs, .Net, .Stdio] }
+    ]
+}

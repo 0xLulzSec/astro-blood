@@ -1,0 +1,56 @@
+namespace example
+
+// Example blog proving the astro-blood feature set.
+//
+//   blood run example.main            dev server (PORT env, default 4321)
+//   PRERENDER=1 blood run example.main  SSG prerender to dist/
+//
+// File-based routing: each page is registered under its src/pages
+// file path; astro.file_route derives the route, Astro style.
+
+pub fn blog_schema() -> astro.Schema {
+    astro.Schema {
+        required: ["title", "description", "date"],
+        booleans: ["draft"],
+        dates: ["date"],
+    }
+}
+
+pub fn build_app(entries: Vec<astro.Entry>) -> astro.App {
+    let app = astro.App.new()
+    app.static_dir = "example/public"
+    app.with_layout(root_layout)
+    app.with_entries(entries)
+    app.page_file("src/pages/index.blood", home_page)
+    app.page_file("src/pages/about.blood", about_page)
+    app.page_file("src/pages/blog/index.blood", blog_index_page)
+    app.page_file("src/pages/blog/[slug].blood", blog_post_page)
+    move app
+}
+
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc } {
+        let loaded = astro.load_collection("example/src/content/blog", blog_schema())
+        for problem in loaded.1 {
+            std.sys.Stdio.eprintln("content error: ${problem}")
+        }
+        let published: Vec<astro.Entry> = []
+        for entry in loaded.0 {
+            if entry.field("draft") != "true" {
+                published.push(entry.clone())
+            }
+        }
+        std.sys.Stdio.eprintln("loaded ${published.len()} blog entries")
+        let app = build_app(published)
+        let prerender_flag: str = std.sys.Env.var("PRERENDER") ?? ""
+        if prerender_flag == "1" {
+            let dist: str = std.sys.Env.var("DIST_DIR") ?? "dist"
+            let count: u64 = app.prerender(dist)?
+            std.sys.Stdio.eprintln("prerendered ${count} pages to ${dist}/")
+        } else {
+            let port_text: str = std.sys.Env.var("PORT") ?? "4321"
+            let port: u16 = (std.num.parse_u64(port_text) ?? 4321).to_u16()
+            app.serve(port)?
+        }
+    }
+}

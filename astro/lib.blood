@@ -1,0 +1,683 @@
+namespace astro
+
+// Astro, rewritten in pure Blood.
+//
+// The Astro model, rebuilt as one native Blood binary:
+//   - file-based routing (src/pages/** -> routes)
+//   - zero-JS by default: pages are server-rendered HTML; JavaScript
+//     ships only for islands that ask for it
+//   - islands architecture with client:load / client:visible /
+//     client:idle hydration directives
+//   - content collections: markdown + frontmatter validated against
+//     a schema at startup/build time
+//   - components are plain Blood functions returning HTML, with
+//     props as parameters and slots as extra HTML parameters
+//   - static generation (SSG) prerendering to dist/
+//   - an image component emitting responsive srcset markup
+//   - view transitions via the native same-origin API
+//
+// Honest limits: this is not syntax-compatible with .astro files and
+// does not run React/Vue/Svelte components; an island is a small
+// vanilla-JS component registered with the loader. See README.md.
+
+// ------------------------------------------------------------------
+// HTML escaping and components
+// ------------------------------------------------------------------
+
+pub fn esc(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 38 { out.push_str("&amp;") }
+        else if b == 60 { out.push_str("&lt;") }
+        else if b == 62 { out.push_str("&gt;") }
+        else if b == 34 { out.push_str("&quot;") }
+        else if b == 39 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+        i += 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+// A component is a Blood function returning Html. Text is escaped by
+// default; raw markup only through the explicitly named html_raw.
+pub struct Html {
+    pub raw: str = "",
+}
+
+pub fn html_text(text: str) -> Html {
+    Html { raw: esc(text) }
+}
+
+pub fn html_raw(markup: str) -> Html {
+    Html { raw: markup.clone() }
+}
+
+pub fn Html.render(h: Html) -> str {
+    h.raw.clone()
+}
+
+pub fn fragment(children: Vec<Html>) -> Html {
+    let out: str = ""
+    for child in children {
+        out.push(child.raw)
+    }
+    Html { raw: out }
+}
+
+priv fn attrs_html(attrs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for pair in attrs {
+        out.push(" ${pair.0}=\"${esc(pair.1)}\"")
+    }
+    out
+}
+
+pub fn el(tag: str, attrs: Vec<(str, str)>, children: Vec<Html>) -> Html {
+    let inner: str = ""
+    for child in children {
+        inner.push(child.raw)
+    }
+    Html { raw: "<${tag}${attrs_html(attrs)}>${inner}</${tag}>" }
+}
+
+pub fn el_text(tag: str, attrs: Vec<(str, str)>, text: str) -> Html {
+    el(tag, attrs, [html_text(text)])
+}
+
+pub fn when(cond: bool, child: Html) -> Html {
+    if cond { child.clone() } else { Html { raw: "" } }
+}
+
+// ------------------------------------------------------------------
+// File-based routing: src/pages/** -> route pattern
+//   src/pages/index.blood        -> /
+//   src/pages/about.blood        -> /about
+//   src/pages/blog/index.blood   -> /blog
+//   src/pages/blog/[slug].blood  -> /blog/{slug}
+//   src/pages/docs/[...rest].blood -> /docs/{rest...}
+// ------------------------------------------------------------------
+
+pub fn file_route(path: str) -> Option<str> {
+    let p: str = path.clone()
+    if !p.starts_with("src/pages/") { return .None }
+    if !p.ends_with(".blood") { return .None }
+    let inner: str = p[10..p.len() - 6].clone()
+    let route: str = ""
+    for part in inner.split("/") {
+        if part == "index" { continue }
+        if part.starts_with("[...") && part.ends_with("]") {
+            route.push("/{${part[4..part.len() - 1]}...}")
+        } else if part.starts_with("[") && part.ends_with("]") {
+            route.push("/{${part[1..part.len() - 1]}}")
+        } else {
+            route.push("/${part}")
+        }
+    }
+    if route.is_empty() { return .Some("/") }
+    .Some(route)
+}
+
+// ------------------------------------------------------------------
+// Islands: interactive components hydrated only when asked.
+// Directives mirror Astro: client:load, client:visible, client:idle.
+// The server renders fallback HTML; the loader (served at
+// /_astro/islands.js, included only on pages containing an island)
+// hydrates each island according to its directive.
+// ------------------------------------------------------------------
+
+pub fn island(name: str, directive: str, props_json: str, fallback: Html) -> Html {
+    el("div", [
+        ("data-island", name.clone()),
+        ("data-directive", directive.clone()),
+        ("data-props", props_json.clone()),
+    ], [fallback.clone()])
+}
+
+pub fn island_load(name: str, props_json: str, fallback: Html) -> Html {
+    island(name, "client:load", props_json, fallback)
+}
+
+pub fn island_visible(name: str, props_json: str, fallback: Html) -> Html {
+    island(name, "client:visible", props_json, fallback)
+}
+
+pub fn island_idle(name: str, props_json: str, fallback: Html) -> Html {
+    island(name, "client:idle", props_json, fallback)
+}
+
+pub fn islands_loader_js() -> str {
+    "window.AstroBlood=window.AstroBlood||(()=>{const r=new Map();function one(el){if(el.dataset.hydrated)return;el.dataset.hydrated='1';let p={};try{p=JSON.parse(el.dataset.props||'{}')}catch(_){}const f=r.get(el.dataset.island);if(f)f(el,p)}function schedule(el){const d=el.dataset.directive||'client:load';if(d==='client:visible'&&'IntersectionObserver'in window){const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){io.disconnect();one(el)}}));io.observe(el)}else if(d==='client:idle'&&'requestIdleCallback'in window){requestIdleCallback(()=>one(el))}else{one(el)}}function hydrate(root){(root||document).querySelectorAll('[data-island]').forEach(schedule)}if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>hydrate());else hydrate();return{register:(n,f)=>{r.set(n,f);hydrate()},hydrate}})();"
+}
+
+// Script tags for a page body: the loader plus the island component
+// scripts, emitted only when the page actually contains an island.
+// Pages without islands ship zero JavaScript.
+pub fn island_scripts(body: str, component_srcs: Vec<str>) -> str {
+    if !body.contains("data-island=") { return "" }
+    let out: str = "<script src=\"/_astro/islands.js\" defer></script>"
+    for src in component_srcs {
+        out.push("<script src=\"${esc(src)}\" defer></script>")
+    }
+    out
+}
+
+// ------------------------------------------------------------------
+// Image component: responsive srcset markup. Variants are requested
+// with the ?w= convention (serve them from your image pipeline or
+// pre-generate the files); the component only emits markup.
+// ------------------------------------------------------------------
+
+pub fn image(src: str, alt: str, widths: Vec<u64>) -> Html {
+    let srcset: str = ""
+    let first: bool = true
+    for w in widths {
+        if !first { srcset.push(", ") }
+        first = false
+        srcset.push("${src}?w=${w} ${w}w")
+    }
+    Html { raw: "<img src=\"${esc(src)}\" srcset=\"${esc(srcset)}\" sizes=\"(max-width: 720px) 100vw, 720px\" alt=\"${esc(alt)}\" loading=\"lazy\" decoding=\"async\">" }
+}
+
+// ------------------------------------------------------------------
+// View transitions: native same-origin transitions, no JS required.
+// ------------------------------------------------------------------
+
+pub fn view_transitions_head() -> str {
+    "<meta name=\"view-transition\" content=\"same-origin\"><style>@view-transition{navigation:auto}</style>"
+}
+
+// ------------------------------------------------------------------
+// Content collections: markdown files with frontmatter, validated
+// against a schema (required fields + types) at load time.
+// ------------------------------------------------------------------
+
+pub struct Entry {
+    pub slug: str = "",
+    pub fields: Vec<(str, str)> = [],
+    pub body_md: str = "",
+}
+
+pub fn Entry.field(e: Entry, name: str) -> str {
+    for pair in e.fields {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn Entry.has(e: Entry, name: str) -> bool {
+    for pair in e.fields {
+        if pair.0 == name { return true }
+    }
+    false
+}
+
+pub struct Schema {
+    pub required: Vec<str> = [],
+    pub booleans: Vec<str> = [],
+    pub dates: Vec<str> = [],
+}
+
+// Returns a list of validation errors; empty means valid.
+pub fn validate_entry(schema: Schema, e: Entry) -> Vec<str> {
+    let errors: Vec<str> = []
+    for name in schema.required {
+        if !e.has(name) || e.field(name).is_empty() {
+            errors.push("${e.slug}: missing required field '${name}'")
+        }
+    }
+    for name in schema.booleans {
+        if e.has(name) {
+            let v: str = e.field(name)
+            if v != "true" && v != "false" {
+                errors.push("${e.slug}: field '${name}' must be true/false, got '${v}'")
+            }
+        }
+    }
+    for name in schema.dates {
+        if e.has(name) {
+            let v: str = e.field(name)
+            if v.len() != 10 || v.byte(4) != 45 || v.byte(7) != 45 {
+                errors.push("${e.slug}: field '${name}' must be YYYY-MM-DD, got '${v}'")
+            }
+        }
+    }
+    move errors
+}
+
+// Parse one markdown document with --- frontmatter ---.
+pub fn parse_entry(slug: str, text: str) -> Entry {
+    let fields: Vec<(str, str)> = []
+    let body: str = text.clone()
+    if text.starts_with("---\n") {
+        let rest: str = text[4..text.len()].clone()
+        let end: u64 = try { rest.find("\n---")? } catch { _ => rest.len() }
+        if end < rest.len() {
+            let head: str = rest[0..end].clone()
+            for line in head.split("\n") {
+                let colon: u64 = try { line.find(":")? } catch { _ => line.len() }
+                if colon < line.len() {
+                    let key: str = line[0..colon].trim().clone()
+                    let value: str = line[colon + 1..line.len()].trim().clone()
+                    if !key.is_empty() {
+                        fields.push((key, strip_quotes(value)))
+                    }
+                }
+            }
+            let after: u64 = end + 4
+            body = if after < rest.len() { rest[after..rest.len()].clone() } else { "" }
+            if body.starts_with("\n") { body = body[1..body.len()].clone() }
+        }
+    }
+    Entry { slug: slug.clone(), fields, body_md: body }
+}
+
+priv fn strip_quotes(value: str) -> str {
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return value[1..value.len() - 1].clone()
+    }
+    value.clone()
+}
+
+// Load a collection directory of .md files. Returns (entries, errors);
+// entries failing schema validation are excluded and reported.
+pub fn load_collection(dir: str, schema: Schema) -> (Vec<Entry>, Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<Entry> = []
+    let errors: Vec<str> = []
+    let listing = try { std.sys.Fs.list(dir)? } catch { _ => return (move entries, ["cannot list collection dir ${dir}"]) }
+    let names: Vec<str> = []
+    for item in listing {
+        if item.name.ends_with(".md") { names.push(item.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let bytes = try { std.sys.Fs.read("${dir}/${name}")? } catch { _ => continue }
+        let text: str = try { str.from_utf8(bytes)? } catch { _ => continue }
+        let slug: str = name[0..name.len() - 3].clone()
+        let entry: Entry = parse_entry(slug, text)
+        let problems: Vec<str> = validate_entry(schema.clone(), entry.clone())
+        if problems.len() > 0 {
+            for problem in problems { errors.push(problem.clone()) }
+        } else {
+            entries.push(entry)
+        }
+    }
+    (move entries, move errors)
+}
+
+// ------------------------------------------------------------------
+// Markdown subset renderer: headings, paragraphs, bold, italic,
+// inline code, links, lists, blockquotes, fenced code, hr.
+// Input is escaped first; markup is generated, never passed through.
+// ------------------------------------------------------------------
+
+priv fn inline_md(text: str) -> str {
+    let s: str = esc(text)
+    s = wrap_pairs(s, "**", "strong")
+    s = wrap_pairs(s, "`", "code")
+    s = wrap_pairs(s, "*", "em")
+    s = links_md(s)
+    s
+}
+
+priv fn wrap_pairs(s: str, marker: str, tag: str) -> str {
+    let out: str = ""
+    let rest: str = s.clone()
+    while true {
+        let open: u64 = try { rest.find(marker)? } catch { _ => rest.len() }
+        if open >= rest.len() {
+            out.push(rest)
+            break
+        }
+        let after_open: str = rest[open + marker.len()..rest.len()].clone()
+        let close: u64 = try { after_open.find(marker)? } catch { _ => after_open.len() }
+        if close >= after_open.len() {
+            out.push(rest)
+            break
+        }
+        out.push(rest[0..open])
+        out.push("<${tag}>${after_open[0..close]}</${tag}>")
+        rest = after_open[close + marker.len()..after_open.len()].clone()
+    }
+    out
+}
+
+priv fn links_md(s: str) -> str {
+    let out: str = ""
+    let rest: str = s.clone()
+    while true {
+        let open: u64 = try { rest.find("[")? } catch { _ => rest.len() }
+        if open >= rest.len() {
+            out.push(rest)
+            break
+        }
+        let after: str = rest[open + 1..rest.len()].clone()
+        let mid: u64 = try { after.find("](")? } catch { _ => after.len() }
+        if mid >= after.len() {
+            out.push(rest)
+            break
+        }
+        let label: str = after[0..mid].clone()
+        let url_rest: str = after[mid + 2..after.len()].clone()
+        let close: u64 = try { url_rest.find(")")? } catch { _ => url_rest.len() }
+        if close >= url_rest.len() {
+            out.push(rest)
+            break
+        }
+        let url: str = url_rest[0..close].clone()
+        out.push(rest[0..open])
+        out.push("<a href=\"${url}\">${label}</a>")
+        rest = url_rest[close + 1..url_rest.len()].clone()
+    }
+    out
+}
+
+pub fn markdown_to_html(md: str) -> str {
+    let out: str = ""
+    let in_code: bool = false
+    let in_list: bool = false
+    for line in md.split("\n") {
+        if line.starts_with("```") {
+            if in_list { out.push("</ul>"); in_list = false }
+            if in_code { out.push("</code></pre>"); in_code = false }
+            else { out.push("<pre><code>"); in_code = true }
+            continue
+        }
+        if in_code {
+            out.push("${esc(line)}\n")
+            continue
+        }
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() {
+            if in_list { out.push("</ul>"); in_list = false }
+            continue
+        }
+        if trimmed.starts_with("- ") {
+            if !in_list { out.push("<ul>"); in_list = true }
+            out.push("<li>${inline_md(trimmed[2..trimmed.len()].clone())}</li>")
+            continue
+        }
+        if in_list { out.push("</ul>"); in_list = false }
+        if trimmed == "---" {
+            out.push("<hr>")
+        } else if trimmed.starts_with("### ") {
+            out.push("<h3>${inline_md(trimmed[4..trimmed.len()].clone())}</h3>")
+        } else if trimmed.starts_with("## ") {
+            out.push("<h2>${inline_md(trimmed[3..trimmed.len()].clone())}</h2>")
+        } else if trimmed.starts_with("# ") {
+            out.push("<h1>${inline_md(trimmed[2..trimmed.len()].clone())}</h1>")
+        } else if trimmed.starts_with("> ") {
+            out.push("<blockquote>${inline_md(trimmed[2..trimmed.len()].clone())}</blockquote>")
+        } else {
+            out.push("<p>${inline_md(trimmed)}</p>")
+        }
+    }
+    if in_list { out.push("</ul>") }
+    if in_code { out.push("</code></pre>") }
+    out
+}
+
+// ------------------------------------------------------------------
+// App: routes, layout, collection data, SSG prerender, dev server.
+// Page handlers are stored Blood functions; data they need (route
+// params, collection entries) arrives in Context, Astro.props style.
+// ------------------------------------------------------------------
+
+pub struct Context {
+    pub path: str = "/",
+    pub params: Vec<(str, str)> = [],
+    pub entries: Vec<Entry> = [],
+}
+
+pub fn Context.param(ctx: Context, name: str) -> Option<str> {
+    for pair in ctx.params {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+pub fn Context.entry(ctx: Context, slug: str) -> Option<Entry> {
+    for entry in ctx.entries {
+        if entry.slug == slug { return .Some(entry.clone()) }
+    }
+    .None
+}
+
+pub struct Response {
+    pub status: u64 = 200,
+    pub content_type: str = "text/html; charset=utf-8",
+    pub body: str = "",
+}
+
+pub struct Route {
+    pub pattern: str = "/",
+    pub page: fn(Context) -> str,
+}
+
+pub struct App {
+    pub routes: Vec<Route> = [],
+    pub layout: Option<fn(Context, move str) -> str> = .None,
+    pub entries: Vec<Entry> = [],
+    pub static_dir: str = "public",
+    pub island_srcs: Vec<str> = [],
+}
+
+pub fn App.new() -> App {
+    App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [] }
+}
+
+pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
+    app.routes.push(Route { pattern: pattern.clone(), page })
+}
+
+// Register a page by its src/pages file path; the route is derived
+// with file_route, mirroring Astro's file-based routing.
+pub fn App.page_file(mut app: App, file: str, page: fn(Context) -> str) {
+    match file_route(file) {
+        .Some(pattern) => app.page(pattern, page),
+        .None => (),
+    }
+}
+
+pub fn App.with_layout(mut app: App, layout: fn(Context, move str) -> str) {
+    app.layout = .Some(layout)
+}
+
+pub fn App.with_entries(mut app: App, entries: Vec<Entry>) {
+    app.entries = entries.clone()
+}
+
+priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    let p_parts: Vec<str> = pattern.split("/")
+    let a_parts: Vec<str> = path.split("/")
+    let params: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < p_parts.len() {
+        let want: str = p_parts[i].clone()
+        if want.starts_with("{") && want.ends_with("...}") {
+            let rest: str = ""
+            let j: u64 = i
+            while j < a_parts.len() {
+                if j > i { rest.push("/") }
+                rest.push(a_parts[j])
+                j += 1
+            }
+            params.push((want[1..want.len() - 4].clone(), rest))
+            return .Some(move params)
+        }
+        if i >= a_parts.len() { return .None }
+        let got: str = a_parts[i].clone()
+        if want.starts_with("{") && want.ends_with("}") {
+            if got.is_empty() { return .None }
+            params.push((want[1..want.len() - 1].clone(), got))
+        } else if want != got {
+            return .None
+        }
+        i += 1
+    }
+    if a_parts.len() != p_parts.len() { return .None }
+    .Some(move params)
+}
+
+pub fn App.handle(app: App, path: str) -> Response {
+    let clean: str = path.clone()
+    let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
+    if q < clean.len() { clean = clean[0..q].clone() }
+    if clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    for route in app.routes {
+        match match_pattern(route.pattern, clean) {
+            .Some(params) => {
+                let ctx = Context { path: clean.clone(), params, entries: app.entries.clone() }
+                let page_fn: fn(Context) -> str = route.page
+                let children: str = page_fn(ctx.clone()).clone()
+                let body: str = match app.layout {
+                    .Some(layout) => layout(ctx, move children).clone(),
+                    .None => children.clone(),
+                }
+                return Response { status: 200, content_type: "text/html; charset=utf-8", body: body.clone() }
+            }
+            .None => (),
+        }
+    }
+    Response { status: 404, content_type: "text/html; charset=utf-8", body: "<h1>404</h1><p>Not found: ${esc(clean)}</p>" }
+}
+
+// All concrete paths for SSG: static routes plus one path per entry
+// for {slug} routes.
+pub fn App.static_paths(app: App) -> Vec<str> {
+    let paths: Vec<str> = []
+    for route in app.routes {
+        if route.pattern.contains("{slug}") {
+            for entry in app.entries {
+                paths.push(std.text.replace(route.pattern, "{slug}", entry.slug))
+            }
+        } else if !route.pattern.contains("{") {
+            paths.push(route.pattern.clone())
+        }
+    }
+    move paths
+}
+
+pub fn static_file_name(path: str) -> str {
+    if path == "/" { return "index.html" }
+    "${path[1..path.len()]}/index.html"
+}
+
+priv fn ensure_dir(path: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.create_dir(path)? } catch { _ => () }
+}
+
+priv fn ensure_parent(file: str) needs { std.sys.Fs } {
+    let parts: Vec<str> = file.split("/")
+    let dir: str = ""
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i > 0 { dir.push("/") }
+        dir.push(parts[i])
+        i += 1
+    }
+    if dir.is_empty() { return }
+    let acc: str = ""
+    for part in dir.split("/") {
+        if !acc.is_empty() { acc.push("/") }
+        acc.push(part)
+        ensure_dir(acc.clone())
+    }
+}
+
+// SSG: prerender every static path to dist/, copy public assets and
+// write the islands loader. Returns the number of pages written.
+pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    ensure_dir(dist)
+    let count: u64 = 0
+    for path in app.static_paths() {
+        let resp: Response = app.handle(path)
+        let file: str = "${dist}/${static_file_name(path)}"
+        ensure_parent(file)
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(resp.body))?
+        std.sys.Stdio.write_out("prerendered ${path} -> ${file}\n")?
+        count += 1
+    }
+    ensure_dir("${dist}/_astro")
+    std.sys.Fs.write_atomic("${dist}/_astro/islands.js", std.bytes.of_str(islands_loader_js()))?
+    let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => return count }
+    for item in listing {
+        match item.kind {
+            .File => {
+                let to: str = "${dist}/${item.name}"
+                try {
+                    let _ = std.sys.Fs.copy_file("${app.static_dir}/${item.name}", to)?
+                    std.sys.Stdio.write_out("copied ${item.name} -> ${to}\n")?
+                } catch { _ => () }
+            }
+            _ => (),
+        }
+    }
+    count
+}
+
+// ------------------------------------------------------------------
+// Dev server: sequential HTTP/1.1, connection-close, static files
+// from static_dir at /, islands loader at /_astro/islands.js.
+// ------------------------------------------------------------------
+
+priv fn content_type_for(name: str) -> str {
+    if name.ends_with(".css") { return "text/css; charset=utf-8" }
+    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
+    if name.ends_with(".svg") { return "image/svg+xml" }
+    if name.ends_with(".png") { return "image/png" }
+    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return "image/jpeg" }
+    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    "application/octet-stream"
+}
+
+pub fn App.serve(app: App, port: u16) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
+    let listener = std.os.tcp_listen(0, port, 128)?
+    defer std.os.close_quiet(move listener)
+    std.sys.Stdio.eprintln("astro-blood dev server on http://0.0.0.0:${port}")
+    while true {
+        let conn = try { std.os.accept(listener)? } catch { _ => continue }
+        serve_conn(app.clone(), move conn)
+    }
+}
+
+priv fn serve_conn(app: App, move conn: std.os.Fd) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let buffer: str = ""
+    while buffer.len() < 65536 && !buffer.contains("\r\n\r\n") {
+        let chunk = std.bytes.Bytes.with_capacity(16384)
+        let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+        if n == 0 { break }
+        buffer.push(chunk.to_str() ?? "")
+    }
+    let first_line: str = buffer.split("\r\n")[0].clone()
+    let parts: Vec<str> = first_line.split(" ")
+    let path: str = if parts.len() > 1 { parts[1].clone() } else { "/".clone() }
+    let resp: Response = dispatch(app, path.clone())
+    std.sys.Stdio.eprintln("${resp.status} ${path}")
+    let head: str = "HTTP/1.1 ${resp.status} OK\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\nconnection: close\r\n\r\n"
+    let _ = try { std.os.write_all(conn, std.bytes.of_str("${head}${resp.body}"))? } catch { _ => () }
+    std.os.close_quiet(move conn)
+}
+
+priv fn dispatch(app: App, path: str) -> Response needs { std.sys.Fs } {
+    let clean: str = path.clone()
+    let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
+    if q < clean.len() { clean = clean[0..q].clone() }
+    if clean == "/_astro/islands.js" {
+        return Response { status: 200, content_type: "text/javascript; charset=utf-8", body: islands_loader_js() }
+    }
+    if clean.contains(".") && !clean.contains("..") {
+        let file: str = "${app.static_dir}${clean}"
+        let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
+        if bytes.len() > 0 {
+            let text: str = try { str.from_utf8(bytes)? } catch { _ => "" }
+            if !text.is_empty() {
+                return Response { status: 200, content_type: content_type_for(clean), body: text }
+            }
+        }
+    }
+    app.handle(path)
+}

@@ -1,0 +1,44 @@
+namespace example
+
+// Pages. In Astro these would be src/pages/*.astro; here each page
+// is a Blood function registered under its src/pages file path in
+// main.blood, and the route is derived from that path.
+
+pub fn home_page(ctx: astro.Context) -> str {
+    let hero: astro.Html = astro.image("/hero.svg", "Crimson drop over dark background", [320, 640, 960])
+    let counter: astro.Html = astro.island_load("counter", "{\"start\": 3}",
+        astro.html_raw("<button type=\"button\">Count: 3</button>"))
+    let clock: astro.Html = astro.island_visible("clock", "{}",
+        astro.html_raw("<p class=\"clock\">Clock island hydrates when visible.</p>"))
+    let note: astro.Html = astro.island_idle("note", "{\"text\": \"hydrated on idle\"}",
+        astro.html_raw("<p class=\"note\">Note island hydrates on idle.</p>"))
+    let intro: astro.Html = card("Zero-JS by default, islands when you ask",
+        astro.html_raw("<p>This page is server-rendered HTML from a native Blood binary. The counter, clock, and note below are islands: only they ship JavaScript, each with its own hydration directive.</p>"))
+    let latest: str = ""
+    for entry in ctx.entries {
+        latest.push(post_card(entry).render())
+    }
+    "<h1>Astro, rewritten in Blood</h1>${hero.render()}${intro.render()}<h2>Islands</h2>${counter.render()}${clock.render()}${note.render()}<h2>Latest posts</h2>${latest}"
+}
+
+pub fn about_page(ctx: astro.Context) -> str {
+    let body: astro.Html = card("About this site",
+        astro.html_raw("<p>This page contains no island, so it ships <strong>zero JavaScript</strong>. View source: HTML and CSS only.</p>"))
+    "<h1>About</h1>${body.render()}"
+}
+
+pub fn blog_index_page(ctx: astro.Context) -> str {
+    let list: str = ""
+    for entry in ctx.entries {
+        list.push(post_card(entry).render())
+    }
+    "<h1>Blog</h1><p>Content collection: markdown files with schema-validated frontmatter.</p>${list}"
+}
+
+pub fn blog_post_page(ctx: astro.Context) -> str {
+    let slug: str = ctx.param("slug") ?? ""
+    match ctx.entry(slug) {
+        .Some(entry) => "<article><h1>${astro.esc(entry.field("title"))}</h1><p class=\"meta\">${astro.esc(entry.field("date"))} · ${astro.esc(entry.field("description"))}</p>${astro.markdown_to_html(entry.body_md)}</article>",
+        .None => "<h1>Post not found</h1><p>No entry named ${astro.esc(slug)}.</p>",
+    }
+}

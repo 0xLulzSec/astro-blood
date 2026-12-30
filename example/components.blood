@@ -1,0 +1,20 @@
+namespace example
+
+// Components: plain Blood functions returning astro.Html.
+// Props are parameters; the default slot is an Html parameter,
+// named slots are extra Html parameters.
+
+pub fn card(title: str, children: astro.Html) -> astro.Html {
+    astro.el("section", [("class", "card")], [
+        astro.el_text("h2", [], title),
+        children.clone(),
+    ])
+}
+
+pub fn badge(text: str) -> astro.Html {
+    astro.el_text("span", [("class", "badge")], text)
+}
+
+pub fn post_card(entry: astro.Entry) -> astro.Html {
+    astro.html_raw("<article class=\"card\"><h2><a href=\"/blog/${astro.esc(entry.slug)}\">${astro.esc(entry.field("title"))}</a></h2><p class=\"meta\">${astro.esc(entry.field("date"))}</p><p>${astro.esc(entry.field("description"))}</p></article>")
+}

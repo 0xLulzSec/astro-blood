@@ -1,0 +1,94 @@
+namespace astro
+
+priv fn home(ctx: Context) -> str {
+    "<h1>Home</h1>"
+}
+
+priv fn post(ctx: Context) -> str {
+    "<h1>${esc(ctx.param("slug") ?? "?")}</h1>"
+}
+
+priv fn layout(ctx: Context, move children: str) -> str {
+    "<html><body><nav>astro-blood</nav>${children}</body></html>"
+}
+
+test "file-based routing derives routes" {
+    assert file_route("src/pages/index.blood") == .Some("/")
+    assert file_route("src/pages/about.blood") == .Some("/about")
+    assert file_route("src/pages/blog/index.blood") == .Some("/blog")
+    assert file_route("src/pages/blog/[slug].blood") == .Some("/blog/{slug}")
+    assert file_route("src/pages/docs/[...rest].blood") == .Some("/docs/{rest...}")
+    assert file_route("src/components/card.blood") == .None
+}
+
+test "page renders inside layout, dynamic param escaped" {
+    let app = App.new()
+    app.with_layout(layout)
+    app.page_file("src/pages/index.blood", home)
+    app.page_file("src/pages/blog/[slug].blood", post)
+    let resp: Response = app.handle("/")
+    assert resp.status == 200
+    assert resp.body.contains("<nav>astro-blood</nav><h1>Home</h1>")
+    let resp2: Response = app.handle("/blog/<script>")
+    assert resp2.body.contains("&lt;script&gt;")
+    assert app.handle("/nope").status == 404
+}
+
+test "zero-JS default: scripts only with islands" {
+    assert island_scripts("<p>static</p>", ["/counter.js"]).is_empty()
+    let with_island: str = island_load("counter", "{}", html_text("0")).render()
+    assert with_island.contains("data-directive=\"client:load\"")
+    assert island_scripts(with_island, ["/counter.js"]).contains("/_astro/islands.js")
+    assert island_visible("clock", "{}", html_text("x")).render().contains("client:visible")
+    assert island_idle("note", "{}", html_text("x")).render().contains("client:idle")
+    assert islands_loader_js().contains("IntersectionObserver")
+    assert islands_loader_js().contains("requestIdleCallback")
+}
+
+test "frontmatter parsing and schema validation" {
+    let entry: Entry = parse_entry("hello", "---\ntitle: \"Hello\"\ndate: 2026-12-30\ndraft: false\n---\n# Hi\n\nBody **bold**.")
+    assert entry.field("title") == "Hello"
+    assert entry.field("date") == "2026-12-30"
+    let schema = Schema { required: ["title", "description", "date"], booleans: ["draft"], dates: ["date"] }
+    let errors: Vec<str> = validate_entry(schema.clone(), entry)
+    assert errors.len() == 1
+    assert errors[0].contains("description")
+    let bad: Entry = parse_entry("bad", "---\ntitle: X\ndescription: Y\ndate: 30-12-2026\ndraft: maybe\n---\nbody")
+    assert validate_entry(schema, bad).len() == 2
+}
+
+test "markdown subset renders and escapes" {
+    let html: str = markdown_to_html("# Title\n\nHello **bold** and `code` and [link](/blog).\n\n- one\n- two\n\n> quote\n\n<script>alert(1)</script>")
+    assert html.contains("<h1>Title</h1>")
+    assert html.contains("<strong>bold</strong>")
+    assert html.contains("<code>code</code>")
+    assert html.contains("<a href=\"/blog\">link</a>")
+    assert html.contains("<li>one</li>")
+    assert html.contains("<blockquote>quote</blockquote>")
+    assert html.contains("&lt;script&gt;")
+    assert !html.contains("<script>alert")
+}
+
+test "image component emits srcset" {
+    let html: str = image("/hero.svg", "Hero", [320, 640]).render()
+    assert html.contains("srcset=\"/hero.svg?w=320 320w, /hero.svg?w=640 640w\"")
+    assert html.contains("loading=\"lazy\"")
+}
+
+test "static paths expand slug routes per entry" {
+    let app = App.new()
+    app.with_entries([Entry { slug: "a", fields: [], body_md: "" }, Entry { slug: "b", fields: [], body_md: "" }])
+    app.page_file("src/pages/index.blood", home)
+    app.page_file("src/pages/blog/[slug].blood", post)
+    let paths: Vec<str> = app.static_paths()
+    assert paths.len() == 3
+    assert paths[1] == "/blog/a"
+    assert static_file_name("/") == "index.html"
+    assert static_file_name("/blog/a") == "blog/a/index.html"
+}
+
+test "view transitions head is native, no JS" {
+    let head: str = view_transitions_head()
+    assert head.contains("view-transition")
+    assert !head.contains("<script")
+}

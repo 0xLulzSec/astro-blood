@@ -1,0 +1,25 @@
+namespace example
+
+test "example site renders home with islands and blog" {
+    let entry = astro.Entry {
+        slug: "hello",
+        fields: [("title", "Hello"), ("description", "First post"), ("date", "2026-12-30")],
+        body_md: "# Hello\n\nBody.",
+    }
+    let app = build_app([entry])
+    let home: astro.Response = app.handle("/")
+    assert home.status == 200
+    assert home.body.contains("Astro, rewritten in Blood")
+    assert home.body.contains("data-island=\"counter\"")
+    assert home.body.contains("client:visible")
+    assert home.body.contains("client:idle")
+    assert home.body.contains("/_astro/islands.js")
+    assert home.body.contains("srcset=")
+    let about: astro.Response = app.handle("/about")
+    assert about.status == 200
+    assert !about.body.contains("<script")
+    let post: astro.Response = app.handle("/blog/hello")
+    assert post.body.contains("<h1>Hello</h1>")
+    assert post.body.contains("<p>Body.</p>")
+    assert !post.body.contains("<script")
+}

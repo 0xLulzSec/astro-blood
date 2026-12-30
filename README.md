@@ -1,0 +1,172 @@
+# astro-blood
+
+**Astro, rewritten in pure [Blood](https://blood-lang.org).**
+
+The Astro model — zero-JS pages by default, islands architecture,
+file-based routing, content collections, static generation — rebuilt
+as a native Blood framework that compiles to **one binary** with no
+Node.js, no npm, and no runtime dependencies.
+
+> Status: early proof of concept (v0.1.0), built and tested on
+> Blood 0.0.28. This is an independent reimplementation of Astro's
+> *concepts*; it is not affiliated with or endorsed by the Astro
+> project.
+
+## Why
+
+Astro's core idea is excellent: ship HTML, hydrate only the
+interactive islands. astro-blood keeps that model and drops the
+JavaScript toolchain underneath it. Pages, layouts, components,
+routing, markdown, and the dev server are all Blood; the only
+JavaScript in the system is the small island loader and whatever
+island components you write.
+
+## Features
+
+| Astro concept | astro-blood |
+| --- | --- |
+| File-based routing `src/pages/**` | `app.page_file("src/pages/blog/[slug].blood", post_page)` — route derived from the file path, including `[slug]` and `[...rest]` |
+| Zero-JS by default | Pages are server-rendered HTML. Island scripts are emitted **only** on pages containing an island; other pages ship no `<script>` at all |
+| Islands + `client:load` / `client:visible` / `client:idle` | `astro.island_load` / `island_visible` / `island_idle`, hydrated by a tiny loader (`/_astro/islands.js`) using IntersectionObserver / requestIdleCallback |
+| Content collections | Markdown files with frontmatter, validated against a schema (required fields, booleans, `YYYY-MM-DD` dates) at load time; invalid entries are reported and excluded |
+| `.astro` components, props, slots | Components are plain Blood functions returning `astro.Html`; props are parameters, the default slot is an `Html` parameter, named slots are extra parameters. Text is escaped by default |
+| Static generation (SSG) | `app.prerender("dist")` writes every static route plus one page per collection entry, copies `public/`, emits the island loader |
+| `<Image>` component | `astro.image(src, alt, widths)` emits responsive `srcset`/`sizes` markup with lazy loading |
+| View transitions | `astro.view_transitions_head()` — native same-origin transitions, no JavaScript |
+| Dev server | Sequential HTTP/1.1 server in Blood, static files from `public/` |
+
+## Quick start
+
+Requires Blood 0.0.28 (`blood --version`).
+
+```sh
+# run the example blog (dev server on http://localhost:4321)
+scripts/dev.sh
+# or: blood run example.main
+
+# static build into dist/ (+ native server binary)
+scripts/build.sh
+# or: PRERENDER=1 blood run example.main
+
+# tests
+blood test
+```
+
+## Example site
+
+`example/` is a small blog proving the whole feature set:
+
+- `example/pages.blood` — home (three islands: load/visible/idle,
+  image component, latest posts), about (zero JavaScript), blog
+  index, blog post page
+- `example/layouts.blood` — root layout; island scripts only when
+  the page contains an island
+- `example/components.blood` — `card` (props + slot), `badge`,
+  `post_card`
+- `example/src/content/blog/*.md` — content collection with
+  schema-validated frontmatter (drafts filtered out)
+- `example/public/` — `style.css`, `counter.js` (island
+  components), `hero.svg`
+- `example/main.blood` — wires routes by `src/pages/**` file path,
+  loads the collection, serves or prerenders
+
+Verified behavior: home/blog/post/island-loader/static assets all
+serve 200; the about page contains zero `<script>` tags; SSG writes
+5 pages plus assets to `dist/`; `blood test` passes 9/9.
+
+## Writing a page
+
+```blood
+namespace example
+
+pub fn home_page(ctx: astro.Context) -> str {
+    let counter: astro.Html = astro.island_load("counter", "{\"start\": 3}",
+        astro.html_raw("<button type=\"button\">Count: 3</button>"))
+    "<h1>Hello</h1>${counter.render()}"
+}
+```
+
+Register it by file path — the route is derived, Astro style:
+
+```blood
+app.page_file("src/pages/index.blood", home_page)          // /
+app.page_file("src/pages/blog/[slug].blood", post_page)   // /blog/{slug}
+```
+
+Island components are small vanilla-JS factories:
+
+```js
+AstroBlood.register("counter", (el, props) => {
+  let count = props.start || 0;
+  const btn = el.querySelector("button");
+  btn.addEventListener("click", () => { count += 1; btn.textContent = "Count: " + count; });
+});
+```
+
+## Content collections
+
+```blood
+let schema = astro.Schema {
+    required: ["title", "description", "date"],
+    booleans: ["draft"],
+    dates: ["date"],
+}
+let loaded = astro.load_collection("example/src/content/blog", schema)
+// loaded.0: valid entries, loaded.1: validation errors
+```
+
+Markdown support is a safe subset: headings, paragraphs, bold,
+italic, inline code, links, lists, blockquotes, fenced code, and
+horizontal rules. Input is escaped before markup generation, so raw
+HTML in markdown never passes through.
+
+## Honest limits vs. real Astro
+
+- **Not `.astro` syntax compatible.** Components and pages are Blood
+  functions, not `.astro` files with a frontmatter script block.
+- **No React/Vue/Svelte/Solid components.** An island is a vanilla-JS
+  factory registered with the loader. There is no JSX, no framework
+  renderer, and no npm ecosystem.
+- **No codegen yet.** Pages are registered in a table keyed by their
+  `src/pages/**` path (the route is derived from the path); Astro
+  discovers files automatically. A `gen` step scanning `src/pages`
+  is the natural next step.
+- **Markdown is a subset**, not full CommonMark/MDX. No MDX
+  components inside markdown.
+- **Image component emits markup only** (`?w=` variant convention);
+  it does not resize or transcode images.
+- **Dev server is sequential** (one connection at a time,
+  connection-close), meant for local development and SSG preview —
+  not production traffic. For production, deploy the prerendered
+  `dist/` to any static host.
+- **No integrations, adapters, or middleware ecosystem** (no
+  Tailwind integration, no SSR adapters, no `astro:db`, no actions).
+- Blood itself is pre-alpha; expect upstream breaking changes.
+
+## Project layout
+
+```
+astro/            framework package (namespace astro)
+  lib.blood       routing, components, islands, collections,
+                  markdown, SSG, dev server
+  lib_tests.blood
+example/          example blog (namespace example)
+  main.blood      wiring: collection load, routes, serve/prerender
+  pages.blood     home / about / blog index / blog post
+  layouts.blood   root layout
+  components.blood
+  src/content/blog/*.md
+  public/         style.css, counter.js, hero.svg
+scripts/          dev.sh, build.sh
+```
+
+## Contributing
+
+Issues and pull requests welcome. Design rules: zero JS unless an
+island asks for it, escape by default, and every feature claim in
+this README must be backed by a test or a live check.
+
+## License
+
+MIT. Astro is a trademark of its respective owners; this project is
+an independent reimplementation of its concepts in Blood.
