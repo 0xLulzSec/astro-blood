@@ -1,0 +1,5 @@
+namespace example.pages.about
+
+pub fn page(ctx: astro.Context) -> str {
+    example.about_page(ctx)
+}

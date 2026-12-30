@@ -7,7 +7,7 @@ file-based routing, content collections, static generation — rebuilt
 as a native Blood framework that compiles to **one binary** with no
 Node.js, no npm, and no runtime dependencies.
 
-> Status: early proof of concept (v0.1.0), built and tested on
+> Status: early proof of concept (v0.2.0), built and tested on
 > Blood 0.0.28. This is an independent reimplementation of Astro's
 > *concepts*; it is not affiliated with or endorsed by the Astro
 > project.
@@ -25,12 +25,13 @@ island components you write.
 
 | Astro concept | astro-blood |
 | --- | --- |
-| File-based routing `src/pages/**` | `app.page_file("src/pages/blog/[slug].blood", post_page)` — route derived from the file path, including `[slug]` and `[...rest]` |
+| File-based routing `src/pages/**` | Drop a file in `src/pages/`, run `astro-gen`, route appears — codegen scans the tree and generates `routes.gen.blood` (including `[slug]` and `[...rest]`) |
 | Zero-JS by default | Pages are server-rendered HTML. Island scripts are emitted **only** on pages containing an island; other pages ship no `<script>` at all |
 | Islands + `client:load` / `client:visible` / `client:idle` | `astro.island_load` / `island_visible` / `island_idle`, hydrated by a tiny loader (`/_astro/islands.js`) using IntersectionObserver / requestIdleCallback |
-| Content collections | Markdown files with frontmatter, validated against a schema (required fields, booleans, `YYYY-MM-DD` dates) at load time; invalid entries are reported and excluded |
+| Content collections | Markdown **and MDX-like** files with frontmatter, validated against a schema (required fields, booleans, `YYYY-MM-DD` dates) at load time; invalid entries are reported and excluded. `.mdx` embeds components: `<Counter start="5" />` island, `<Callout type="warn">…</Callout>`, `<Badge>` |
 | `.astro` components, props, slots | Components are plain Blood functions returning `astro.Html`; props are parameters, the default slot is an `Html` parameter, named slots are extra parameters. Text is escaped by default |
 | Static generation (SSG) | `app.prerender("dist")` writes every static route plus one page per collection entry, copies `public/`, emits the island loader |
+| Deploy adapters | Static: dist/ ships `404.html`, `_headers`, `sitemap.xml`, `robots.txt` for Cloudflare Pages/Netlify/GitHub Pages. Server: same binary under systemd + nginx (templates in `deploy/`, guide `docs/DEPLOY.md`) |
 | `<Image>` component | `astro.image(src, alt, widths)` emits responsive `srcset`/`sizes` markup with lazy loading |
 | View transitions | `astro.view_transitions_head()` — native same-origin transitions, no JavaScript |
 | Dev server | Sequential HTTP/1.1 server in Blood, static files from `public/` |
@@ -127,20 +128,21 @@ HTML in markdown never passes through.
 - **No React/Vue/Svelte/Solid components.** An island is a vanilla-JS
   factory registered with the loader. There is no JSX, no framework
   renderer, and no npm ecosystem.
-- **No codegen yet.** Pages are registered in a table keyed by their
-  `src/pages/**` path (the route is derived from the path); Astro
-  discovers files automatically. A `gen` step scanning `src/pages`
-  is the natural next step.
-- **Markdown is a subset**, not full CommonMark/MDX. No MDX
-  components inside markdown.
+- **Codegen is a manual step.** Run `blood run astro_cli.main` after
+  adding a page file (Astro watches automatically); page files must
+  follow the namespace convention documented in `cli/main.blood`.
+- **Markdown/MDX is a subset**, not full CommonMark/MDX: three
+  built-in MDX components (Counter, Callout, Badge), no imports or
+  expressions inside `.mdx`.
 - **Image component emits markup only** (`?w=` variant convention);
   it does not resize or transcode images.
 - **Dev server is sequential** (one connection at a time,
   connection-close), meant for local development and SSG preview —
   not production traffic. For production, deploy the prerendered
   `dist/` to any static host.
-- **No integrations, adapters, or middleware ecosystem** (no
-  Tailwind integration, no SSR adapters, no `astro:db`, no actions).
+- **Adapters are static + plain VPS only** (no Cloudflare Workers/
+  Vercel/Netlify Functions SSR adapter, no Tailwind integration,
+  no `astro:db`, no actions, no i18n routing yet).
 - Blood itself is pre-alpha; expect upstream breaking changes.
 
 ## Project layout
@@ -148,16 +150,21 @@ HTML in markdown never passes through.
 ```
 astro/            framework package (namespace astro)
   lib.blood       routing, components, islands, collections,
-                  markdown, SSG, dev server
+                  markdown/MDX, SSG, adapters, dev server
   lib_tests.blood
+cli/              astro-gen codegen (namespace astro_cli)
 example/          example blog (namespace example)
-  main.blood      wiring: collection load, routes, serve/prerender
-  pages.blood     home / about / blog index / blog post
+  main.blood      wiring: collection load, register_pages, serve/prerender
+  routes.gen.blood  generated page registration (astro-gen)
+  pages.blood     home / about / blog index / blog post bodies
+  src/pages/**    page files discovered by astro-gen
   layouts.blood   root layout
   components.blood
-  src/content/blog/*.md
+  src/content/blog/*.md, *.mdx
   public/         style.css, counter.js, hero.svg
-scripts/          dev.sh, build.sh
+deploy/           systemd unit + nginx snippet (server adapter)
+docs/DEPLOY.md    static + server deploy guide
+scripts/          dev.sh, build.sh, gen.sh
 ```
 
 ## Contributing

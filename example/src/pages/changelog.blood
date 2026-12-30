@@ -1,0 +1,5 @@
+namespace example.pages.changelog
+
+pub fn page(ctx: astro.Context) -> str {
+    "<h1>Changelog</h1><p>Added as a file, discovered by astro-gen.</p>"
+}

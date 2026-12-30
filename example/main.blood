@@ -5,8 +5,8 @@ namespace example
 //   blood run example.main            dev server (PORT env, default 4321)
 //   PRERENDER=1 blood run example.main  SSG prerender to dist/
 //
-// File-based routing: each page is registered under its src/pages
-// file path; astro.file_route derives the route, Astro style.
+// File-based routing: astro-gen scans src/pages/**/*.blood and
+// generates routes.gen.blood (register_pages); add a file, rerun gen.
 
 pub fn blog_schema() -> astro.Schema {
     astro.Schema {
@@ -19,12 +19,10 @@ pub fn blog_schema() -> astro.Schema {
 pub fn build_app(entries: Vec<astro.Entry>) -> astro.App {
     let app = astro.App.new()
     app.static_dir = "example/public"
+    app.site_url = "https://astro-blood.example.com"
     app.with_layout(root_layout)
     app.with_entries(entries)
-    app.page_file("src/pages/index.blood", home_page)
-    app.page_file("src/pages/about.blood", about_page)
-    app.page_file("src/pages/blog/index.blood", blog_index_page)
-    app.page_file("src/pages/blog/[slug].blood", blog_post_page)
+    register_pages(mut app)
     move app
 }
 

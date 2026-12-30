@@ -92,3 +92,31 @@ test "view transitions head is native, no JS" {
     assert head.contains("view-transition")
     assert !head.contains("<script")
 }
+
+test "mdx components render, unknown escaped" {
+    let html: str = mdx_to_html("# Hi\n\n<Callout type=\"warn\">Careful **now**</Callout>\n\n<Counter start=\"5\" />\n\n<Badge>new</Badge>\n\n<Nope />")
+    assert html.contains("<h1>Hi</h1>")
+    assert html.contains("callout-warn")
+    assert html.contains("<strong>now</strong>")
+    assert html.contains("data-island=\"counter\"")
+    assert html.contains("Count: 5")
+    assert html.contains("<span class=\"badge\">new</span>")
+    assert html.contains("&lt;Nope")
+    let entry: Entry = parse_entry("x", "---\ntitle: X\n---\n<Counter />")
+    entry.kind = "mdx"
+    assert render_entry(entry).contains("data-island=\"counter\"")
+}
+
+test "static adapter files: sitemap robots headers" {
+    let app = App.new()
+    app.site_url = "https://example.com"
+    app.page_file("src/pages/index.blood", home)
+    app.page_file("src/pages/blog/[slug].blood", post)
+    app.with_entries([Entry { slug: "a", fields: [], body_md: "", kind: "md" }])
+    let map: str = sitemap_xml(app)
+    assert map.contains("<loc>https://example.com/</loc>")
+    assert map.contains("<loc>https://example.com/blog/a</loc>")
+    assert robots_txt(app).contains("Sitemap: https://example.com/sitemap.xml")
+    assert headers_file().contains("X-Content-Type-Options: nosniff")
+    assert headers_file().contains("immutable")
+}

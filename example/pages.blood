@@ -38,7 +38,7 @@ pub fn blog_index_page(ctx: astro.Context) -> str {
 pub fn blog_post_page(ctx: astro.Context) -> str {
     let slug: str = ctx.param("slug") ?? ""
     match ctx.entry(slug) {
-        .Some(entry) => "<article><h1>${astro.esc(entry.field("title"))}</h1><p class=\"meta\">${astro.esc(entry.field("date"))} · ${astro.esc(entry.field("description"))}</p>${astro.markdown_to_html(entry.body_md)}</article>",
+        .Some(entry) => "<article><h1>${astro.esc(entry.field("title"))}</h1><p class=\"meta\">${astro.esc(entry.field("date"))} · ${astro.esc(entry.field("description"))}</p>${astro.render_entry(entry)}</article>",
         .None => "<h1>Post not found</h1><p>No entry named ${astro.esc(slug)}.</p>",
     }
 }

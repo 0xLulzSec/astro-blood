@@ -197,6 +197,7 @@ pub struct Entry {
     pub slug: str = "",
     pub fields: Vec<(str, str)> = [],
     pub body_md: str = "",
+    pub kind: str = "md",
 }
 
 pub fn Entry.field(e: Entry, name: str) -> str {
@@ -288,14 +289,16 @@ pub fn load_collection(dir: str, schema: Schema) -> (Vec<Entry>, Vec<str>) needs
     let listing = try { std.sys.Fs.list(dir)? } catch { _ => return (move entries, ["cannot list collection dir ${dir}"]) }
     let names: Vec<str> = []
     for item in listing {
-        if item.name.ends_with(".md") { names.push(item.name.clone()) }
+        if item.name.ends_with(".md") || item.name.ends_with(".mdx") { names.push(item.name.clone()) }
     }
     names.sort()
     for name in names {
         let bytes = try { std.sys.Fs.read("${dir}/${name}")? } catch { _ => continue }
         let text: str = try { str.from_utf8(bytes)? } catch { _ => continue }
-        let slug: str = name[0..name.len() - 3].clone()
+        let is_mdx: bool = name.ends_with(".mdx")
+        let slug: str = name[0..name.len() - (if is_mdx { 4 } else { 3 })].clone()
         let entry: Entry = parse_entry(slug, text)
+        entry.kind = if is_mdx { "mdx" } else { "md" }
         let problems: Vec<str> = validate_entry(schema.clone(), entry.clone())
         if problems.len() > 0 {
             for problem in problems { errors.push(problem.clone()) }
@@ -461,10 +464,11 @@ pub struct App {
     pub entries: Vec<Entry> = [],
     pub static_dir: str = "public",
     pub island_srcs: Vec<str> = [],
+    pub site_url: str = "",
 }
 
 pub fn App.new() -> App {
-    App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [] }
+    App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "" }
 }
 
 pub fn App.page(mut app: App, pattern: str, page: fn(Context) -> str) {
@@ -603,6 +607,7 @@ pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Std
     }
     ensure_dir("${dist}/_astro")
     std.sys.Fs.write_atomic("${dist}/_astro/islands.js", std.bytes.of_str(islands_loader_js()))?
+    write_adapter_files(app, dist)?
     let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => return count }
     for item in listing {
         match item.kind {
@@ -680,4 +685,154 @@ priv fn dispatch(app: App, path: str) -> Response needs { std.sys.Fs } {
         }
     }
     app.handle(path)
+}
+
+// ------------------------------------------------------------------
+// MDX-like: .mdx entries embed components in markdown.
+//   <Counter start="5" />            -> counter island (client:load)
+//   <Callout type="warn">text</Callout> -> styled callout, inner
+//                                          markdown rendered
+// Unknown components are escaped, never passed through raw.
+// ------------------------------------------------------------------
+
+priv fn mdx_attr(tag: str, name: str) -> str {
+    let needle: str = "${name}=\""
+    let at: u64 = try { tag.find(needle)? } catch { _ => tag.len() }
+    if at >= tag.len() { return "" }
+    let rest: str = tag[at + needle.len()..tag.len()].clone()
+    let end: u64 = try { rest.find("\"")? } catch { _ => rest.len() }
+    rest[0..end].clone()
+}
+
+priv fn mdx_component(tag: str, inner: str) -> Option<str> {
+    if tag.starts_with("<Counter") {
+        let start: str = mdx_attr(tag, "start")
+        let n: str = if start.is_empty() { "0" } else { start }
+        let html: Html = island_load("counter", "{\"start\": ${n}}",
+            html_raw("<button type=\"button\">Count: ${esc(n)}</button>"))
+        return .Some(html.render())
+    }
+    if tag.starts_with("<Callout") {
+        let kind: str = mdx_attr(tag, "type")
+        let cls: str = if kind.is_empty() { "callout" } else { "callout callout-${kind}" }
+        return .Some("<aside class=\"${esc(cls)}\">${markdown_to_html(inner)}</aside>")
+    }
+    if tag.starts_with("<Badge") {
+        return .Some("<span class=\"badge\">${esc(inner.trim())}</span>")
+    }
+    .None
+}
+
+pub fn mdx_to_html(md: str) -> str {
+    let rendered: Vec<str> = []
+    let text: str = ""
+    let rest: str = md.clone()
+    while true {
+        let open: u64 = try { rest.find("<")? } catch { _ => rest.len() }
+        if open >= rest.len() {
+            text.push(rest)
+            break
+        }
+        let tail: str = rest[open..rest.len()].clone()
+        let gt: u64 = try { tail.find(">")? } catch { _ => tail.len() }
+        if gt >= tail.len() {
+            text.push(rest)
+            break
+        }
+        let tag: str = tail[0..gt + 1].clone()
+        let after: str = tail[gt + 1..tail.len()].clone()
+        let is_component: bool = tag.len() > 1 && tag.byte(1) >= 65 && tag.byte(1) <= 90
+        if !is_component {
+            text.push(rest[0..open + 1])
+            rest = rest[open + 1..rest.len()].clone()
+            continue
+        }
+        if tag.ends_with("/>") {
+            match mdx_component(tag, "") {
+                .Some(html) => {
+                    text.push(rest[0..open])
+                    text.push("\n\nASTROBLOODCOMPONENT${rendered.len()}\n\n")
+                    rendered.push(html)
+                    rest = after
+                }
+                .None => {
+                    text.push(rest[0..open + 1])
+                    rest = rest[open + 1..rest.len()].clone()
+                }
+            }
+            continue
+        }
+        // Paired component <Name ...>inner</Name>
+        let name_end: u64 = try { tag.find(" ")? } catch { _ => tag.len() - 1 }
+        let name: str = tag[1..name_end].clone()
+        let close_tag: str = "</${name}>"
+        let close_at: u64 = try { after.find(close_tag)? } catch { _ => after.len() }
+        if close_at >= after.len() {
+            text.push(rest[0..open + 1])
+            rest = rest[open + 1..rest.len()].clone()
+            continue
+        }
+        let inner: str = after[0..close_at].clone()
+        match mdx_component(tag, inner) {
+            .Some(html) => {
+                text.push(rest[0..open])
+                text.push("\n\nASTROBLOODCOMPONENT${rendered.len()}\n\n")
+                rendered.push(html)
+                rest = after[close_at + close_tag.len()..after.len()].clone()
+            }
+            .None => {
+                text.push(rest[0..open + 1])
+                rest = rest[open + 1..rest.len()].clone()
+            }
+        }
+    }
+    let html: str = markdown_to_html(text)
+    let i: u64 = 0
+    while i < rendered.len() {
+        html = std.text.replace(html, "<p>ASTROBLOODCOMPONENT${i}</p>", rendered[i])
+        i += 1
+    }
+    html
+}
+
+pub fn render_entry(entry: Entry) -> str {
+    if entry.kind == "mdx" { mdx_to_html(entry.body_md) } else { markdown_to_html(entry.body_md) }
+}
+
+// ------------------------------------------------------------------
+// Deploy adapters.
+// Static adapter (Cloudflare Pages / Netlify / GitHub Pages): the
+// prerender also writes 404.html, _headers, sitemap.xml, robots.txt
+// into dist/. Server adapter: run the same binary under systemd
+// behind nginx — templates in deploy/, guide in docs/DEPLOY.md.
+// ------------------------------------------------------------------
+
+pub fn sitemap_xml(app: App) -> str {
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    for path in app.static_paths() {
+        out.push("<url><loc>${esc(app.site_url)}${esc(path)}</loc></url>\n")
+    }
+    out.push("</urlset>\n")
+    out
+}
+
+pub fn robots_txt(app: App) -> str {
+    let out: str = "User-agent: *\nAllow: /\n"
+    if !app.site_url.is_empty() {
+        out.push("Sitemap: ${app.site_url}/sitemap.xml\n")
+    }
+    out
+}
+
+pub fn headers_file() -> str {
+    "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n/_astro/*\n  Cache-Control: public, max-age=31536000, immutable\n"
+}
+
+priv fn write_adapter_files(app: App, dist: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let not_found: Response = app.handle("/__astro_404__")
+    std.sys.Fs.write_atomic("${dist}/404.html", std.bytes.of_str(not_found.body))?
+    std.sys.Fs.write_atomic("${dist}/_headers", std.bytes.of_str(headers_file()))?
+    std.sys.Fs.write_atomic("${dist}/sitemap.xml", std.bytes.of_str(sitemap_xml(app)))?
+    std.sys.Fs.write_atomic("${dist}/robots.txt", std.bytes.of_str(robots_txt(app)))?
+    std.sys.Stdio.write_out("adapter: 404.html _headers sitemap.xml robots.txt\n")?
 }

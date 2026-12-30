@@ -1,0 +1,11 @@
+namespace astro_cli
+
+test "codegen namespaces and registration" {
+    assert sanitize("[slug]") == "slug"
+    assert sanitize("[...rest]") == "rest"
+    assert sanitize("my-page") == "my_page"
+    assert page_namespace("example", "blog/[slug].blood") == "example.pages.blog.slug"
+    let gen: str = generate("example", ["index.blood", "blog/[slug].blood"])
+    assert gen.contains("app.page_file(\"src/pages/index.blood\", example.pages.index.page)")
+    assert gen.contains("app.page_file(\"src/pages/blog/[slug].blood\", example.pages.blog.slug.page)")
+}

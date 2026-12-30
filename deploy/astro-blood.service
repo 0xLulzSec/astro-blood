@@ -1,0 +1,13 @@
+[Unit]
+Description=astro-blood server
+After=network.target
+
+[Service]
+WorkingDirectory=/opt/astro-blood
+Environment=PORT=4321
+ExecStart=/opt/astro-blood/astro-blood-example
+Restart=always
+User=www-data
+
+[Install]
+WantedBy=multi-user.target

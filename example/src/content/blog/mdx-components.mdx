@@ -1,0 +1,23 @@
+---
+title: "MDX components in Blood"
+description: "Embed islands and callouts directly in markdown with .mdx entries."
+date: 2026-12-30
+draft: false
+---
+
+# MDX components in Blood
+
+This entry is an **.mdx file**: markdown with embedded components,
+frontmatter still schema-validated.
+
+<Callout type="warn">
+This callout is a component. Its inner **markdown** is rendered too.
+</Callout>
+
+The counter below is an island declared inside the content:
+
+<Counter start="5" />
+
+<Badge>mdx</Badge>
+
+Unknown components like <Nope /> are escaped, never raw.

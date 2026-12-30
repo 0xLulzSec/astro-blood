@@ -1,0 +1,7 @@
+namespace example.pages.now
+
+// Added as a plain file under src/pages/ — astro-gen discovers it and
+// registers /now with no manual route table edit.
+pub fn page(ctx: astro.Context) -> str {
+    "<h1>Now</h1><p>This page exists because a file was dropped into src/pages/ and astro-gen ran.</p>"
+}
