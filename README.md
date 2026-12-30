@@ -640,6 +640,25 @@ incremental prerender, worker-pool concurrency, and the example
 site end to end.
 
 
+## Benchmark
+
+Measured against real Astro 7.5.5 (Node adapter) on the same shared VM,
+same load generator (32 keep-alive, 10 s, median of 3). Full method and
+caveats in [BENCHMARK.md](BENCHMARK.md).
+
+| | astro-blood | Astro |
+| --- | ---: | ---: |
+| GET / | 735 rps, p50 23 ms | 356 rps, p50 92 ms |
+| GET /blog/hello-astro-blood | 665 rps, p50 27 ms | 135 rps, p50 211 ms |
+| Cold start | 0.11-0.21 s | 1.9-2.4 s |
+| Server RSS | 5 MB | 86 MB |
+| Build | 13.4 s (27 pages + native compile) | 9.6 s (3 pages) |
+| Shipped JS (home) | ~12 KB loaders | 109 B inline |
+
+astro-blood wins serving, cold start, and memory; Astro wins build time,
+shipped JS weight, and dropped zero connections under load (astro-blood
+dropped ~1%).
+
 ## Honest limits vs real Astro
 
 - **Not `.astro` syntax compatible.** Components and pages are
