@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased — build cache, combined runtime JS, connection-drop fix
+
+- **Build**: CLI content-hashes sources and skips the native compile
+  when unchanged (repeat build 13.4 s -> 0.23 s; forced full build
+  2.0 s; `ASTRO_FORCE_BUILD=1` bypasses). Codegen writes
+  routes.gen.blood only on change.
+- **Shipped JS**: loaders minified and combined into one inline
+  per-page runtime (`astro.runtime_scripts`, only what the page
+  uses); example home JS ~12 KB / 4 scripts -> 1,862 B / 2 tags.
+- **Connection drops fixed**: keep-alive cap 100 -> 10,000 with an
+  honest `connection: close` on the final response (the old cap
+  closed sockets clients were told to reuse: ~1% drops at
+  saturation), listen backlog 1024, worker queue 1024 with
+  backpressure instead of refusal. 0 drops re-measured.
+
 ## v1.1.0 — split FFI packages, proxy HTTPS, worker pool, secure sessions, markdown/MDX/image
 
 - **FFI split**: core `astro` has no native code and no TLS dep.

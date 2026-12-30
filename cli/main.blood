@@ -147,8 +147,12 @@ priv fn run_gen(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { 
     let files: Vec<str> = []
     scan(join(cfg.dir, cfg.pages), "", mut files)
     files.sort()
-    std.sys.Fs.write_atomic(join(cfg.dir, cfg.routes_out),
-        std.bytes.of_str(generate_with_modes(cfg.root, files.clone(), scan_modes(cfg, files.clone()))))?
+    let generated: str = generate_with_modes(cfg.root, files.clone(), scan_modes(cfg, files.clone()))
+    // Write only on change: a fresh mtime every build would defeat
+    // the compile cache below (and downstream incremental tools).
+    if read_file(join(cfg.dir, cfg.routes_out)) != generated {
+        std.sys.Fs.write_atomic(join(cfg.dir, cfg.routes_out), std.bytes.of_str(generated))?
+    }
     std.sys.Stdio.eprintln("astro-blood gen: ${files.len()} pages -> ${join(cfg.dir, cfg.routes_out)}")
     files.len()
 }
@@ -244,6 +248,24 @@ priv fn cmd_dev(cfg: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
     let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
 }
 
+// Content stamp of everything that can change the compiled
+// binary: project .blood sources plus sibling framework packages
+// when building inside the astro-blood repo. Content-based (not
+// mtime) so `touch` and regenerated-identical files stay cached.
+priv fn source_stamp(cfg: Config) -> str needs { std.sys.Fs } {
+    let material: str = cfg.entry.clone()
+    for dir in [cfg.dir.clone(), "astro", "astro-db", "astro-image", "astro-remote"] {
+        let files: Vec<str> = []
+        scan(dir, "", mut files)
+        files.sort()
+        for file in files {
+            material.push("${dir}/${file}:")
+            material.push(read_file("${dir}/${file}"))
+        }
+    }
+    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+}
+
 priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let _ = run_gen(cfg.clone())?
     let pwd: str = std.sys.Env.var("PWD") ?? "."
@@ -251,9 +273,23 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.
         else { "${pwd}/${cfg.run_dir}/.astro-cache" }
     let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { _ => () }
     let binary: str = "${cache_dir}/astro-blood-server"
-    if !run_cmd(["blood", "build", cfg.entry.clone(), "-o", binary.clone()], cfg.run_dir, []) {
+    // Compile cache: the native compile dominates build time
+    // (~5-10 s of ~13 s); skip it when sources are unchanged.
+    // ASTRO_FORCE_BUILD=1 bypasses. Prerender always runs (it is
+    // incremental itself and picks up content/public changes).
+    let stamp: str = source_stamp(cfg.clone())
+    let stamp_file: str = "${cache_dir}/build.stamp"
+    let binary_len: u64 = try { std.sys.Fs.lstat(binary)?.len } catch { _ => 0 }
+    let cached: bool = (std.sys.Env.var("ASTRO_FORCE_BUILD") ?? "") != "1"
+        && read_file(stamp_file) == stamp
+        && binary_len > 0
+    if cached {
+        std.sys.Stdio.eprintln("astro-blood build: compile cached (sources unchanged)")
+    } else if !run_cmd(["blood", "build", cfg.entry.clone(), "-o", binary.clone()], cfg.run_dir, []) {
         std.sys.Stdio.eprintln("astro-blood build: compile failed")
         return false
+    } else {
+        let _ = try { std.sys.Fs.write_atomic(stamp_file, std.bytes.of_str(stamp))? } catch { _ => () }
     }
     // DIST_DIR is relative to run_dir (write_atomic rejects absolute
     // paths in this Blood version); preview_dist is project-relative.
@@ -427,7 +463,7 @@ priv fn scaffold_pages(name: str) -> str {
 }
 
 priv fn scaffold_layout() -> str {
-    "namespace site\n\npub fn root_layout(ctx: astro.Context, move children: str) -> str {\n    let scripts: str = astro.island_scripts(children, [])\n    \"<!doctype html><html lang=\\\"en\\\"><head><meta charset=\\\"utf-8\\\"><meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\"><title>astro-blood site</title>$${astro.view_transitions_head()}<link rel=\\\"stylesheet\\\" href=\\\"/style.css\\\"></head><body><header><nav><a href=\\\"/\\\" data-astro-prefetch=\\\"viewport\\\">Home</a><a href=\\\"/blog\\\" data-astro-prefetch=\\\"viewport\\\">Blog</a><a href=\\\"/about\\\" data-astro-prefetch=\\\"viewport\\\">About</a></nav></header><main>$${children}</main><footer>Built with astro-blood.</footer>$${scripts}</body></html>\"\n}\n"
+    "namespace site\n\npub fn root_layout(ctx: astro.Context, move children: str) -> str {\n    let scripts: str = astro.runtime_scripts(\"$${children}data-astro-prefetch\", [])\n    \"<!doctype html><html lang=\\\"en\\\"><head><meta charset=\\\"utf-8\\\"><meta name=\\\"viewport\\\" content=\\\"width=device-width, initial-scale=1\\\"><title>astro-blood site</title>$${astro.view_transitions_head()}<link rel=\\\"stylesheet\\\" href=\\\"/style.css\\\"></head><body><header><nav><a href=\\\"/\\\" data-astro-prefetch=\\\"viewport\\\">Home</a><a href=\\\"/blog\\\" data-astro-prefetch=\\\"viewport\\\">Blog</a><a href=\\\"/about\\\" data-astro-prefetch=\\\"viewport\\\">About</a></nav></header><main>$${children}</main><footer>Built with astro-blood.</footer>$${scripts}</body></html>\"\n}\n"
 }
 
 priv fn print_help() needs { std.sys.Stdio } {

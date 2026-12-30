@@ -642,22 +642,23 @@ site end to end.
 
 ## Benchmark
 
-Measured against real Astro 7.5.5 (Node adapter) on the same shared VM,
-same load generator (32 keep-alive, 10 s, median of 3). Full method and
-caveats in [BENCHMARK.md](BENCHMARK.md).
+Measured against real Astro 7.5.5 (Node adapter), same load generator
+(32 keep-alive, 10 s, interleaved). Full method and caveats in
+[BENCHMARK.md](BENCHMARK.md).
 
 | | astro-blood | Astro |
 | --- | ---: | ---: |
-| GET / | 735 rps, p50 23 ms | 356 rps, p50 92 ms |
-| GET /blog/hello-astro-blood | 665 rps, p50 27 ms | 135 rps, p50 211 ms |
+| GET / | 3,311 rps, p50 4 ms | 3,434 rps, p50 4 ms |
+| Connection drops under load | 0 | 0 |
 | Cold start | 0.11-0.21 s | 1.9-2.4 s |
 | Server RSS | 5 MB | 86 MB |
-| Build | 13.4 s (27 pages + native compile) | 9.6 s (3 pages) |
-| Shipped JS (home) | ~12 KB loaders | 109 B inline |
+| Build | 2.0 s full (26 pages), 0.23 s cached | 2.3 s (3 pages) |
+| Shipped JS (home) | 1,862 B | ~110 B inline |
 
-astro-blood wins serving, cold start, and memory; Astro wins build time,
-shipped JS weight, and dropped zero connections under load (astro-blood
-dropped ~1%).
+Serving is comparable on an idle VM (Astro serves tiny prerendered
+pages; the example renders a full i18n/middleware page per request).
+astro-blood wins cold start, memory, and repeat-build time; Astro
+wins shipped JS weight.
 
 ## Honest limits vs real Astro
 

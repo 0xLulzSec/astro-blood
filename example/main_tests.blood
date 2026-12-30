@@ -13,18 +13,21 @@ test "example site renders home with islands and blog" {
     assert home.body.contains("data-island=\"counter\"")
     assert home.body.contains("client:visible")
     assert home.body.contains("client:idle")
-    assert home.body.contains("/_astro/islands.js")
+    assert home.body.contains("AstroBlood")
+    assert !home.body.contains("/_astro/islands.js")
+    // Shipped JS budget: combined inline runtime stays small.
+    assert astro.runtime_scripts(home.body, []).len() < 1600
     assert home.body.contains("srcset=")
     let about: astro.Response = app.handle("/about")
     assert about.status == 200
     // No island JS; only the opt-in prefetch script for nav links.
-    assert !about.body.contains("islands.js")
+    assert !about.body.contains("AstroBlood")
     assert about.body.contains("data-astro-prefetch=\"viewport\"")
-    assert about.body.contains("/_astro/prefetch.js")
+    assert !about.body.contains("/_astro/prefetch.js")
     let post: astro.Response = app.handle("/blog/hello")
     assert post.body.contains("<h1 id=\"hello\">")
     assert post.body.contains("<p>Body.</p>")
-    assert !post.body.contains("islands.js")
+    assert !post.body.contains("AstroBlood")
 }
 
 test "example i18n, guestbook action, login session guard" {
@@ -37,7 +40,7 @@ test "example i18n, guestbook action, login session guard" {
     assert id_home.body.contains("hreflang=\"en\"")
     let id_about: astro.Response = app.handle("/id/about")
     assert id_about.body.contains("Tentang")
-    assert !id_about.body.contains("islands.js")
+    assert !id_about.body.contains("AstroBlood")
     // Account guarded when logged out.
     let blocked: astro.Response = app.handle_request("GET", "/account", [], "", 1000)
     assert blocked.status == 303
@@ -140,9 +143,9 @@ test "example phase 6: middleware, api, server island, prefetch" {
     assert (home.header("x-response-time-ms") ?? "") == "0"
     // Prefetch nav + server island placeholder on home.
     assert home.body.contains("data-astro-prefetch=\"viewport\"")
-    assert home.body.contains("/_astro/prefetch.js")
+    assert !home.body.contains("/_astro/prefetch.js")
     assert home.body.contains("data-server-island=\"stats\"")
-    assert home.body.contains("/_astro/server-islands.js")
+    assert home.body.contains("/_server-island/")
     // Admin wall: 401 logged out.
     let admin: astro.Response = app.handle_request("GET", "/admin", [], "", 1000)
     assert admin.status == 401

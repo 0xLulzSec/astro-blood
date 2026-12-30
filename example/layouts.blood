@@ -8,12 +8,9 @@ pub fn root_layout(ctx: astro.Context, move children: str) -> str {
     let title: str = "Astro in Blood"
     if ctx.route_path == "/about" { title = "${astro.t(ctx, "about.title")} — Astro in Blood" }
     if ctx.route_path == "/blog" { title = "Blog — Astro in Blood" }
-    let scripts: str = astro.island_scripts(children, ["/counter.js"])
-    if children.contains("data-action-form") {
-        scripts.push("<script src=\"/_astro/actions.js\" defer></script>")
-    }
-    scripts.push(astro.server_island_scripts(children))
-    scripts.push(astro.prefetch_scripts("data-astro-prefetch"))
+    // One combined minified inline runtime with only the loaders
+    // this page uses; nav prefetch links count as page usage.
+    let scripts: str = astro.runtime_scripts("${children}<a data-astro-prefetch=\"viewport\"></a>", ["/counter.js"])
     let user: str = ctx.session_get("user")
     let account_link: str = if user.is_empty() {
         "<a href=\"${astro.localized_path(ctx, ctx.locale, "/login")}\">Login</a>"
