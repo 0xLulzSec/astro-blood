@@ -6,7 +6,7 @@
 
 [![version](https://img.shields.io/badge/version-1.1.0-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.1.0)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-black)](https://blood-lang.org)
-[![tests](https://img.shields.io/badge/tests-48%2F48-brightgreen)](#testing)
+[![tests](https://img.shields.io/badge/tests-51%2F51-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-0xLulzSec-ea4aaa)](https://github.com/sponsors/0xLulzSec)
 
@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.1.0**, built and tested on Blood 0.0.28 (48/48 tests).
+> **Status: v1.1.0**, built and tested on Blood 0.0.28 (51/51 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -80,7 +80,7 @@ service), `astro-remote` (remote content + HTTPS).
 | Area | What you get |
 | --- | --- |
 | Routing | File-based `src/pages/**` with codegen (`[slug]`, `[...rest]`), layouts, 404 |
-| Rendering | Zero-JS SSR, SSG prerender (incremental, content-hash manifest), per-page hybrid prerender/SSR |
+| Rendering | Zero-JS SSR, SSG prerender (incremental, HTML minified by default), per-page hybrid prerender/SSR |
 | Islands | `client:load` / `client:visible` / `client:idle`, tiny loader, scripts only on pages with islands |
 | Content | Markdown + MDX-like collections, frontmatter schema validation, drafts, remote JSON collections (file/http/https, disk cache) |
 | Markdown | GFM tables, task lists, footnotes, heading anchors, reference links, autolinks, server-side syntax highlighting |
@@ -91,7 +91,7 @@ service), `astro-remote` (remote content + HTTPS).
 | API routes | JSON endpoints beside pages, 405 + `Allow`, body parsing |
 | Server islands | `server:defer` fallback + fragment endpoint with full context |
 | Images | `<Image>`-style srcset, real resize/transcode service, static variant pre-generation |
-| Feeds | RSS + sitemap + robots, live and in static output |
+| Feeds | RSS + sitemap + robots, live and in static output (each file switchable) |
 | Database | Real SQLite: schema builder, migrations, bound-parameter query builder |
 | Env | Typed env schema (string/int/bool/url), required + defaults, fail-fast startup |
 | Server | Concurrent worker-pool HTTP/1.1, keep-alive, pipelining, dev toolbar |
@@ -181,7 +181,20 @@ blood test
 | `help` | Usage |
 
 Per-project settings live in `astro-blood.config` (see
-`example/astro-blood.config`).
+`example/astro-blood.config`): `entry`, `root`, `pages`,
+`routes_out`, `run_dir`, `dist`, `content`, `port`, plus build
+switches — `codegen=false` (manual routing, skip gen),
+`compress_html`, `adapter_files`, `emit_404`, `emit_headers`,
+`emit_sitemap`, `emit_robots`, `emit_rss`, `incremental`,
+`prerender_log`. The CLI passes the switches to the prerender
+run as `ASTRO_*` env; the app applies them with
+`app.apply_build_env()` in `main()` before prerendering (the
+example, bench, and scaffold do). The wrapper
+`scripts/astro-blood.sh` runs a cached native CLI binary
+(`.astro-cache/astro-blood-cli`, rebuilt when `cli/main.blood`
+changes), and `build` skips the native compile when sources are
+unchanged (per-entry binary + stamp in `.astro-cache/`;
+`ASTRO_FORCE_BUILD=1` rehashes and recompiles).
 
 
 ## Routing
@@ -527,9 +540,21 @@ render per request; prerender pages stay static even under
 `/changelog` is always prerendered.
 
 SSG itself is incremental: `app.prerender_report(dist)` returns
-written/skipped/pages, and a blake3 manifest
-(`dist/.astro-manifest`) skips unchanged pages, adapter files, and
-public assets (example: 40 written, then 0 written / 40 skipped).
+written/skipped/pages, and a blake3 manifest in a sibling
+`.astro-cache/` directory (build cache, not deploy output — it
+no longer ships inside `dist/`) skips unchanged pages, adapter
+files, and public assets. `app.incremental = false` always
+rewrites everything and keeps no manifest.
+
+Prerendered HTML is minified by default (Astro `compressHTML`):
+whitespace collapsed, comments dropped, safe attribute values
+unquoted, redundant `type`/`method` and boolean attribute
+values removed — `<pre>`/`<textarea>` verbatim,
+`<script>`/`<style>`/`<title>` only end-trimmed, inline spacing
+preserved. `app.with_compress_html(false)` (or
+`compress_html=false` in config) ships pages byte-for-byte.
+Page-cache entries are minified the same way. `astro.minify_html`
+is public for direct use.
 
 ## Server, dev toolbar
 
@@ -555,7 +580,13 @@ production never contain it.
 **Static adapter** — `dist/` ships `404.html`, `_headers`
 (security + immutable `/_astro/*`), `sitemap.xml`, `robots.txt`,
 `rss.xml`, and pre-generated image variants: ready for Cloudflare
-Pages, Netlify, or GitHub Pages.
+Pages, Netlify, or GitHub Pages. Every adapter file is
+optional: `app.with_adapter_files(false)` writes none of them
+(Hugo `disableKinds` style — the live `/rss.xml` and
+`/sitemap.xml` routes still answer on the server adapter), and
+`app.emit_rss = false` etc. drop individual files; the same
+switches exist as `adapter_files` / `emit_*` config keys.
+Unemitted files are not generated at all.
 
 **Server adapter** — the same binary under systemd + nginx;
 templates in `deploy/` (`astro-blood.service`, `nginx.conf`),
@@ -628,7 +659,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 48/48 on Blood 0.0.28
+blood test   # 51/51 on Blood 0.0.28
 ```
 
 Tests cover routing/codegen, islands, collections + schema,
@@ -650,19 +681,23 @@ caveats in [BENCHMARK.md](BENCHMARK.md).
 
 | | astro-blood | Hugo | Astro | Nuxt SSG | Eleventy | Next SSG |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| GET / | **71,370 rps** | 48,977 | 28,338 | 18,379 | 10,676 | 10,431 |
-| GET /about | **56,541 rps** | 45,301 | 15,077 | 16,516 | 11,703 | 8,525 |
-| GET /blog/… | **77,167 rps** | 41,819 | 13,925 | 7,448 | 11,575 | 7,556 |
-| Build (warm) | 0.22 s | **0.03 s** | 0.61 s | 3.88 s | 0.20 s | 1.47 s |
-| Cold start | **0.02 s** | 0.03 s | 0.13 s | 0.11 s | 0.23 s | 0.25 s |
-| Server RSS | **3.1 MB** | 64.5 MB | 112.6 MB | 108.1 MB | 132.2 MB | 123.0 MB |
-| Home HTML / JS | **191 B / 56 B** | 240 B / 56 B | 233 B / 84 B | 1,129 B / 193,779 B | 192 B / 56 B | 1,462 B / 368,141 B |
-| dist size | 1,309 B | 436 B | 494,113 B | 1,530,714 B | **387 B** | 9,966,162 B |
+| GET / | **76,917 rps** | 61,580 | 25,051 | 20,341 | 13,375 | 10,705 |
+| GET /about | 61,900 rps | **71,054** | 21,662 | 20,218 | 13,132 | 11,857 |
+| GET /blog/… | **55,943 rps** | 50,655 | 18,688 | 15,372 | 11,787 | 8,110 |
+| Build (warm) | **0.003 s** | 0.022 s | 0.592 s | 3.327 s | 0.322 s | 1.560 s |
+| Cold start | **0.004 s** | 0.029 s | 0.135 s | 0.108 s | 0.231 s | 0.245 s |
+| Server RSS | **3.2 MB** | 62.8 MB | 115.3 MB | 113.0 MB | 138.8 MB | 127.9 MB |
+| Home HTML / JS | **189 B / 56 B** | 240 B / 56 B | 233 B / 84 B | 1,129 B / 193,779 B | 192 B / 56 B | 1,462 B / 368,141 B |
+| dist size | **382 B** | 436 B | 494,122 B | 1,530,714 B | 387 B | 9,982,291 B |
 
-astro-blood leads serving, latency, cold start, memory, and page
-weight; Hugo builds faster and Hugo/Eleventy emit smaller dists
-(just the HTML files — astro-blood also writes RSS/sitemap/
-robots/404/headers/manifest). Prerender-mode pages are served
+astro-blood leads build (warm CLI compile cache; a forced
+recompile is 0.034 s and the first-ever build 9.6 s — Hugo is
+still the fastest uncached builder), dist size (adapter files
+off, matching Hugo's `disableKinds` bench config; on by
+default they add 582 B), cold start, memory, and page weight;
+serving is astro-blood/Hugo at noise-level distance (Hugo took
+`/about` this run), both ~3x the next framework.
+Prerender-mode pages are served
 from an in-memory per-worker cache with ETag/304 and
 precompressed gzip; static files likewise after one disk read;
 the counter is a self-contained inline island

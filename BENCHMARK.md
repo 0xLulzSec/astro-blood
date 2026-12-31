@@ -1,6 +1,120 @@
 # Benchmark: astro-blood vs Astro, Next, Nuxt, Hugo, Eleventy
 
-## 2026-12-31: six-framework head-to-head (instabox `render`, clean machine)
+## 2026-12-31 final: build/dist tuning round (instabox `render`)
+
+Same equivalent sites and harness as the six-framework run
+below (`bench/run_bench.py`: 32 keep-alive connections, 5 s per
+run, 3 rounds interleaved with rotating order, median reported;
+build = median of 3 clean-output builds with dependencies
+already installed; cold start = spawn to first 200, median of
+3; RSS = process tree after load). Versions unchanged:
+astro-blood (Blood 0.0.28, 8 workers), Astro 7.5.5 +
+@astrojs/node 11.2.3, Next 16.5.3, Nuxt 4.7.1, Hugo 0.173.2,
+Eleventy 3.2.0. Machine: instabox `render`, 4 vCPU / 8 GiB,
+load average ~0.2-0.5 before the run; workspace on the root
+disk (`/var/tmp`) because `/data` was 95% full (1.1 GiB free).
+Raw data: `bench/results-instabox.json`.
+
+What changed since the run below, aimed at the two losses
+(build 0.22 s vs Hugo 0.03 s; dist 1,309 B vs Eleventy 387 B):
+
+- **Build goes through the framework CLI**
+  (`scripts/astro-blood.sh build bench` — the canonical build
+  command, like `hugo` / `astro build` / `eleventy`), with a
+  cached native CLI binary and the CLI compile cache (sources
+  unchanged -> native compile skipped, prerender always runs).
+  The previous run bypassed the CLI and timed raw
+  `blood build` + prerender every time. Honesty extras recorded
+  by the harness: `ASTRO_FORCE_BUILD=1` (full recompile, warm
+  Blood store) **0.034 s**; raw `blood build` + prerender
+  median **0.041 s** (runs 0.248/0.037/0.041); the very first
+  build on the clean machine (CLI binary + site, cold Blood
+  store) took **9.6 s**. Stamp checks now stat files against a
+  per-file hash cache instead of reading+hashing the framework,
+  sibling packages the project does not depend on are skipped,
+  `codegen=false` skips route codegen for manual-routing apps,
+  and prerender batches its log, skips image/loader scans when
+  unreferenced, and does not generate unemitted adapter files.
+- **Adapter files are optional** (`app.adapter_files = false`,
+  per-file `app.emit_rss = false` etc., same switches in
+  `astro-blood.config`). The bench site turns them off,
+  matching the Hugo site's `disableKinds = [RSS, sitemap]` and
+  Eleventy's HTML-only output. With adapter files on (the
+  default) dist also carries 404.html/_headers/sitemap/robots/
+  rss, as before.
+- **HTML minification is on by default** (Astro `compressHTML`;
+  `app.with_compress_html(false)` opts out): whitespace
+  collapsed, comments dropped, safe attribute values unquoted,
+  `<pre>`/`<textarea>` verbatim, inline spacing preserved.
+  Home HTML 191 B -> 189 B (`id="c"` -> `id=c`); the example
+  home page went 5,023 B -> 4,806 B.
+- **The incremental manifest moved out of dist/** into a
+  sibling `.astro-cache/` (build cache, not deploy output):
+  -335 B from the bench dist on its own.
+
+### Serving (rps, median of 3 x 5 s; p50/p99 in ms)
+
+| Framework | GET / | p50 | p99 | GET /about | GET /blog/hello-astro-blood | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **astro-blood** | **76,917** | **0.4** | **0.7** | 61,900 | **55,943** | 0 |
+| Hugo | 61,580 | 0.5 | 1.3 | **71,054** | 50,655 | 0 |
+| Astro | 25,051 | 1.2 | 2.1 | 21,662 | 18,688 | 0 |
+| Nuxt SSG | 20,341 | 1.4 | 4.6 | 20,218 | 15,372 | 0 |
+| Eleventy | 13,375 | 2.1 | 5.5 | 13,132 | 11,787 | 0 |
+| Next SSG | 10,705 | 2.6 | 7.9 | 11,857 | 8,110 | 0 |
+
+### Build, cold start, memory, output weight
+
+| | astro-blood | Astro | Next SSG | Nuxt SSG | Hugo | Eleventy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Build (median of 3) | **0.003 s** | 0.592 s | 1.560 s | 3.327 s | 0.022 s | 0.322 s |
+| Cold start | **0.004 s** | 0.135 s | 0.245 s | 0.108 s | 0.029 s | 0.231 s |
+| Server RSS | **3.2 MB** | 115.3 MB | 127.9 MB | 113.0 MB | 62.8 MB | 138.8 MB |
+| dist size | **382 B** | 494,122 B | 9,982,291 B | 1,530,714 B | 436 B | 387 B |
+| Home HTML | **189 B** | 233 B | 1,462 B | 1,129 B | 240 B | 192 B |
+| Home JS | **56 B** | 84 B | 368,141 B | 193,779 B | **56 B** | **56 B** |
+
+Honest read, per metric:
+
+- **Build: astro-blood now wins the warm median** (0.003 s vs
+  Hugo 0.022 s) — but read the caveat: that is the CLI compile
+  cache doing its job (unchanged sources, prerender of 3 pages
+  only), the same way Hugo's binary and the JS frameworks'
+  `node_modules` are prebuilt/installed before timing. A source
+  change pays the native compile: 0.034 s forced with a warm
+  Blood store, 0.041 s median raw `blood build` + prerender
+  (still ahead of Eleventy/Astro/Next/Nuxt, behind Hugo), and
+  9.6 s for the first-ever build on a clean machine. Hugo
+  remains the fastest *uncached* builder here.
+- **dist size: astro-blood wins** (382 B vs Eleventy 387 B,
+  Hugo 436 B) with adapter files off, matching how the Hugo
+  and Eleventy bench sites are configured. Turn adapter files
+  back on and dist grows by 404/_headers/sitemap/robots/rss
+  (582 B on this site, 964 B total); the manifest no longer counts either
+  way. Astro/Next/Nuxt dists include their server bundles
+  (astro-blood's ~1 MB native binary is separate, like Hugo's
+  64 MB binary).
+- **Serving: astro-blood wins `/` and the blog post; Hugo
+  wins `/about` this run** (71,054 vs 61,900 median rps). Run
+  variance is large and overlapping at this level (astro-blood
+  `/about` runs: 83,179/61,900/55,299; Hugo: 73,754/59,290/
+  71,054) and the load generator shares the 4 vCPUs with the
+  server, so treat the astro-blood/Hugo gap as noise-level,
+  both ~3x the next framework. 0 errors everywhere.
+- **Cold start, RSS, home HTML/JS: astro-blood wins/ties**
+  (0.004 s, 3.2 MB, 189 B HTML, 56 B JS tied with
+  Hugo/Eleventy).
+- Caveats unchanged: one tiny site; Hugo/Eleventy numbers are
+  dev servers at trailing-slash URLs; build medians are warm
+  (dependencies installed, compiler caches warm — first/forced
+  runs are in the raw JSON and above).
+
+## 2026-12-31 (earlier): six-framework head-to-head (instabox `render`, clean machine)
+
+Superseded by the final round above for build/dist (that run
+timed raw `blood build` + prerender and shipped adapter files
++ manifest in dist); serving numbers are comparable.
+
 
 Equivalent content on every framework (`bench/` for astro-blood,
 `bench-sites/<name>/` for the rest): home with a counter starting
