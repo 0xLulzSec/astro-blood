@@ -524,7 +524,10 @@ pub fn render_dynamic(tpl: str, ctx: DynContext, state: DynState) -> str {
                 expr.clone()
             }
             let bounds = dyn_block_bounds(tpl, close + 2, "each")
-            let body: str = tpl[close + 2..bounds.0].clone()
+            // Body ends at a top-level {{else}} (bounds.2), not at
+            // the close tag (bounds.0): using bounds.0 printed the
+            // literal {{else}} branch once per entry.
+            let body: str = tpl[close + 2..bounds.2].clone()
             let entries = dyn_store_entries(state, store_name)
             let index: u64 = 0
             for entry in entries {
@@ -630,9 +633,9 @@ pub fn dyn_url_encode(text: str) -> str {
         let safe: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
             || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
         if safe {
-            out.push(text[i..i + 1].clone())
+            out.push(dyn_utf8_encode(b.to_u64()))
         } else {
-            out.push("%${digits[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${digits[(b % 16).to_u64()..(b % 16).to_u64() + 1]}")
+            out.push("%${dyn_utf8_encode(digits.byte((b / 16).to_u64()).to_u64())}${dyn_utf8_encode(digits.byte((b % 16).to_u64()).to_u64())}")
         }
         i += 1
     }
@@ -678,8 +681,53 @@ pub fn dyn_parse_form(body: str) -> Vec<(str, str)> {
     move fields
 }
 
+// Encode one Unicode scalar as UTF-8. Callers validate the
+// scalar first (no surrogates, <= 0x10FFFF), so from_utf8 here
+// cannot fail on attacker input; the empty fallback is dead code
+// kept only to satisfy the type, never a security decision.
+priv fn dyn_utf8_encode(cp: u64) -> str {
+    let bytes: Vec<u8> = []
+    if cp < 128 {
+        bytes.push(cp.to_u8())
+    } else if cp < 2048 {
+        bytes.push((192 + cp / 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        bytes.push((224 + cp / 4096).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    } else {
+        bytes.push((240 + cp / 262144).to_u8())
+        bytes.push((128 + (cp / 4096) % 64).to_u8())
+        bytes.push((128 + (cp / 64) % 64).to_u8())
+        bytes.push((128 + cp % 64).to_u8())
+    }
+    try { str.from_utf8(bytes)? } catch { _ => "" }
+}
+
+// Exactly 4 hex digits at byte offset `at`: (ok, value).
+priv fn dyn_hex4(text: str, at: u64) -> (bool, u64) {
+    if at + 4 > text.len() { return (false, 0) }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b: u8 = text.byte(at + i)
+        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
+            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
+            else { return (false, 0) }
+        value = value * 16 + digit
+        i += 1
+    }
+    (true, value)
+}
+
 // Flat JSON object (string/number/bool values), same scope as
-// Blood-app action/API body parsing.
+// Blood-app action/API body parsing. String escapes follow JSON
+// strictly: an invalid escape (including a backslash before a
+// multi-byte character, which used to be byte-sliced mid-UTF-8)
+// aborts parsing WITHOUT emitting the field — fail closed, so a
+// malformed password field can never authenticate truncated.
 pub fn dyn_parse_json_fields(body: str) -> Vec<(str, str)> {
     let fields: Vec<(str, str)> = []
     let rest: str = body.clone()
@@ -710,16 +758,55 @@ pub fn dyn_parse_json_fields(body: str) -> Vec<(str, str)> {
         let value: str = ""
         let i: u64 = 0
         let closed: bool = false
+        let invalid: bool = false
         while i < value_rest.len() {
             let b: u8 = value_rest.byte(i)
-            if b == 92 && i + 1 < value_rest.len() {
+            if b == 92 {
+                // Escape: only the JSON set, all ASCII. Anything
+                // else (incl. a multi-byte char after the
+                // backslash) is invalid — never byte-slice it.
+                if i + 1 >= value_rest.len() { invalid = true; break }
                 let next: u8 = value_rest.byte(i + 1)
-                if next == 110 { value.push("\n") }
-                else if next == 116 { value.push("\t") }
-                else { value.push(value_rest[i + 1..i + 2].clone()) }
-                i += 2
+                if next == 34 { value.push("\""); i += 2 }
+                else if next == 92 { value.push("\\"); i += 2 }
+                else if next == 47 { value.push("/"); i += 2 }
+                else if next == 98 { value.push(dyn_utf8_encode(8)); i += 2 }
+                else if next == 102 { value.push(dyn_utf8_encode(12)); i += 2 }
+                else if next == 110 { value.push("\n"); i += 2 }
+                else if next == 114 { value.push("\r"); i += 2 }
+                else if next == 116 { value.push("\t"); i += 2 }
+                else if next == 117 {
+                    let first = dyn_hex4(value_rest, i + 2)
+                    if !first.0 { invalid = true; break }
+                    if first.1 >= 55296 && first.1 <= 56319 {
+                        // High surrogate: a \uDC00-\uDFFF must follow.
+                        if i + 7 >= value_rest.len()
+                            || value_rest.byte(i + 6) != 92
+                            || value_rest.byte(i + 7) != 117 {
+                            invalid = true; break
+                        }
+                        let second = dyn_hex4(value_rest, i + 8)
+                        if !second.0 || second.1 < 56320 || second.1 > 57343 {
+                            invalid = true; break
+                        }
+                        value.push(dyn_utf8_encode(65536
+                            + (first.1 - 55296) * 1024 + (second.1 - 56320)))
+                        i += 12
+                    } else if first.1 >= 56320 && first.1 <= 57343 {
+                        invalid = true; break
+                    } else {
+                        value.push(dyn_utf8_encode(first.1))
+                        i += 6
+                    }
+                } else {
+                    invalid = true; break
+                }
             } else if b == 34 {
                 closed = true
+                break
+            } else if b < 32 {
+                // Raw control characters are not valid JSON strings.
+                invalid = true
                 break
             } else {
                 let width: u64 = if b < 128 { 1 } else if b < 224 { 2 }
@@ -730,7 +817,7 @@ pub fn dyn_parse_json_fields(body: str) -> Vec<(str, str)> {
                 i += take
             }
         }
-        if !closed { break }
+        if invalid || !closed { break }
         fields.push((key, value))
         rest = value_rest[i + 1..value_rest.len()].clone()
     }
@@ -782,9 +869,72 @@ priv fn dyn_json_response(status: u64, body: str) -> DynResponse {
     DynResponse { status, content_type: "application/json", body: body.clone() }
 }
 
+// A redirect target is only ever a local absolute path: starts
+// with a single "/", no scheme/host, no protocol-relative "//"
+// or "/\", no backslash, no whitespace/control bytes (bare CR/LF
+// would split the response). Anything else falls back to "/".
+priv fn dyn_safe_local_path(target: str) -> str {
+    if !target.starts_with("/") || target.starts_with("//")
+        || target.contains("\\") {
+        return "/"
+    }
+    let i: u64 = 0
+    while i < target.len() {
+        let b: u8 = target.byte(i)
+        if b <= 32 || b == 127 { return "/" }
+        i += 1
+    }
+    target.clone()
+}
+
+// Path+query of a Referer header, for PRG back-to-form redirects.
+// The raw header is attacker-controlled and must never become a
+// Location verbatim (open redirect / response splitting): an
+// absolute URL contributes only its path, a local path is kept,
+// everything else yields "" (caller falls back to "/").
+priv fn dyn_referer_path(referer: str) -> str {
+    let trimmed: str = referer.trim().clone()
+    if trimmed.starts_with("/") {
+        let local: str = dyn_safe_local_path(trimmed)
+        if local == trimmed { return local }
+        return ""
+    }
+    let scheme_end: u64 = try { trimmed.find("://")? }
+        catch { _ => return "" }
+    let after_host: str = trimmed[scheme_end + 3..trimmed.len()].clone()
+    let slash: u64 = try { after_host.find("/")? } catch { _ => return "" }
+    let path: str = after_host[slash..after_host.len()].clone()
+    let local: str = dyn_safe_local_path(path)
+    if local == path { return local }
+    ""
+}
+
+// Strip CR/LF and other control bytes from an outgoing header
+// name/value so no value can ever split the response, whatever
+// produced it (config, session data, error text).
+priv fn dyn_header_clean(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if b == 9 || (b >= 32 && b != 127) {
+            // Copy the whole UTF-8 sequence, never a lone byte.
+            let width: u64 = if b < 128 { 1 } else if b < 224 { 2 }
+                else if b < 240 { 3 } else { 4 }
+            let take: u64 = if i + width <= value.len() { width }
+                else { value.len() - i }
+            out.push(value[i..i + take].clone())
+            i += take
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
 priv fn dyn_redirect(location: str) -> DynResponse {
     DynResponse { status: 303, content_type: "text/html; charset=utf-8",
-        body: "", headers: [("location", location.clone())] }
+        body: "", headers: [("location", dyn_safe_local_path(location))] }
 }
 
 priv fn dyn_action_result(ok: bool, message: str, errors: Vec<(str, str)>,
@@ -860,6 +1010,21 @@ pub fn dyn_handle(loaded: DynLoaded, mut state: DynState, method: str,
         for error in loaded.site.errors { detail.push("${error}\n") }
         return DynResponse { status: 500, body: "<h1>500</h1><pre>${esc_html(detail)}</pre>" }
     }
+    // Guards declared in site.dynamic run BEFORE every non-page
+    // endpoint (server islands, actions, API routes): a guard on
+    // /api/me or /_actions/... must bite there too, not only on
+    // pages. (A guard matching the login action itself locks
+    // login out — that is the site author's explicit config.)
+    for guard in loaded.site.guards {
+        match dyn_match(guard.pattern, path) {
+            .Some(_) => {
+                if dyn_get(session_data, guard.session_key).is_empty() {
+                    return dyn_redirect(guard.redirect)
+                }
+            }
+            .None => (),
+        }
+    }
     // Built-in client loaders (islands + action enhancement),
     // same contract as Blood-app mode.
     if method == "GET" && path == "/_astro/islands.js" {
@@ -929,17 +1094,6 @@ pub fn dyn_handle(loaded: DynLoaded, mut state: DynState, method: str,
         resp.headers.push(("allow", allow))
         return resp
     }
-    // Guards declared in site.dynamic.
-    for guard in loaded.site.guards {
-        match dyn_match(guard.pattern, path) {
-            .Some(_) => {
-                if dyn_get(session_data, guard.session_key).is_empty() {
-                    return dyn_redirect(guard.redirect)
-                }
-            }
-            .None => (),
-        }
-    }
     // Pages.
     if method == "GET" || method == "HEAD" {
         for page in loaded.pages {
@@ -1004,11 +1158,22 @@ priv fn dyn_run_api(api: DynApi, ctx: DynContext, state: DynState,
     dyn_json_response(200, dyn_fields_json(fields))
 }
 
+// Hard cap on live sessions; beyond it the oldest are evicted
+// so session creation cannot grow memory without bound.
+priv const DYN_MAX_SESSIONS: u64 = 10000
+
 priv fn dyn_set_session(mut state: DynState, cookie_token: str,
     new_token: str, key: str, value: str, now: u64,
     session_ttl: u64) -> Option<str> {
     // Returns the Set-Cookie value, .None when the CSPRNG token
-    // is missing (fail closed: no predictable session).
+    // is missing or unchanged (fail closed: no predictable or
+    // fixated session). The token ALWAYS rotates on a session
+    // write (login / privilege change): the old session is
+    // destroyed, never updated in place, so a token planted
+    // before login is worthless afterwards.
+    if new_token.is_empty() || new_token == cookie_token {
+        return .None
+    }
     let data: Vec<(str, str)> = []
     for session in state.sessions {
         if !cookie_token.is_empty() && session.token == cookie_token {
@@ -1018,19 +1183,26 @@ priv fn dyn_set_session(mut state: DynState, cookie_token: str,
         }
     }
     data.push((key.clone(), value.clone()))
-    if !cookie_token.is_empty() {
-        for session in mut state.sessions {
-            if session.token == cookie_token {
-                session.data = data
-                session.expires = now + session_ttl
-                return .Some("")
-            }
+    let kept: Vec<DynSession> = []
+    for session in state.sessions {
+        if session.token != cookie_token && session.token != new_token {
+            kept.push(session.clone())
         }
     }
-    if new_token.is_empty() { return .None }
-    state.sessions.push(DynSession { token: new_token.clone(), data,
+    // Evict oldest-first down to the cap (kept is insertion order).
+    let trimmed: Vec<DynSession> = []
+    let skip: u64 = if kept.len() >= DYN_MAX_SESSIONS {
+        kept.len() - DYN_MAX_SESSIONS + 1
+    } else { 0 }
+    let index: u64 = 0
+    for session in kept {
+        if index >= skip { trimmed.push(session.clone()) }
+        index += 1
+    }
+    trimmed.push(DynSession { token: new_token.clone(), data,
         expires: now + session_ttl })
-    .Some("astro_session=${new_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${session_ttl}")
+    state.sessions = trimmed
+    .Some("astro_session=${new_token}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${session_ttl}")
 }
 
 priv fn dyn_run_action(action: DynAction, mut state: DynState,
@@ -1042,11 +1214,11 @@ priv fn dyn_run_action(action: DynAction, mut state: DynState,
     } else {
         dyn_parse_form(body)
     }
-    let referer: str = dyn_header(headers, "referer")
+    let referer_path: str = dyn_referer_path(dyn_header(headers, "referer"))
     let target: str = if !action.redirect.is_empty() {
         action.redirect.clone()
-    } else if !referer.is_empty() {
-        referer
+    } else if !referer_path.is_empty() {
+        referer_path
     } else {
         "/"
     }
@@ -1090,7 +1262,7 @@ priv fn dyn_run_action(action: DynAction, mut state: DynState,
         state.sessions = kept
         let resp = dyn_action_result(true, "logged out", [], is_json, target)
         resp.headers.push(("set-cookie",
-            "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
+            "astro_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"))
         return resp
     }
     if action.kind == "session" {
@@ -1368,43 +1540,161 @@ priv fn dyn_close_conn(move item: DynConn) needs { std.os.Libc } {
 priv fn dyn_status_text(status: u64) -> str {
     if status == 200 { return "OK" }
     if status == 303 { return "See Other" }
+    if status == 400 { return "Bad Request" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
+    if status == 413 { return "Content Too Large" }
     if status == 422 { return "Unprocessable Entity" }
     if status == 500 { return "Internal Server Error" }
     "OK"
 }
 
-// One complete request from the buffer: (method, path, headers,
-// body, leftover) or .None when more bytes are needed.
+// Valid UTF-8 prefix of a byte buffer: (valid_len,
+// incomplete_tail). incomplete_tail means the bytes after
+// valid_len are a truncated multi-byte sequence that more
+// recv() data could complete; anything else invalid is a hard
+// error (fail closed, never silently dropped like the old
+// to_str_range(...) ?? "" chunk decode, which also ate whole
+// 16KiB chunks whenever a character straddled the boundary).
+priv fn dyn_utf8_prefix(bytes: Vec<u8>) -> (u64, bool) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 128 { i += 1; continue }
+        let width: u64 = if b >= 194 && b <= 223 { 2 }
+            else if b >= 224 && b <= 239 { 3 }
+            else if b >= 240 && b <= 244 { 4 }
+            else { return (i, false) }
+        let j: u64 = 1
+        while j < width {
+            if i + j >= bytes.len() { return (i, true) }
+            let cont: u8 = bytes[i + j]
+            if cont < 128 || cont > 191 { return (i, false) }
+            // Overlong / surrogate / out-of-range second byte.
+            if j == 1 && ((b == 224 && cont < 160)
+                || (b == 237 && cont > 159)
+                || (b == 240 && cont < 144)
+                || (b == 244 && cont > 143)) {
+                return (i, false)
+            }
+            j += 1
+        }
+        i += width
+    }
+    (i, false)
+}
+
+// One request from the buffer, fail-closed against smuggling:
+// (kind, method, path, headers, body, leftover, version) with
+// kind 0 = need more bytes, 1 = complete, 2 = malformed (the
+// caller answers 400 and closes; a malformed request is never
+// reinterpreted). Rejected: bare CR/LF in the head, request
+// lines that are not "METHOD /path HTTP/1.0|1.1", header lines
+// without a colon / with whitespace before it / obs-fold /
+// control bytes, ANY Transfer-Encoding (chunked is not
+// implemented; TE+CL together is the classic smuggle), and
+// duplicate, non-numeric, or oversized Content-Length.
 priv fn dyn_split_request(raw: str)
-    -> Option<(str, str, Vec<(str, str)>, str, str)> {
-    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    -> (u64, str, str, Vec<(str, str)>, str, str, str) {
+    let bad: (u64, str, str, Vec<(str, str)>, str, str, str) =
+        (2, "", "", [], "", "", "")
+    let need: (u64, str, str, Vec<(str, str)>, str, str, str) =
+        (0, "", "", [], "", "", "")
+    let head_end: u64 = try { raw.find("\r\n\r\n")? }
+        catch { _ => raw.len() }
+    let head_scan: u64 = if head_end < raw.len() { head_end } else { raw.len() }
+    // Bare CR or LF anywhere in the (partial) head is malformed;
+    // the body, once the head is complete, is not scanned.
+    let s: u64 = 0
+    while s < head_scan {
+        let b: u8 = raw.byte(s)
+        if b == 10 && (s == 0 || raw.byte(s - 1) != 13) { return bad }
+        if b == 13 && s + 1 < raw.len() && raw.byte(s + 1) != 10 {
+            return bad
+        }
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return bad
+        }
+        s += 1
+    }
+    if head_end >= raw.len() {
+        if raw.len() > 65536 { return bad }
+        return need
+    }
+    if head_end > 65536 { return bad }
     let head: str = raw[0..head_end].clone()
     let rest: str = raw[head_end + 4..raw.len()].clone()
     let lines: Vec<str> = head.split("\r\n")
-    if lines.len() == 0 { return .None }
+    if lines.len() == 0 || lines.len() > 101 { return bad }
     let parts: Vec<str> = lines[0].split(" ")
-    if parts.len() < 2 { return .None }
+    if parts.len() != 3 { return bad }
+    let method: str = parts[0].clone()
+    let path: str = parts[1].clone()
+    let version: str = parts[2].clone()
+    if method.is_empty() || !path.starts_with("/")
+        || (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        return bad
+    }
+    let m: u64 = 0
+    while m < method.len() {
+        let b: u8 = method.byte(m)
+        if b < 65 || b > 90 { return bad }
+        m += 1
+    }
     let headers: Vec<(str, str)> = []
     let content_length: u64 = 0
+    let seen_cl: bool = false
     let i: u64 = 1
     while i < lines.len() {
-        let colon: u64 = try { lines[i].find(":")? } catch { _ => lines[i].len() }
-        if colon < lines[i].len() {
-            let name: str = lines[i][0..colon].trim().lower().clone()
-            let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
-            if name == "content-length" {
-                content_length = std.num.parse_u64(value) ?? 0
-            }
-            headers.push((name, value))
+        let line: str = lines[i].clone()
+        if line.is_empty() { return bad }
+        if line.starts_with(" ") || line.starts_with("\t") { return bad }
+        let colon: u64 = try { line.find(":")? } catch { _ => return bad }
+        if colon == 0 { return bad }
+        let raw_name: str = line[0..colon].clone()
+        let name: str = raw_name.lower().clone()
+        // No whitespace or controls inside/around the field name.
+        let n: u64 = 0
+        while n < raw_name.len() {
+            let b: u8 = raw_name.byte(n)
+            let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95
+            if !ok { return bad }
+            n += 1
         }
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        if name == "transfer-encoding" { return bad }
+        if name == "content-length" {
+            if seen_cl { return bad }
+            seen_cl = true
+            if value.is_empty() || value.len() > 7 { return bad }
+            let d: u64 = 0
+            while d < value.len() {
+                let b: u8 = value.byte(d)
+                if b < 48 || b > 57 { return bad }
+                d += 1
+            }
+            content_length = std.num.parse_u64(value) ?? 1048577
+            if content_length > 1048576 { return bad }
+        }
+        headers.push((name, value))
         i += 1
     }
-    if rest.len() < content_length { return .None }
-    .Some((parts[0].clone(), parts[1].clone(), headers,
+    if rest.len() < content_length { return need }
+    // rest[0..content_length] must land on a UTF-8 boundary: a
+    // body ending mid-character means the declared length cuts
+    // a character — malformed, not something to slice through.
+    let body_bytes: Vec<u8> = []
+    let k: u64 = 0
+    while k < content_length {
+        body_bytes.push(rest.byte(k))
+        k += 1
+    }
+    let prefix = dyn_utf8_prefix(body_bytes)
+    if prefix.0 != content_length { return bad }
+    (1, method, path, headers,
         rest[0..content_length].clone(),
-        rest[content_length..rest.len()].clone()))
+        rest[content_length..rest.len()].clone(), version)
 }
 
 pub fn cmd_serve_dynamic(cfg: Config, port_text: str)
@@ -1468,33 +1758,106 @@ priv fn dyn_worker(queue: std.sync.Channel<DynConn>, cfg: Config,
     std.sync.Shared.release_mutex(move shared)
 }
 
+// Resolve a request path to a file under public_root, or .None.
+// The path is percent-decoded FIRST and only then checked (the
+// old code checked the raw path for ".." and decoded after, so
+// /%2e%2e/site.dynamic walked straight out of public/). Decoded
+// ".." segments, backslashes, and control/NUL bytes are
+// rejected; "." and empty segments are normalised away, so the
+// result is inside public_root by construction (prefix-checked
+// anyway). Returns (file path, normalised relative path).
+priv fn dyn_public_file(public_root: str, raw_path: str)
+    -> Option<(str, str)> {
+    let q: u64 = try { raw_path.find("?")? } catch { _ => raw_path.len() }
+    let decoded: str = dyn_url_decode(raw_path[0..q].clone())
+    if !decoded.starts_with("/") || decoded.contains("\\") {
+        return .None
+    }
+    let i: u64 = 0
+    while i < decoded.len() {
+        let b: u8 = decoded.byte(i)
+        if b < 32 || b == 127 { return .None }
+        i += 1
+    }
+    let rel: str = ""
+    for segment in decoded.split("/") {
+        if segment == ".." { return .None }
+        if segment.is_empty() || segment == "." { continue }
+        rel.push("/${segment}")
+    }
+    if rel.is_empty() { return .None }
+    let root: str = public_root.clone()
+    while root.len() > 1 && root.ends_with("/") {
+        root = root[0..root.len() - 1].clone()
+    }
+    let file: str = "${root}${rel}"
+    if !file.starts_with("${root}/") { return .None }
+    .Some((file, rel))
+}
+
 priv fn dyn_handle_conn(cfg: Config,
     shared: std.sync.Shared<std.sync.Mutex<DynState>>, move item: DynConn)
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock,
         std.sys.Random } {
     let conn = move item.fd
-    let buffer: str = ""
+    // Raw bytes, decoded only as a whole: a multi-byte character
+    // split across recv() chunks survives, and invalid UTF-8 is
+    // a 400, never a silently dropped chunk.
+    let buffer: Vec<u8> = []
     let served: u64 = 0
     while served < 100000 {
-        let extracted = dyn_split_request(buffer)
-        if extracted is .None {
-            if buffer.len() >= 1048576 { break }
+        let prefix = dyn_utf8_prefix(buffer)
+        if prefix.0 < buffer.len() && !prefix.1 {
+            let _ = try { std.os.write_all(conn, std.bytes.of_str(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 12\r\nx-content-type-options: nosniff\r\nconnection: close\r\n\r\nbad request\n"))? }
+                catch { _ => () }
+            break
+        }
+        let valid_bytes: Vec<u8> = []
+        let v: u64 = 0
+        while v < prefix.0 { valid_bytes.push(buffer[v]); v += 1 }
+        let raw: str = try { str.from_utf8(valid_bytes)? }
+            catch { _ => "" }
+        if raw.is_empty() && prefix.0 > 0 { break }
+        let req = dyn_split_request(raw)
+        if req.0 == 2 {
+            let _ = try { std.os.write_all(conn, std.bytes.of_str(
+                "HTTP/1.1 400 Bad Request\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 12\r\nx-content-type-options: nosniff\r\nconnection: close\r\n\r\nbad request\n"))? }
+                catch { _ => () }
+            break
+        }
+        if req.0 == 0 {
+            if buffer.len() >= 1048576 {
+                let _ = try { std.os.write_all(conn, std.bytes.of_str(
+                    "HTTP/1.1 413 Content Too Large\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: 18\r\nx-content-type-options: nosniff\r\nconnection: close\r\n\r\ncontent too large\n"))? }
+                    catch { _ => () }
+                break
+            }
             let chunk = std.bytes.Bytes.zeroed(16384)
             let n: u64 = try {
                 std.os.recv(conn, mut chunk.slice_mut(0, 16384))?
             } catch { _ => 0 }
             if n == 0 { break }
-            buffer.push(chunk.to_str_range(0, n) ?? "")
+            let c: u64 = 0
+            while c < n { buffer.push(chunk.byte(c)); c += 1 }
             continue
         }
-        let req = extracted ?? break
-        buffer = req.4.clone()
-        let method: str = req.0.clone()
-        let path: str = req.1.clone()
-        let headers: Vec<(str, str)> = req.2.clone()
-        let body: str = req.3.clone()
-        let close_after: bool = dyn_header(headers, "connection")
-            .trim().lower() == "close"
+        // Leftover (pipelined) bytes plus any incomplete UTF-8
+        // tail carry over to the next request on this connection.
+        let next_buffer: Vec<u8> = std.bytes.of_str(req.5)
+        let t: u64 = prefix.0
+        while t < buffer.len() { next_buffer.push(buffer[t]); t += 1 }
+        buffer = next_buffer
+        let method: str = req.1.clone()
+        let path: str = req.2.clone()
+        let headers: Vec<(str, str)> = req.3.clone()
+        let body: str = req.4.clone()
+        let version: str = req.6.clone()
+        let connection: str = dyn_header(headers, "connection")
+            .trim().lower().clone()
+        // HTTP/1.0 closes by default; 1.1 keeps alive by default.
+        let close_after: bool = connection.contains("close")
+            || (version == "HTTP/1.0" && !connection.contains("keep-alive"))
         let now: u64 = dyn_unix_now()
         let token: str = dyn_session_token()
         let compress: bool = switch_on(cfg.compress_html)
@@ -1518,30 +1881,38 @@ priv fn dyn_handle_conn(cfg: Config,
                 }
                 handled
             })
-        // Public assets fall through the interpreter's 404.
-        if resp.status == 404 && method == "GET" && !path.contains("..") {
-            let q: u64 = try { path.find("?")? } catch { _ => path.len() }
-            let clean: str = dyn_url_decode(path[0..q].clone())
-            let file: str = "${join(cfg.dir, cfg.public_dir)}${clean}"
-            let bytes: Vec<u8> = try { std.sys.Fs.read(file)? }
-                catch { _ => [] }
-            if bytes.len() > 0 {
-                let head: str = "HTTP/1.1 200 OK\r\ncontent-type: ${preview_content_type(clean)}\r\ncontent-length: ${bytes.len()}\r\nconnection: ${if close_after { "close" } else { "keep-alive" }}\r\n\r\n"
-                let out: Vec<u8> = std.bytes.of_str(head)
-                out.push_bytes(bytes)
-                let _ = try { std.os.write_all(conn, out)? }
-                    catch { _ => () }
-                std.sys.Stdio.eprintln("200 ${method} ${path}")
-                served += 1
-                if close_after { break }
-                continue
+        // Public assets fall through the interpreter's 404. The
+        // path is decoded then validated (dyn_public_file), so
+        // encoded traversal never reaches the filesystem.
+        if resp.status == 404 && method == "GET" {
+            match dyn_public_file(join(cfg.dir, cfg.public_dir), path) {
+                .Some(resolved) => {
+                    let bytes: Vec<u8> = try {
+                        std.sys.Fs.read(resolved.0)?
+                    } catch { _ => [] }
+                    if bytes.len() > 0 {
+                        let head: str = "HTTP/1.1 200 OK\r\ncontent-type: ${preview_content_type(resolved.1)}\r\ncontent-length: ${bytes.len()}\r\nx-content-type-options: nosniff\r\nconnection: ${if close_after { "close" } else { "keep-alive" }}\r\n\r\n"
+                        let out: Vec<u8> = std.bytes.of_str(head)
+                        out.push_bytes(bytes)
+                        let _ = try { std.os.write_all(conn, out)? }
+                            catch { _ => () }
+                        std.sys.Stdio.eprintln("200 ${method} ${path}")
+                        served += 1
+                        if close_after { break }
+                        continue
+                    }
+                }
+                .None => (),
             }
         }
         let elapsed_ms: u64 = ((std.sys.Clock.wall().ns - started)
             / 1000000).to_u64()
-        let head: str = "HTTP/1.1 ${resp.status} ${dyn_status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\nx-response-time-ms: ${elapsed_ms}\r\n"
+        // The 404 body is HTML and is served as HTML (resp
+        // content_type), never with the URL extension's MIME;
+        // nosniff stops browsers second-guessing either way.
+        let head: str = "HTTP/1.1 ${resp.status} ${dyn_status_text(resp.status)}\r\ncontent-type: ${dyn_header_clean(resp.content_type)}\r\ncontent-length: ${resp.body.len()}\r\nx-content-type-options: nosniff\r\nx-response-time-ms: ${elapsed_ms}\r\n"
         for pair in resp.headers {
-            head.push("${pair.0}: ${pair.1}\r\n")
+            head.push("${dyn_header_clean(pair.0)}: ${dyn_header_clean(pair.1)}\r\n")
         }
         head.push("connection: ${if close_after { "close" } else { "keep-alive" }}\r\n\r\n")
         head.push(resp.body)

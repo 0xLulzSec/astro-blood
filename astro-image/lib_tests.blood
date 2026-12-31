@@ -36,6 +36,23 @@ priv fn make_bmp(w: u64, h: u64) -> Vec<u8> {
     buf
 }
 
+// Header-only BMP claiming w x h with no pixel data behind it: the
+// classic decompression-bomb shape. Info/resize must reject it from
+// the header caps, never by trying to decode it.
+priv fn make_bmp_header(w: u64, h: u64) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    buf.push(66); buf.push(77)
+    push_u32(mut buf, 54)
+    push_u16(mut buf, 0); push_u16(mut buf, 0)
+    push_u32(mut buf, 54); push_u32(mut buf, 40)
+    push_u32(mut buf, w); push_u32(mut buf, h)
+    push_u16(mut buf, 1); push_u16(mut buf, 24)
+    push_u32(mut buf, 0); push_u32(mut buf, 0)
+    push_u32(mut buf, 2835); push_u32(mut buf, 2835)
+    push_u32(mut buf, 0); push_u32(mut buf, 0)
+    buf
+}
+
 test "image service really resizes and transcodes" {
     provide { Image } {
         let bmp = make_bmp(96, 54)
@@ -50,5 +67,52 @@ test "image service really resizes and transcodes" {
         assert jpg[0] == 255 && jpg[1] == 216
         assert image_resize_width([1, 2, 3], 32, "png", 82).is_none()
         assert image_resize_width(bmp, 0, "png", 82).is_none()
+    }
+}
+
+// C4/H8-img/L1 regression: unbounded geometry, unknown formats and
+// bomb headers fail closed (.None), never decode-then-check, never
+// silently fall back to PNG.
+test "image service rejects bombs, bad formats and extreme aspect" {
+    provide { Image } {
+        let bmp = make_bmp(96, 54)
+        // Unknown / mis-cased formats: rejected, not encoded as PNG.
+        assert image_resize_width(bmp, 32, "gif", 82).is_none()
+        assert image_resize_width(bmp, 32, "webp", 82).is_none()
+        assert image_resize_width(bmp, 32, "PNG", 82).is_none()
+        assert image_resize_width(bmp, 32, "", 82).is_none()
+        assert image_resize_width(bmp, 32, "../../etc", 82).is_none()
+        // Width bounds, including a wrapping-scale value.
+        assert image_resize_width(bmp, 8193, "png", 82).is_none()
+        assert image_resize_width(bmp, 18446744073709551615, "png", 82).is_none()
+        // Empty input.
+        assert image_info([]).is_none()
+        assert image_resize_width([], 32, "png", 82).is_none()
+        // Pixel bomb: 16384x16384 = 268M pixels claimed by a 54-byte
+        // header; over-dimension claim likewise. Both rejected at
+        // info time, before any decode.
+        let bomb = make_bmp_header(16384, 16384)
+        assert image_info(bomb).is_none()
+        assert image_resize_width(bomb, 32, "png", 82).is_none()
+        let wide = make_bmp_header(20000, 10)
+        assert image_info(wide).is_none()
+        assert image_resize_width(wide, 32, "png", 82).is_none()
+        // Truncated BMP (header, no pixels) is NOT asserted .None:
+        // stb's BMP loader zero-fills missing rows and returns an
+        // image; verified memory-safe under ASan/UBSan in the C
+        // harness, so that leniency is documented, not hidden.
+        // Extreme aspect: 2x2000 scaled to width 8192 would need a
+        // ~8.2M-row output; rejected by the output bound, while a
+        // sane tall resize still works.
+        let tall = make_bmp(2, 2000)
+        assert image_resize_width(tall, 8192, "png", 82).is_none()
+        let tall_ok = image_resize_width(make_bmp(4, 400), 32, "png", 82) ?? []
+        let tall_meta = image_info(tall_ok) ?? ImageInfo { width: 0, height: 0, channels: 0 }
+        assert tall_meta.width == 32 && tall_meta.height == 3200
+        // Quality clamping behaviour preserved.
+        assert image_resize_width(bmp, 32, "jpeg", 0).is_some()
+        assert image_resize_width(bmp, 32, "jpeg", 1000000).is_some()
+        assert image_resize_width(bmp, 32, "jpg", 82).is_some()
+        assert image_resize_width(bmp, 32, "bmp", 82).is_some()
     }
 }

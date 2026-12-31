@@ -313,3 +313,275 @@ test "dynamic handle: guard, login session, action, api, island" {
     assert dyn_store_entries(restored, "guestbook").len() == 1
     assert dyn_get(dyn_store_entries(restored, "guestbook")[0], "name") == "Ada"
 }
+
+test "C1 static fallback path traversal rejected after decode" {
+    match dyn_public_file("/site/public", "/style.css") {
+        .Some(resolved) => {
+            assert resolved.0 == "/site/public/style.css"
+            assert resolved.1 == "/style.css"
+        }
+        .None => assert false,
+    }
+    // Encoded traversal: the raw path has no ".." to catch.
+    assert dyn_public_file("/site/public", "/%2e%2e/site.dynamic").is_none()
+    assert dyn_public_file("/site/public", "/%2E%2E%2Fsite.dynamic").is_none()
+    assert dyn_public_file("/site/public", "/..%2fsite.dynamic").is_none()
+    assert dyn_public_file("/site/public", "/%2e%2e%5csite.dynamic").is_none()
+    assert dyn_public_file("/site/public", "/a/../../etc/passwd").is_none()
+    assert dyn_public_file("/site/public", "/%00.css").is_none()
+    assert dyn_public_file("/site/public", "/..\\site.dynamic").is_none()
+    assert dyn_public_file("/site/public", "/").is_none()
+    // Normalisation stays inside public/ by construction.
+    match dyn_public_file("/site/public", "//etc/passwd") {
+        .Some(resolved) => assert resolved.0 == "/site/public/etc/passwd",
+        .None => assert false,
+    }
+    match dyn_public_file("/site/public/", "/a/./b.css?v=1") {
+        .Some(resolved) => assert resolved.0 == "/site/public/a/b.css",
+        .None => assert false,
+    }
+}
+
+test "H2 request parser rejects smuggling shapes" {
+    let ok = dyn_split_request("GET /a HTTP/1.1\r\nhost: x\r\n\r\n")
+    assert ok.0 == 1
+    assert ok.1 == "GET"
+    assert ok.6 == "HTTP/1.1"
+    let old = dyn_split_request("GET /a HTTP/1.0\r\n\r\n")
+    assert old.0 == 1
+    assert old.6 == "HTTP/1.0"
+    // Transfer-Encoding in any form (chunked unsupported, TE+CL
+    // is the classic smuggle) is malformed, never ignored.
+    assert dyn_split_request("POST /a HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 4\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n").0 == 2
+    // Duplicate / invalid / oversized Content-Length.
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 4\r\ncontent-length: 4\r\n\r\nbody").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 4\r\ncontent-length: 5\r\n\r\nbody").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: abc\r\n\r\n").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: -1\r\n\r\n").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 99999999\r\n\r\n").0 == 2
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 4 \r\n\r\nbody").0 == 1
+    // Bare LF, bad request lines, header syntax tricks.
+    assert dyn_split_request("GET /a HTTP/1.1\nhost: x\n\n").0 == 2
+    assert dyn_split_request("GET /a HTTP/2.0\r\n\r\n").0 == 2
+    assert dyn_split_request("GET http://evil.example/a HTTP/1.1\r\n\r\n").0 == 2
+    assert dyn_split_request("GET /a HTTP/1.1\r\nno-colon-here\r\n\r\n").0 == 2
+    assert dyn_split_request("GET /a HTTP/1.1\r\nhost : x\r\n\r\n").0 == 2
+    assert dyn_split_request("GET /a HTTP/1.1\r\nhost: x\r\n folded\r\n\r\n").0 == 2
+    // Incomplete body waits; complete body + pipelined leftover.
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 10\r\n\r\nshort").0 == 0
+    let piped = dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 4\r\n\r\nbodyGET /b HTTP/1.1\r\n\r\n")
+    assert piped.0 == 1
+    assert piped.4 == "body"
+    assert piped.5 == "GET /b HTTP/1.1\r\n\r\n"
+    // Multi-byte body counted in bytes; a length cutting a
+    // character in half is malformed, not sliced through.
+    let utf = dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 10\r\n\r\n{\"a\":\"é\"}")
+    assert utf.0 == 1
+    assert utf.4 == "{\"a\":\"é\"}"
+    assert dyn_split_request("POST /a HTTP/1.1\r\ncontent-length: 7\r\n\r\n{\"a\":\"é\"}").0 == 2
+}
+
+test "H2 utf8 prefix distinguishes split character from invalid" {
+    assert dyn_utf8_prefix([195]) == (0, true)
+    assert dyn_utf8_prefix([195, 169]) == (2, false)
+    assert dyn_utf8_prefix([240, 159]) == (0, true)
+    assert dyn_utf8_prefix([240, 159, 148, 165]) == (4, false)
+    assert dyn_utf8_prefix([255]) == (0, false)
+    assert dyn_utf8_prefix([237, 160, 128]) == (0, false)
+    assert dyn_utf8_prefix([97, 195]) == (1, true)
+    assert dyn_utf8_prefix([97, 255, 98]) == (1, false)
+}
+
+test "H3 redirect targets are local paths only" {
+    assert dyn_safe_local_path("/guestbook?ok=1") == "/guestbook?ok=1"
+    assert dyn_safe_local_path("https://evil.example/phish") == "/"
+    assert dyn_safe_local_path("//evil.example/phish") == "/"
+    assert dyn_safe_local_path("/\\evil.example") == "/"
+    assert dyn_safe_local_path("javascript:alert(1)") == "/"
+    assert dyn_safe_local_path("/ok\r\nset-cookie: evil") == "/"
+    assert dyn_safe_local_path("/ok\nlocation: https://evil.example") == "/"
+    assert dyn_referer_path("https://example.com/guestbook?ok=1")
+        == "/guestbook?ok=1"
+    assert dyn_referer_path("https://evil.example/phish") == "/phish"
+    assert dyn_referer_path("//evil.example/phish") == ""
+    assert dyn_referer_path("javascript:alert(1)") == ""
+    assert dyn_referer_path("https://example.com/a\r\nset-cookie: evil") == ""
+    assert dyn_header_clean("a\r\nset-cookie: evil") == "aset-cookie: evil"
+    assert dyn_header_clean("héllo") == "héllo"
+    // End to end: an action with no configured redirect must not
+    // bounce to the attacker's Referer host or split headers.
+    let site: DynSite = parse_dynamic_site(
+        "action sign kind=append store=guestbook fields=name\n")
+    let loaded = DynLoaded { site, pages: [], layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let resp: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/sign",
+        [("content-type", "application/x-www-form-urlencoded"),
+         ("referer", "https://evil.example/phish")],
+        "name=Ada", 1000, "tok", 86400, true)
+    assert resp.status == 303
+    assert dyn_get(resp.headers, "location") == "/phish?ok=1"
+    let split: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/sign",
+        [("content-type", "application/x-www-form-urlencoded"),
+         ("referer", "https://example.com/a\r\nset-cookie: evil")],
+        "name=Ada", 1000, "tok", 86400, true)
+    assert dyn_get(split.headers, "location") == "/?ok=1"
+    assert !dyn_get(split.headers, "location").contains("\r")
+}
+
+test "H6 guards run before api, action and server island" {
+    let site: DynSite = parse_dynamic_site(
+        "api GET /api/me session=user\naction sign kind=append store=guestbook fields=name redirect=/guestbook\naction login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\nguard /api/me redirect=/login\nguard /_actions/sign redirect=/login\nguard /_server-island/stats redirect=/login\n")
+    site.islands.push(("stats", "<p>secret</p>"))
+    let loaded = DynLoaded { site, pages: [], layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let token: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let api: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/api/me", [], "", 1000, token, 86400, true)
+    assert api.status == 303
+    assert dyn_get(api.headers, "location") == "/login"
+    let act: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/sign",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "name=Ada", 1000, token, 86400, true)
+    assert act.status == 303
+    assert dyn_store_entries(state, "guestbook").len() == 0
+    let island: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/_server-island/stats", [], "", 1000, token, 86400, true)
+    assert island.status == 303
+    assert !island.body.contains("secret")
+    // Logged in, the same endpoints work.
+    let login: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "username=demo&password=astro-blood", 1000, token, 86400, true)
+    assert login.status == 303
+    let cookie: Vec<(str, str)> = [("cookie", "astro_session=${token}")]
+    let me: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/api/me", cookie, "", 1001, token, 86400, true)
+    assert me.status == 200
+    assert me.body == "{\"user\":\"demo\"}"
+}
+
+test "H7 login rotates session token and cookie is Secure" {
+    let site: DynSite = parse_dynamic_site(
+        "action login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\nguard /account redirect=/login\n")
+    let pages: Vec<DynPage> = [
+        DynPage { pattern: "/account", template: "<h1>{{session:user}}</h1>",
+            vars: [] },
+    ]
+    let loaded = DynLoaded { site, pages, layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let planted: str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    let fresh: str = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+    // A pre-login (planted/fixated) session exists under `planted`.
+    state.sessions.push(DynSession { token: planted.clone(),
+        data: [("theme", "dark")], expires: 999999 })
+    let login: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded"),
+         ("cookie", "astro_session=${planted}")],
+        "username=demo&password=astro-blood", 1000, fresh, 86400, true)
+    assert login.status == 303
+    let set_cookie: str = dyn_get(login.headers, "set-cookie")
+    assert set_cookie.contains("astro_session=${fresh}")
+    assert set_cookie.contains("Secure")
+    assert set_cookie.contains("HttpOnly")
+    assert set_cookie.contains("SameSite=Lax")
+    // Old token is dead, new token carries the session (and the
+    // pre-login data), exactly one session remains.
+    assert state.sessions.len() == 1
+    assert state.sessions[0].token == fresh
+    assert dyn_get(state.sessions[0].data, "theme") == "dark"
+    let old_cookie: Vec<(str, str)> = [("cookie", "astro_session=${planted}")]
+    let denied: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/account", old_cookie, "", 1001, fresh, 86400, true)
+    assert denied.status == 303
+    let new_cookie: Vec<(str, str)> = [("cookie", "astro_session=${fresh}")]
+    let allowed: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/account", new_cookie, "", 1001, fresh, 86400, true)
+    assert allowed.status == 200
+    // No fresh CSPRNG token: fail closed, no session written.
+    let no_token: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "username=demo&password=astro-blood", 1002, "", 86400, true)
+    assert no_token.status == 303
+    assert dyn_get(no_token.headers, "location").contains("error=")
+    assert state.sessions.len() == 1
+}
+
+test "H8 session store is capped with oldest evicted" {
+    let site: DynSite = parse_dynamic_site(
+        "action login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\n")
+    let loaded = DynLoaded { site, pages: [], layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let i: u64 = 0
+    while i < DYN_MAX_SESSIONS {
+        state.sessions.push(DynSession { token: "seed-${i}",
+            data: [], expires: 999999 })
+        i += 1
+    }
+    let fresh: str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+    let login: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "username=demo&password=astro-blood", 1000, fresh, 86400, true)
+    assert login.status == 303
+    assert state.sessions.len() == DYN_MAX_SESSIONS
+    assert state.sessions[0].token == "seed-1"
+    assert state.sessions[DYN_MAX_SESSIONS - 1].token == fresh
+}
+
+test "M2 404 body is served as html not url extension mime" {
+    let site: DynSite = parse_dynamic_site("api GET /api/health json={\"ok\":true}\n")
+    let loaded = DynLoaded { site, pages: [], layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let resp: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/missing.css", [], "", 1000, "tok", 86400, true)
+    assert resp.status == 404
+    assert resp.content_type == "text/html; charset=utf-8"
+    assert resp.body.contains("<h1>404</h1>")
+}
+
+test "M3 each else branch renders only when store empty" {
+    let tpl: str = "<ul>{{#each store:guestbook}}<li>{{name}}</li>{{else}}<li>No entries yet.</li>{{/each}}</ul>"
+    let ctx = DynContext { vars: [], session: [], query: [], params: [],
+        content: "", now: 0, request_id: 0 }
+    let full = DynState { sessions: [], counter: 0, stores: [
+        ("guestbook", [[("name", "Ada")], [("name", "Bima")]]),
+    ] }
+    let html: str = render_dynamic(tpl, ctx, full)
+    assert html == "<ul><li>Ada</li><li>Bima</li></ul>"
+    assert !html.contains("{{else}}")
+    assert !html.contains("No entries yet")
+    let empty = DynState { sessions: [], counter: 0, stores: [] }
+    assert render_dynamic(tpl, ctx, empty)
+        == "<ul><li>No entries yet.</li></ul>"
+}
+
+test "H10 json fields non-ascii, unicode escapes, invalid escape" {
+    let plain = dyn_parse_json_fields("{\"name\":\"héllo 🔥\"}")
+    assert dyn_get(plain, "name") == "héllo 🔥"
+    let escaped = dyn_parse_json_fields(
+        "{\"name\":\"caf\\u00e9 \\ud83d\\udd25\"}")
+    assert dyn_get(escaped, "name") == "café 🔥"
+    let quotes = dyn_parse_json_fields("{\"name\":\"a\\\"b\\\\c\\/d\"}")
+    assert dyn_get(quotes, "name") == "a\"b\\c/d"
+    // Backslash before a multi-byte char: invalid JSON escape,
+    // field withheld entirely (previously byte-sliced mid-UTF-8).
+    assert dyn_parse_json_fields("{\"name\":\"bad\\é\"}").len() == 0
+    assert dyn_parse_json_fields("{\"name\":\"bad\\x\"}").len() == 0
+    assert dyn_parse_json_fields("{\"name\":\"bad\\ud83d x\"}").len() == 0
+    assert dyn_parse_json_fields("{\"name\":\"bad\\udc00\"}").len() == 0
+    assert dyn_parse_json_fields("{\"name\":\"bad\\u00zz\"}").len() == 0
+    assert dyn_parse_json_fields("{\"name\":\"a\tb\"}").len() == 0
+    // A valid field before the malformed one is kept; the
+    // malformed one (e.g. a password) never appears truncated.
+    let mixed = dyn_parse_json_fields(
+        "{\"username\":\"demo\",\"password\":\"bad\\é\"}")
+    assert dyn_get(mixed, "username") == "demo"
+    assert dyn_get(mixed, "password") == ""
+}

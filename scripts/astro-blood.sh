@@ -28,15 +28,18 @@ set -e
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 BLOOD=${BLOOD:-blood}
-if [ -n "$ASTRO_BLOOD_DB" ]; then
-    BLOOD_DB="--db $ASTRO_BLOOD_DB"
-elif [ -d "$HOME/.cache/astro-blood/primed/db" ]; then
-    BLOOD_DB="--db $HOME/.cache/astro-blood/primed/db"
+if [ -z "$ASTRO_BLOOD_DB" ] && [ -d "$HOME/.cache/astro-blood/primed/db" ]; then
     ASTRO_BLOOD_DB=$HOME/.cache/astro-blood/primed/db
     export ASTRO_BLOOD_DB
-else
-    BLOOD_DB=""
 fi
+# No word-splitting: --db value stays one argument even with spaces.
+blood() {
+    if [ -n "$ASTRO_BLOOD_DB" ]; then
+        "$BLOOD" --db "$ASTRO_BLOOD_DB" "$@"
+    else
+        "$BLOOD" "$@"
+    fi
+}
 if [ -n "$ASTRO_BLOOD_CACHE" ]; then
     XDG_CACHE_HOME=$ASTRO_BLOOD_CACHE
     export XDG_CACHE_HOME
@@ -48,8 +51,7 @@ fi
 build_bin() {
     # $1 entry, $2 output; returns non-zero on failure
     mkdir -p .astro-cache
-    # shellcheck disable=SC2086
-    $BLOOD $BLOOD_DB build "$1" -o "$2" >/dev/null 2>&1
+    blood build "$1" -o "$2" >/dev/null 2>&1
 }
 
 stale() {
@@ -72,7 +74,8 @@ if [ "$cmd" = "dev" ]; then
             :
         else
             # shellcheck disable=SC2086
-            exec $BLOOD $BLOOD_DB run astro_cli.dev.main -- "$dir"
+            blood run astro_cli.dev.main -- "$dir"
+            exit $?
         fi
     fi
     exec "$BIN" "$dir"
@@ -105,7 +108,7 @@ if stale "$BIN" cli/main.blood cli/static.blood cli/dynamic.blood workspace.bloo
             (
                 cd "$run_full" &&
                 # shellcheck disable=SC2086
-                $BLOOD $BLOOD_DB build "$entry" \
+                blood build "$entry" \
                     -o "$run_full/.astro-cache/astro-blood-server-$slug" \
                     >/dev/null 2>&1
             ) &
@@ -119,7 +122,8 @@ if stale "$BIN" cli/main.blood cli/static.blood cli/dynamic.blood workspace.bloo
     fi
     if [ "$ok" = "0" ]; then
         # shellcheck disable=SC2086
-        exec $BLOOD $BLOOD_DB run astro_cli.main -- "$@"
+        blood run astro_cli.main -- "$@"
+        exit $?
     fi
 fi
 exec "$BIN" "$@"

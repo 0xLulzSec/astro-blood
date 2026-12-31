@@ -40,6 +40,128 @@ pub fn esc(text: str) -> str {
     out.to_str() ?? text.clone()
 }
 
+// ------------------------------------------------------------------
+// Security helpers (hardening/qc-pass): fail-closed validation for
+// values that reach filesystem paths, Location/response headers,
+// and shared caches. Anything unrecognized is rejected or replaced
+// with a safe default, never passed through raw.
+// ------------------------------------------------------------------
+
+priv fn has_control_or_space(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b <= 32 || b == 127 { return true }
+        i += 1
+    }
+    false
+}
+
+// Local redirect target only: a single leading '/', no '//'
+// (protocol-relative), no backslash (browsers fold /\host to
+// //host), no controls/spaces. Everything else becomes "/".
+priv fn safe_local_path(location: str) -> str {
+    let target: str = location.trim().clone()
+    if target.is_empty() || has_control_or_space(target) { return "/" }
+    if target.contains("\\") { return "/" }
+    if !target.starts_with("/") || target.starts_with("//") { return "/" }
+    target
+}
+
+// Referer -> local path only. Absolute URLs keep just their
+// path+query (the host is dropped, so an off-site Referer can
+// never become an open redirect); bare relative paths are rooted.
+priv fn referer_local_path(referer: str) -> str {
+    let value: str = referer.trim().clone()
+    let scheme_len: u64 = if value.starts_with("https://") { 8 }
+        else if value.starts_with("http://") { 7 } else { 0 }
+    if scheme_len > 0 {
+        let rest: str = value[scheme_len..value.len()].clone()
+        let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
+        if slash >= rest.len() { return "/" }
+        return safe_local_path(rest[slash..rest.len()].clone())
+    }
+    if value.starts_with("/") { return safe_local_path(value) }
+    if value.contains(":") { return "/" }
+    safe_local_path("/${value}")
+}
+
+// Image format allowlist for file names / the /_image endpoint.
+// Unknown formats (including path traversal payloads smuggled in
+// ?fmt=) collapse to "png", never reach a filesystem path raw.
+priv fn safe_image_format(format: str) -> str {
+    match format.trim().lower() {
+        "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "avif" => format.trim().lower(),
+        _ => "png",
+    }
+}
+
+// Entry slug safe to splice into a dist/ path: slash-separated
+// segments of [A-Za-z0-9._~-] or non-ASCII, no empty/dot/dotdot
+// segment, no leading/trailing slash, bounded length.
+priv fn safe_slug(slug: str) -> bool {
+    if slug.is_empty() || slug.len() > 200 { return false }
+    if slug.starts_with("/") || slug.ends_with("/") { return false }
+    for segment in slug.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+        let i: u64 = 0
+        while i < segment.len() {
+            let b: u8 = segment.byte(i)
+            let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46
+                || b == 126 || b >= 128
+            if !ok { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+// Lexical containment: file must be dist/<segments> with no
+// empty, "." or ".." segment and no backslash/control bytes.
+// Final guard before every prerender write.
+priv fn path_inside_dist(dist: str, file: str) -> bool {
+    let base: str = dist.clone()
+    while base.len() > 1 && base.ends_with("/") {
+        base = base[0..base.len() - 1].clone()
+    }
+    let prefix: str = if base == "/" { "/".clone() } else { "${base}/" }
+    if !file.starts_with(prefix) { return false }
+    let rest: str = file[prefix.len()..file.len()].clone()
+    if rest.is_empty() || rest.contains("\\") || has_control_or_space(rest) {
+        return false
+    }
+    for segment in rest.split("/") {
+        if segment.is_empty() || segment == "." || segment == ".." { return false }
+    }
+    true
+}
+
+priv fn header_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+// Response header value safe to serialize: no CR/LF (response
+// splitting) and no other C0 controls except tab.
+priv fn header_value_ok(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if (b < 32 && b != 9) || b == 127 { return false }
+        i += 1
+    }
+    true
+}
+
 // A component is a Blood function returning Html. Text is escaped by
 // default; raw markup only through the explicitly named html_raw.
 pub struct Html {
@@ -406,7 +528,7 @@ pub fn minify_html(html: str) -> str {
                 }
                 j += 1
             }
-            let text: str = text_bytes.to_str() ?? ""
+            let text: str = text_bytes.to_str() ?? html[start..i].clone()
             let lead_space: bool = start < i && min_ws(html.byte(start))
             let trail_space: bool = pending_space
             let next_tag: str = if i < n { min_tag_name(html, i).0 } else { "" }
@@ -667,7 +789,7 @@ priv fn image_base_name(src: str) -> str {
 
 // dist/_image/<name>-<w>.<fmt> file name for one variant.
 pub fn static_image_variant_name(src: str, width: u64, format: str) -> str {
-    let fmt: str = if format.is_empty() { image_format_of(src) } else { format.lower() }
+    let fmt: str = safe_image_format(if format.is_empty() { image_format_of(src) } else { format })
     "${image_base_name(src)}-${width}.${fmt}"
 }
 
@@ -677,8 +799,9 @@ pub fn static_image_variant_url(src: str, width: u64, format: str) -> str {
 
 priv fn image_src_is_local(src: str) -> bool {
     if !src.starts_with("/") || src.starts_with("//") { return false }
+    if src.contains("\\") || has_control_or_space(src) { return false }
     for part in src.split("/") {
-        if part == ".." { return false }
+        if part == ".." || part == "." { return false }
     }
     true
 }
@@ -717,6 +840,7 @@ pub fn image_variant_requests(html: str) -> Vec<ImageVariantRequest> {
             else if field.0 == "q" { quality = std.num.parse_u64(field.1) ?? 82 }
         }
         if width == 0 || !image_src_is_local(src) { continue }
+        if !format.is_empty() && safe_image_format(format) != format { continue }
         if format.is_empty() { format = image_format_of(src) }
         let duplicate: bool = false
         for req in requests {
@@ -962,14 +1086,16 @@ pub fn md_char_len(b: u8) -> u64 {
 // (normalized id, url, title). Ids match case-insensitively with
 // internal whitespace collapsed, per CommonMark.
 priv fn md_ref_norm(id: str) -> str {
-    let out: str = ""
+    // Bytes builder: str.push_byte traps on non-ASCII bytes, and
+    // reference ids may contain emoji / accented letters.
+    let out = std.bytes.Bytes.new()
     let last_space: bool = true
     let i: u64 = 0
     while i < id.len() {
         let b: u8 = id.byte(i)
         if b == 32 || b == 9 || b == 10 {
             if !last_space {
-                out.push(" ")
+                out.push_byte(32)
                 last_space = true
             }
         } else {
@@ -982,7 +1108,8 @@ priv fn md_ref_norm(id: str) -> str {
         }
         i += 1
     }
-    out.trim().clone()
+    let text: str = out.to_str() ?? id.clone()
+    text.trim().clone()
 }
 
 priv fn md_ref_lookup(refs: Vec<(str, str, str)>, id: str) -> Option<(str, str)> {
@@ -1010,7 +1137,7 @@ priv fn md_safe_url(url: str) -> str {
         if b != 9 && b != 10 && b != 13 { bytes.push_byte(b) }
         i += 1
     }
-    let cleaned: str = bytes.to_str() ?? ""
+    let cleaned: str = bytes.to_str() ?? "#".clone()
     while !cleaned.is_empty() && cleaned.byte(0) <= 32 {
         cleaned = cleaned[1..cleaned.len()].clone()
     }
@@ -1395,8 +1522,13 @@ pub fn highlight_code(code: str, lang: str) -> str {
         if b == 34 || b == 39 || b == 96 {
             let j: u64 = i + 1
             while j < code.len() && code.byte(j) != b && code.byte(j) != 10 {
-                if code.byte(j) == 92 { j += 1 }
-                j += 1
+                if code.byte(j) == 92 {
+                    // Escape: skip the next byte, but never past
+                    // the end (string ending in a backslash).
+                    j += if j + 1 < code.len() { 2 } else { 1 }
+                } else {
+                    j += 1
+                }
             }
             if j < code.len() && code.byte(j) == b { j += 1 }
             out.push("<span class=\"tok-string\">${esc(code[i..j].clone())}</span>")
@@ -1926,9 +2058,12 @@ pub fn Response.header(resp: Response, name: str) -> Option<str> {
 }
 
 pub fn redirect_response(location: str) -> Response {
+    // Local targets only: an off-site or CRLF-bearing Location
+    // (e.g. a raw Referer) collapses to "/".
+    let target: str = safe_local_path(location)
     Response { status: 303, content_type: "text/html; charset=utf-8",
-        body: "<p>Redirecting to <a href=\"${esc(location)}\">${esc(location)}</a></p>",
-        headers: [("location", location.clone())] }
+        body: "<p>Redirecting to <a href=\"${esc(target)}\">${esc(target)}</a></p>",
+        headers: [("location", target)] }
 }
 
 pub struct Route {
@@ -2378,6 +2513,12 @@ priv fn apply_outcome_to(sessions: Vec<Session>, state: Vec<(str, str)>, outcome
     for pair in outcome.state_push {
         next_state.push(pair.clone())
     }
+    // Bounded in-memory state: evict oldest entries past the cap
+    // so unauthenticated action traffic cannot grow memory
+    // without limit.
+    while next_state.len() > 100000 {
+        next_state = next_state.slice(1, next_state.len())
+    }
     let resp: Response = outcome.resp.clone()
     if outcome.session_clear {
         let clear_token: str = cookie_value(headers, "astro_session")
@@ -2389,7 +2530,18 @@ priv fn apply_outcome_to(sessions: Vec<Session>, state: Vec<(str, str)>, outcome
         resp.headers.push(("set-cookie", "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
     } else if outcome.session_set.len() > 0 && !token.is_empty() {
         let expires: u64 = if now > 0 { now + session_ttl } else { 0 }
-        kept_sessions.push(Session { token: token.clone(), data: outcome.session_set.clone(), expires })
+        // Session cap: evict oldest sessions (front of the vec)
+        // so login flooding cannot exhaust memory. Expired
+        // sessions were already purged above.
+        while kept_sessions.len() >= 10000 {
+            kept_sessions = kept_sessions.slice(1, kept_sessions.len())
+        }
+        let session_data: Vec<(str, str)> = if outcome.session_set.len() > 64 {
+            outcome.session_set.slice(0, 64)
+        } else {
+            outcome.session_set.clone()
+        }
+        kept_sessions.push(Session { token: token.clone(), data: session_data, expires })
         resp.headers.push(("set-cookie",
             "astro_session=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${session_ttl}"))
     }
@@ -2542,6 +2694,21 @@ priv fn apply_local_headers(resp: Response, ctx: Context) -> Response {
 
 priv fn route_inner(app: App, method: str, split: (str, str), mut ctx: Context, headers: Vec<(str, str)>, body: str) -> Outcome {
     let clean: str = ctx.path.clone()
+    // Guards run FIRST, before actions, server islands, API
+    // routes, feeds and pages: a guarded /api/* or /_actions/*
+    // path must never execute its handler for a blocked caller.
+    for guard in app.guards {
+        match match_pattern(guard.pattern, split.1) {
+            .Some(_) => {
+                let check: fn(Context) -> Option<str> = guard.check
+                match check(ctx.clone()) {
+                    .Some(to) => return Outcome { resp: redirect_response(to.clone()) },
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
     if method == "GET" && split.1 == "/rss.xml" {
         return Outcome { resp: Response { status: 200,
             content_type: "application/rss+xml; charset=utf-8", body: rss_xml(app) } }
@@ -2594,18 +2761,6 @@ priv fn route_inner(app: App, method: str, split: (str, str), mut ctx: Context, 
         return Outcome { resp: Response { status: 405, content_type: "application/json",
             body: "{\"ok\":false,\"error\":\"method not allowed\"}",
             headers: [("allow", allow)] } }
-    }
-    for guard in app.guards {
-        match match_pattern(guard.pattern, split.1) {
-            .Some(_) => {
-                let check: fn(Context) -> Option<str> = guard.check
-                match check(ctx.clone()) {
-                    .Some(to) => return Outcome { resp: redirect_response(to.clone()) },
-                    .None => (),
-                }
-            }
-            .None => (),
-        }
     }
     for route in app.routes {
         match match_pattern(route.pattern, split.1) {
@@ -2715,10 +2870,10 @@ priv fn run_action(app: App, name: str, ctx: Context, headers: Vec<(str, str)>, 
         if action.name != name { continue }
         let handler: fn(ActionInput) -> ActionResult = action.handler
         let result: ActionResult = handler(ActionInput { fields: fields.clone(), ctx: ctx.clone() })
-        let back: str = header_value(headers, "referer")
-        let fallback: str = "/"
-        let target: str = if !result.redirect.is_empty() { result.redirect.clone() }
-            else if !back.is_empty() { back } else { fallback }
+        let back: str = referer_local_path(header_value(headers, "referer"))
+        let target: str = if !result.redirect.is_empty() {
+            safe_local_path(result.redirect)
+        } else { back }
         let resp: Response = if is_json {
             Response { status: if result.ok { 200 } else { 422 },
                 content_type: "application/json", body: action_json(result) }
@@ -2764,6 +2919,10 @@ priv fn hex_digit(n: u8) -> str {
     letters[n.to_u64() - 10..n.to_u64() - 9].clone()
 }
 
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
 priv fn hex_value(b: u8) -> u8 {
     if b >= 48 && b <= 57 { return b - 48 }
     if b >= 65 && b <= 70 { return b - 55 }
@@ -2777,7 +2936,8 @@ pub fn url_decode(text: str) -> str {
     while i < text.len() {
         let b: u8 = text.byte(i)
         if b == 43 { out.push_byte(32); i += 1 }
-        else if b == 37 && i + 2 < text.len() {
+        else if b == 37 && i + 2 < text.len()
+            && is_hex_byte(text.byte(i + 1)) && is_hex_byte(text.byte(i + 2)) {
             out.push_byte(hex_value(text.byte(i + 1)) * 16 + hex_value(text.byte(i + 2)))
             i += 3
         } else { out.push_byte(b); i += 1 }
@@ -2800,6 +2960,101 @@ pub fn parse_form(body: str) -> Vec<(str, str)> {
     move fields
 }
 
+// One JSON string at s[0] == '"': returns (decoded, consumed
+// bytes including both quotes), or ("", 0) when unterminated /
+// malformed. Boundary-safe: raw UTF-8 is copied whole via a
+// Bytes builder, escapes (including \uXXXX and surrogate pairs)
+// are decoded, invalid escapes fail the whole string.
+priv fn json_string_at(s: str) -> (str, u64) {
+    if !s.starts_with("\"") { return ("", 0) }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 1
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34 {
+            let text: str = try { out.to_str()? } catch { _ => return ("", 0) }
+            return (text, i + 1)
+        }
+        if b < 32 { return ("", 0) }
+        if b == 92 {
+            if i + 1 >= s.len() { return ("", 0) }
+            let next: u8 = s.byte(i + 1)
+            if next == 110 { out.push_byte(10); i += 2; continue }
+            if next == 116 { out.push_byte(9); i += 2; continue }
+            if next == 114 { out.push_byte(13); i += 2; continue }
+            if next == 98 { out.push_byte(8); i += 2; continue }
+            if next == 102 { out.push_byte(12); i += 2; continue }
+            if next == 34 || next == 92 || next == 47 {
+                out.push_byte(next); i += 2; continue
+            }
+            if next == 117 {
+                let parsed = json_unicode_escape(s, i)
+                if parsed.1 == 0 { return ("", 0) }
+                push_utf8(mut out, parsed.0)
+                i += parsed.1
+                continue
+            }
+            return ("", 0)
+        }
+        // Raw byte of a (possibly multi-byte) character: Bytes
+        // accepts every byte, str.push_byte would trap >= 128.
+        out.push_byte(b)
+        i += 1
+    }
+    ("", 0)
+}
+
+// \uXXXX at s[at] == '\\': returns (codepoint, consumed bytes),
+// combining a surrogate pair when present; (0, 0) on bad hex or
+// a lone surrogate.
+priv fn json_unicode_escape(s: str, at: u64) -> (u64, u64) {
+    if at + 6 > s.len() { return (0, 0) }
+    let cp: u64 = 0
+    let k: u64 = 0
+    while k < 4 {
+        let b: u8 = s.byte(at + 2 + k)
+        if !is_hex_byte(b) { return (0, 0) }
+        cp = cp * 16 + hex_value(b).to_u64()
+        k += 1
+    }
+    if cp >= 55296 && cp <= 56319 {
+        // High surrogate: require a following \uDC00-\uDFFF.
+        if at + 12 > s.len() || s.byte(at + 6) != 92 || s.byte(at + 7) != 117 {
+            return (0, 0)
+        }
+        let lo: u64 = 0
+        let m: u64 = 0
+        while m < 4 {
+            let b: u8 = s.byte(at + 8 + m)
+            if !is_hex_byte(b) { return (0, 0) }
+            lo = lo * 16 + hex_value(b).to_u64()
+            m += 1
+        }
+        if lo < 56320 || lo > 57343 { return (0, 0) }
+        return (65536 + (cp - 55296) * 1024 + (lo - 56320), 12)
+    }
+    if cp >= 56320 && cp <= 57343 { return (0, 0) }
+    (cp, 6)
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 + cp / 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push_byte((224 + cp / 4096).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    } else {
+        out.push_byte((240 + cp / 262144).to_u8())
+        out.push_byte((128 + (cp / 4096) % 64).to_u8())
+        out.push_byte((128 + (cp / 64) % 64).to_u8())
+        out.push_byte((128 + cp % 64).to_u8())
+    }
+}
+
 // Flat JSON object of string values (action fetch payloads).
 pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
     let fields: Vec<(str, str)> = []
@@ -2807,14 +3062,15 @@ pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
     while true {
         let open: u64 = try { rest.find("\"")? } catch { _ => rest.len() }
         if open >= rest.len() { break }
-        let after_key: str = rest[open + 1..rest.len()].clone()
-        let key_end: u64 = try { after_key.find("\"")? } catch { _ => after_key.len() }
-        if key_end >= after_key.len() { break }
-        let key: str = after_key[0..key_end].clone()
-        let after_colon: str = after_key[key_end + 1..after_key.len()].clone()
-        let colon: u64 = try { after_colon.find(":")? } catch { _ => after_colon.len() }
-        if colon >= after_colon.len() { break }
-        let value_part: str = after_colon[colon + 1..after_colon.len()].trim().clone()
+        let key_part = json_string_at(rest[open..rest.len()].clone())
+        if key_part.1 == 0 { break }
+        let key: str = key_part.0.clone()
+        let after_key: str = rest[open + key_part.1..rest.len()].clone()
+        let colon: u64 = try { after_key.find(":")? } catch { _ => after_key.len() }
+        if colon >= after_key.len() { break }
+        // Only whitespace may sit between key and colon.
+        if !after_key[0..colon].trim().is_empty() { break }
+        let value_part: str = after_key[colon + 1..after_key.len()].trim().clone()
         if !value_part.starts_with("\"") {
             // Number / bool / null literal: take the raw token.
             let end: u64 = 0
@@ -2828,29 +3084,10 @@ pub fn parse_json_fields(body: str) -> Vec<(str, str)> {
             rest = value_part[end..value_part.len()].clone()
             continue
         }
-        let value_rest: str = value_part[1..value_part.len()].clone()
-        let value: str = ""
-        let i: u64 = 0
-        let closed: bool = false
-        while i < value_rest.len() {
-            let b: u8 = value_rest.byte(i)
-            if b == 92 && i + 1 < value_rest.len() {
-                let next: u8 = value_rest.byte(i + 1)
-                if next == 110 { value.push_byte(10) }
-                else if next == 116 { value.push_byte(9) }
-                else { value.push_byte(next) }
-                i += 2
-            } else if b == 34 {
-                closed = true
-                break
-            } else {
-                value.push_byte(b)
-                i += 1
-            }
-        }
-        if !closed { break }
-        fields.push((key, value))
-        rest = value_rest[i + 1..value_rest.len()].clone()
+        let value_part_parsed = json_string_at(value_part)
+        if value_part_parsed.1 == 0 { break }
+        fields.push((key, value_part_parsed.0.clone()))
+        rest = value_part[value_part_parsed.1..value_part.len()].clone()
     }
     move fields
 }
@@ -2868,7 +3105,12 @@ pub fn App.static_paths(app: App) -> Vec<str> {
         if guarded { continue }
         if route.pattern.contains("{slug}") {
             for entry in app.entries {
-                base.push(std.text.replace(route.pattern, "{slug}", entry.slug))
+                // Slug may come from a remote collection: never
+                // let it traverse out of dist/ (../, absolute,
+                // backslash, control bytes are all rejected).
+                if safe_slug(entry.slug) {
+                    base.push(std.text.replace(route.pattern, "{slug}", entry.slug))
+                }
             }
         } else if !route.pattern.contains("{") {
             base.push(route.pattern.clone())
@@ -2887,7 +3129,10 @@ pub fn App.static_paths(app: App) -> Vec<str> {
 
 pub fn static_file_name(path: str) -> str {
     if path == "/" { return "index.html" }
-    "${path[1..path.len()]}/index.html"
+    if !path.starts_with("/") { return "404.html" }
+    let inner: str = path[1..path.len()].clone()
+    if !safe_slug(inner) { return "404.html" }
+    "${inner}/index.html"
 }
 
 pub fn ensure_dir(path: str) needs { std.sys.Fs } {
@@ -3062,6 +3307,10 @@ pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Std
 }
 
 pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.sys.Fs, std.sys.Stdio, ImageHook } fails { std.sys.IoError } {
+    let dist: str = dist.clone()
+    while dist.len() > 1 && dist.ends_with("/") {
+        dist = dist[0..dist.len() - 1].clone()
+    }
     ensure_dir(dist)
     let old: (Vec<(str, str)>, str) = if app.incremental { manifest_read(dist) } else { ([], "") }
     let old_manifest: Vec<(str, str)> = old.0
@@ -3171,6 +3420,7 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
     }
     for output in outputs {
         let file: str = output.0.clone()
+        if !path_inside_dist(dist, file) { continue }
         let key: str = file[dist.len() + 1..file.len()].clone()
         let hash: str = content_hash(output.1)[0..16].clone()
         new_manifest.push((key.clone(), hash.clone()))
@@ -3202,6 +3452,7 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
             .File => {
                 let from: str = "${app.static_dir}/${item.name}"
                 let to: str = "${dist}/${item.name}"
+                if !path_inside_dist(dist, to) { continue }
                 let src = try { std.sys.Fs.read(from)? } catch { _ => [] }
                 let hash: str = fnv1a_hex(src)
                 new_manifest.push((item.name.clone(), hash.clone()))
@@ -3223,6 +3474,7 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
         ensure_dir("${dist}/_image")
         for variant in variant_files {
             let file: str = variant.0.clone()
+            if !path_inside_dist(dist, file) { continue }
             let key: str = file[dist.len() + 1..file.len()].clone()
             let hash: str = fnv1a_hex(variant.1)
             new_manifest.push((key.clone(), hash.clone()))
@@ -3286,6 +3538,9 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
 
 pub struct ServeConfig {
     pub port: u16 = 4321,
+    // Bind address: loopback by default (safe behind a local
+    // reverse proxy); set "0.0.0.0" explicitly to expose.
+    pub host: str = "127.0.0.1",
     pub workers: u64 = 8,
     // One stderr line per request.
     pub access_log: bool = true,
@@ -3296,16 +3551,34 @@ pub struct ServeConfig {
 priv struct ConnState {
     fd: std.os.Fd,
     buffer: str,
+    // Received bytes not yet decodable as UTF-8 (a multi-byte
+    // character split across recv chunks lives here, intact).
+    pending: Vec<u8>,
     served: u64,
 }
 
 priv fn content_type_for(name: str) -> str {
-    if name.ends_with(".css") { return "text/css; charset=utf-8" }
-    if name.ends_with(".js") { return "text/javascript; charset=utf-8" }
-    if name.ends_with(".svg") { return "image/svg+xml" }
-    if name.ends_with(".png") { return "image/png" }
-    if name.ends_with(".jpg") || name.ends_with(".jpeg") { return "image/jpeg" }
-    if name.ends_with(".html") { return "text/html; charset=utf-8" }
+    // Extension match is case-insensitive; anything unknown is
+    // application/octet-stream (never text/html, which would let
+    // an uploaded file sniff/execute as a page), and every
+    // response carries X-Content-Type-Options: nosniff.
+    let lower: str = name.lower()
+    if lower.ends_with(".css") { return "text/css; charset=utf-8" }
+    if lower.ends_with(".js") || lower.ends_with(".mjs") { return "text/javascript; charset=utf-8" }
+    if lower.ends_with(".svg") { return "image/svg+xml" }
+    if lower.ends_with(".png") { return "image/png" }
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { return "image/jpeg" }
+    if lower.ends_with(".gif") { return "image/gif" }
+    if lower.ends_with(".webp") { return "image/webp" }
+    if lower.ends_with(".avif") { return "image/avif" }
+    if lower.ends_with(".ico") { return "image/x-icon" }
+    if lower.ends_with(".html") || lower.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if lower.ends_with(".json") { return "application/json" }
+    if lower.ends_with(".xml") { return "application/xml" }
+    if lower.ends_with(".txt") || lower.ends_with(".md") { return "text/plain; charset=utf-8" }
+    if lower.ends_with(".woff2") { return "font/woff2" }
+    if lower.ends_with(".woff") { return "font/woff" }
+    if lower.ends_with(".pdf") { return "application/pdf" }
     "application/octet-stream"
 }
 
@@ -3327,7 +3600,7 @@ pub fn serve(config: ServeConfig) needs { AppFactory, std.tasks.Tasks, std.sys.F
         store.db_rows = probe.db_rows.clone()
         store.request_counter = probe.request_counter
     })
-    let listener = std.os.tcp_listen(0, config.port, 1024)?
+    let listener = std.os.tcp_listen(bind_addr_bits(config.host), config.port, 1024)?
     defer std.os.close_quiet(move listener)
     let workers: u64 = if config.workers == 0 { 1 } else { config.workers }
     // Room for reconnect bursts: connections beyond the cap are
@@ -3335,7 +3608,7 @@ pub fn serve(config: ServeConfig) needs { AppFactory, std.tasks.Tasks, std.sys.F
     let queue_cap: u64 = if workers * 128 < 1024 { 1024 } else { workers * 128 }
     let queue = std.sync.Channel.new<ConnState>(queue_cap)
     defer std.sync.Channel.close_drain(move queue, { move state => close_state(move state) })
-    std.sys.Stdio.eprintln("astro-blood server on http://0.0.0.0:${config.port} (${workers} workers)")
+    std.sys.Stdio.eprintln("astro-blood server on http://${config.host}:${config.port} (${workers} workers)")
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
         let i: u64 = 0
@@ -3353,6 +3626,14 @@ pub fn serve(config: ServeConfig) needs { AppFactory, std.tasks.Tasks, std.sys.F
             task.join_ok()
         }
     }
+}
+
+// Dotted-quad bind address -> tcp_listen bits. Invalid input
+// fails closed to loopback, never to 0.0.0.0.
+priv fn bind_addr_bits(host: str) -> u32 {
+    let ip = try { std.sys.Ipv4Addr.parse(host.trim())? }
+        catch { _ => std.sys.Ipv4Addr.LOCALHOST }
+    std.sys.Ipv4Addr.bits(ip)
 }
 
 priv fn worker_loop(queue: std.sync.Channel<ConnState>, config: ServeConfig, move shared: std.sync.Shared<std.sync.Mutex<SharedState>>) needs { AppFactory, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
@@ -3379,7 +3660,7 @@ priv fn enqueue_new(queue: std.sync.Channel<ConnState>, move conn: std.os.Fd) ne
     // full, wait briefly and retry — pending connections sit in
     // the listen backlog (1024) rather than being dropped. Only a
     // queue that stays full for ~5 s refuses the connection.
-    let state = ConnState { fd: move conn, buffer: "", served: 0 }
+    let state = ConnState { fd: move conn, buffer: "", pending: [], served: 0 }
     let attempt: u64 = 0
     while attempt < 5000 {
         match move requeue(queue, move state) {
@@ -3420,31 +3701,50 @@ priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.L
 // waiting, so no worker is monopolised; when the queue is empty
 // the same worker keeps serving it with zero hand-off cost.
 priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
+    handle_conn_depth(mut app, config, queue, shared, move state, 0)
+}
+
+// Serve requests on one connection. After each response the
+// connection goes back to the queue when others are waiting; a
+// full queue keeps serving inline. That inline path recurses,
+// but depth is capped at 32 and the connection is then closed:
+// Blood's linear-fd checker rejects reassigning a moved Fd in a
+// loop, and unbounded recursion was a stack-exhaustion DoS.
+priv fn handle_conn_depth(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState, depth: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
     let conn = move state.fd
     let buffer: str = move state.buffer
+    let pending: Vec<u8> = move state.pending
     let served: u64 = state.served
     while served < 100000 {
         // Never block in recv on an idle keep-alive connection:
         // poll briefly, and if nothing arrives hand the connection
         // back to the queue so this worker can serve a waiting
-        // connection. Poll returns immediately when data is ready,
-        // so loaded connections pay one syscall, not the timeout.
-        // A fresh connection (served == 0) skips the poll and
-        // blocks in recv as usual — its first request is coming.
-        if served > 0 && split_request(buffer) is .None && !wait_readable(conn, 10) {
-            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+        // connection. When the queue is full the idle connection
+        // is closed instead of pinning the worker.
+        if served > 0 && pending.is_empty() && split_request(buffer) is .None
+            && !wait_readable(conn, 10) {
+            let back = ConnState { fd: move conn, buffer: buffer.clone(),
+                pending: pending.clone(), served }
             match move requeue(queue, move back) {
-                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+                .Some(full) => close_state(move full),
                 .None => (),
             }
             return
         }
-        let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
-        if extracted is .None {
+        let extracted: (Option<ParsedRequest>, bool) = try {
+            next_request(conn, mut buffer, mut pending)?
+        } catch { _ => (.None, false) }
+        if extracted.1 {
+            // Malformed request (smuggling shapes, bad
+            // Content-Length, invalid UTF-8): 400 and close,
+            // never guess a framing.
+            let bad = Response { status: 400, content_type: "text/plain",
+                body: "bad request" }
+            let _ = write_response(conn, bad, false)
             std.os.close_quiet(move conn)
             return
         }
-        let req = extracted ?? {
+        let req = extracted.0 ?? {
             std.os.close_quiet(move conn)
             return
         }
@@ -3460,9 +3760,16 @@ priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<C
             return
         }
         if queue.len() > 0 {
-            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+            let back = ConnState { fd: move conn, buffer: buffer.clone(),
+                pending: pending.clone(), served }
             match move requeue(queue, move back) {
-                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+                .Some(again) => {
+                    if depth >= 32 {
+                        close_state(move again)
+                    } else {
+                        handle_conn_depth(mut app, config, queue, shared, move again, depth + 1)
+                    }
+                }
                 .None => (),
             }
             return
@@ -3481,49 +3788,99 @@ pub struct ParsedRequest {
 
 // Extract one complete request from a keep-alive buffer, returning
 // the leftover bytes (pipelining) alongside it. .None when the
-// buffer does not yet hold a whole request.
+// buffer does not yet hold a whole request OR the request is
+// malformed; split_request_checked distinguishes the two so the
+// server can answer 400 instead of waiting for more bytes.
 pub fn split_request(raw: str) -> Option<(ParsedRequest, str)> {
-    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    split_request_checked(raw).1
+}
+
+// (state, request): state 0 = incomplete, 1 = ok, 2 = invalid.
+// Fail-closed framing: Transfer-Encoding is rejected outright
+// (chunked is not implemented, ignoring it is the classic
+// smuggling hole), duplicate Content-Length must agree exactly,
+// a non-digit/oversized Content-Length is invalid (never 0),
+// bare LF/CR and obs-fold are invalid, and the body slice must
+// land on a UTF-8 boundary.
+priv fn split_request_checked(raw: str) -> (u64, Option<(ParsedRequest, str)>) {
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => raw.len() }
+    if head_end >= raw.len() {
+        // No terminator yet: a bare LF/CR in the head, or an
+        // oversized head, is malformed rather than incomplete.
+        if raw.len() > 65536 { return (2, .None) }
+        let i: u64 = 0
+        while i < raw.len() {
+            let b: u8 = raw.byte(i)
+            if b == 10 && (i == 0 || raw.byte(i - 1) != 13) { return (2, .None) }
+            if b == 13 && i + 1 < raw.len() && raw.byte(i + 1) != 10 {
+                return (2, .None)
+            }
+            i += 1
+        }
+        return (0, .None)
+    }
+    if head_end > 65536 { return (2, .None) }
     let head: str = raw[0..head_end].clone()
     let rest: str = raw[head_end + 4..raw.len()].clone()
     let lines: Vec<str> = head.split("\r\n")
-    if lines.len() == 0 { return .None }
+    if lines.len() == 0 || lines.len() > 101 { return (2, .None) }
+    for line in lines {
+        if line.contains("\n") || line.contains("\r") { return (2, .None) }
+    }
     let parts: Vec<str> = lines[0].split(" ")
-    if parts.len() < 2 { return .None }
+    if parts.len() != 3 { return (2, .None) }
+    let method: str = parts[0].clone()
+    if method.is_empty() || method.len() > 16 { return (2, .None) }
+    let mi: u64 = 0
+    while mi < method.len() {
+        let b: u8 = method.byte(mi)
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 45
+        if !ok { return (2, .None) }
+        mi += 1
+    }
+    let path: str = parts[1].clone()
+    if path.is_empty() || has_control_or_space(path) { return (2, .None) }
+    if !path.starts_with("/") && path != "*" { return (2, .None) }
+    if parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0" { return (2, .None) }
     let headers: Vec<(str, str)> = []
     let content_length: u64 = 0
+    let seen_cl: bool = false
     let i: u64 = 1
     while i < lines.len() {
-        let colon: u64 = try { lines[i].find(":")? } catch { _ => lines[i].len() }
-        if colon < lines[i].len() {
-            let name: str = lines[i][0..colon].trim().clone()
-            let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
-            // Lowercase only when the name actually has capitals
-            // (most clients already send lowercase): one scan, no
-            // per-byte rebuild on the common path.
-            let lower: str = name.clone()
-            let j: u64 = 0
-            while j < name.len() {
-                let b: u8 = name.byte(j)
-                if b >= 65 && b <= 90 { lower = name.lower(); break }
-                j += 1
+        let line: str = lines[i].clone()
+        if line.starts_with(" ") || line.starts_with("\t") { return (2, .None) }
+        let colon: u64 = try { line.find(":")? } catch { _ => line.len() }
+        if colon == 0 || colon >= line.len() { return (2, .None) }
+        let name: str = line[0..colon].clone()
+        if !header_name_ok(name) { return (2, .None) }
+        let value: str = line[colon + 1..line.len()].trim().clone()
+        let lower: str = name.lower()
+        if lower == "transfer-encoding" { return (2, .None) }
+        if lower == "content-length" {
+            if value.is_empty() || value.len() > 10 { return (2, .None) }
+            let vi: u64 = 0
+            while vi < value.len() {
+                let b: u8 = value.byte(vi)
+                if b < 48 || b > 57 { return (2, .None) }
+                vi += 1
             }
-            if lower == "content-length" {
-                content_length = std.num.parse_u64(value) ?? 0
-            }
-            headers.push((lower, value))
+            let parsed: u64 = std.num.parse_u64(value) ?? 1048577
+            if parsed > 1048576 { return (2, .None) }
+            if seen_cl && parsed != content_length { return (2, .None) }
+            seen_cl = true
+            content_length = parsed
         }
+        headers.push((lower, value))
         i += 1
     }
-    if rest.len() < content_length { return .None }
-    let version: str = if parts.len() > 2 && parts[2].starts_with("HTTP/") {
-        parts[2][5..parts[2].len()].clone()
-    } else { "1.1" }
+    if rest.len() < content_length { return (0, .None) }
+    if !rest.is_char_boundary(content_length) { return (2, .None) }
+    let version: str = parts[2][5..parts[2].len()].clone()
     let req = ParsedRequest {
-        method: parts[0].clone(), path: parts[1].clone(), version,
+        method, path, version,
         headers, body: rest[0..content_length].clone(),
     }
-    .Some((req, rest[content_length..rest.len()].clone()))
+    (1, .Some((req, rest[content_length..rest.len()].clone())))
 }
 
 // HTTP/1.1 keeps alive unless asked to close; HTTP/1.0 closes
@@ -3539,22 +3896,71 @@ pub fn wants_close(req: ParsedRequest) -> bool {
     req.version == "1.0"
 }
 
+// Longest valid UTF-8 prefix of bytes: (length, invalid). A
+// truncated multi-byte sequence at the end is incomplete, not
+// invalid; overlong forms, surrogates and stray continuation
+// bytes are invalid.
+priv fn utf8_prefix(bytes: Vec<u8>) -> (u64, bool) {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 128 { i += 1; continue }
+        let need: u64 = if b >= 194 && b <= 223 { 1 }
+            else if b >= 224 && b <= 239 { 2 }
+            else if b >= 240 && b <= 244 { 3 }
+            else { return (i, true) }
+        let k: u64 = 1
+        while k <= need {
+            if i + k >= bytes.len() { return (i, false) }
+            let c: u8 = bytes[i + k]
+            if c < 128 || c > 191 { return (i, true) }
+            if k == 1 {
+                if b == 224 && c < 160 { return (i, true) }
+                if b == 237 && c > 159 { return (i, true) }
+                if b == 240 && c < 144 { return (i, true) }
+                if b == 244 && c > 143 { return (i, true) }
+            }
+            k += 1
+        }
+        i += need + 1
+    }
+    (i, false)
+}
+
 // std.os.recv, not std.sys.Net.recv: the Net service machinery
 // costs hundreds of compiler units on a cold build and this loop
 // only needs one syscall. Same for the CLI preview server.
-priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<ParsedRequest> needs { std.os.Libc } fails { std.os.Errno } {
+// Returns (request, invalid): invalid=true is a malformed
+// request (answer 400); (.None, false) is EOF/timeout/oversize.
+// Every recv is preceded by a 10 s poll, so idle or slow-drip
+// connections cannot pin a worker forever. Bytes of a UTF-8
+// character split across chunks wait in pending, intact --
+// they are never dropped by a lossy decode.
+priv fn next_request(conn: std.os.Fd, mut buffer: str, mut pending: Vec<u8>) -> (Option<ParsedRequest>, bool) needs { std.os.Libc } fails { std.os.Errno } {
     while buffer.len() < 1048576 {
-        let split = split_request(buffer)
-        if split is .Some(parts) {
+        let checked = split_request_checked(buffer)
+        if checked.0 == 2 { return (.None, true) }
+        if checked.0 == 1 {
+            let parts = checked.1 ?? (ParsedRequest {}, "")
             buffer = parts.1.clone()
-            return .Some(parts.0.clone())
+            return (.Some(parts.0.clone()), false)
         }
+        if !wait_readable(conn, 10000) { return (.None, false) }
         let chunk = std.bytes.Bytes.zeroed(16384)
         let n: u64 = std.os.recv(conn, mut chunk.slice_mut(0, 16384))?
-        if n == 0 { return .None }
-        buffer.push(chunk.to_str_range(0, n) ?? "")
+        if n == 0 { return (.None, false) }
+        let received: Vec<u8> = std.bytes.Bytes.into_vec(move chunk).slice(0, n)
+        for b in received { pending.push(b) }
+        let prefix = utf8_prefix(pending)
+        if prefix.1 { return (.None, true) }
+        if prefix.0 > 0 {
+            let text: str = try { str.from_utf8(pending.slice(0, prefix.0))? }
+                catch { _ => return (.None, true) }
+            buffer.push(text)
+            pending = pending.slice(prefix.0, pending.len())
+        }
     }
-    .None
+    (.None, true)
 }
 
 priv fn unix_now() -> u64 needs { std.sys.Clock } {
@@ -3569,7 +3975,14 @@ priv fn status_text(status: u64) -> str {
     if status == 302 { return "Found" }
     if status == 303 { return "See Other" }
     if status == 304 { return "Not Modified" }
+    if status == 400 { return "Bad Request" }
     if status == 401 { return "Unauthorized" }
+    if status == 403 { return "Forbidden" }
+    if status == 408 { return "Request Timeout" }
+    if status == 413 { return "Content Too Large" }
+    if status == 429 { return "Too Many Requests" }
+    if status == 500 { return "Internal Server Error" }
+    if status == 503 { return "Service Unavailable" }
     if status == 404 { return "Not Found" }
     if status == 405 { return "Method Not Allowed" }
     if status == 415 { return "Unsupported Media Type" }
@@ -3578,13 +3991,34 @@ priv fn status_text(status: u64) -> str {
     "OK"
 }
 
-priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> bool needs { std.os.Libc } {
+// Serialize the response head. Headers with an invalid name or
+// a CR/LF/control-bearing value are dropped (response-splitting
+// guard), an invalid content_type falls back to octet-stream,
+// and X-Content-Type-Options: nosniff is always emitted.
+priv fn response_head(resp: Response, keep_alive: bool) -> str {
     let payload_len: u64 = if resp.bytes.len() > 0 { resp.bytes.len() } else { resp.body.len() }
-    let head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${payload_len}\r\n"
+    let content_type: str = if header_value_ok(resp.content_type)
+        && !resp.content_type.is_empty() {
+        resp.content_type.clone()
+    } else {
+        "application/octet-stream".clone()
+    }
+    let head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${content_type}\r\ncontent-length: ${payload_len}\r\n"
+    let has_nosniff: bool = false
     for pair in resp.headers {
+        if !header_name_ok(pair.0) || !header_value_ok(pair.1) { continue }
+        if pair.0.lower() == "x-content-type-options" { has_nosniff = true }
         head.push("${pair.0}: ${pair.1}\r\n")
     }
+    if !has_nosniff {
+        head.push("x-content-type-options: nosniff\r\n")
+    }
     head.push(if keep_alive { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" })
+    head
+}
+
+priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> bool needs { std.os.Libc } {
+    let head: str = response_head(resp, keep_alive)
     // Head and body in ONE write: two small writes trip Nagle +
     // delayed ACK and stall the body ~40 ms on some requests.
     if resp.bytes.len() > 0 {
@@ -3603,7 +4037,15 @@ priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> boo
 // is not behind a guard. Everything else renders fresh.
 priv fn cacheable_path(app: App, method: str, path: str, headers: Vec<(str, str)>) -> bool {
     if method != "GET" || app.dev || path.contains("?") { return false }
-    if !cookie_value(headers, "astro_session").is_empty() { return false }
+    // Never serve/store the shared page cache for a request that
+    // carries credentials of any kind: Authorization or ANY
+    // cookie (not just astro_session) may personalize the page.
+    if !header_value(headers, "authorization").is_empty() { return false }
+    if !header_value(headers, "cookie").trim().is_empty() { return false }
+    // Middlewares run inside handle_shared; a cache hit would
+    // bypass them (auth walls, header injection), so apps with
+    // middleware always render fresh.
+    if app.middlewares.len() > 0 { return false }
     let split = split_locale(app, path)
     for guard in app.guards {
         if match_pattern(guard.pattern, split.1).is_some() { return false }
@@ -3641,7 +4083,9 @@ priv fn accepts_gzip(headers: Vec<(str, str)>) -> bool {
 // precompressed variant when the client accepts gzip, else the
 // stored response as-is. The stored entry is never mutated.
 priv fn serve_cached(move hit: Response, headers: Vec<(str, str)>) -> Response {
-    if header_value(headers, "if-none-match") == (hit.header("etag") ?? "") {
+    let inm: str = header_value(headers, "if-none-match")
+    let etag: str = hit.header("etag") ?? ""
+    if !inm.is_empty() && !etag.is_empty() && inm == etag {
         return Response { status: 304, content_type: hit.content_type.clone(),
             body: "", headers: hit.headers.clone() }
     }
@@ -3666,6 +4110,39 @@ priv fn cached_text(content_type: str, body: str) -> Response {
             ("cache-control", "public, max-age=0, must-revalidate")] }
 }
 
+// A fresh response may enter the shared page cache only when it
+// is a plain 200 HTML page with no Set-Cookie and no
+// private/no-store/no-cache Cache-Control and no Vary beyond
+// Accept-Encoding.
+priv fn response_cacheable(resp: Response) -> bool {
+    if resp.status != 200 || !resp.content_type.contains("text/html") { return false }
+    for pair in resp.headers {
+        let name: str = pair.0.lower()
+        let value: str = pair.1.lower()
+        if name == "set-cookie" { return false }
+        if name == "cache-control" && (value.contains("private")
+            || value.contains("no-store") || value.contains("no-cache")) {
+            return false
+        }
+        if name == "vary" && value.trim() != "accept-encoding" { return false }
+    }
+    true
+}
+
+// Bounded cache insert: replace same key, evict oldest entries
+// past the cap (entry-count bound; callers also size-gate).
+priv fn cache_push(cache: Vec<(str, Response)>, key: str, resp: Response, cap: u64) -> Vec<(str, Response)> {
+    let out: Vec<(str, Response)> = []
+    for pair in cache {
+        if pair.0 != key { out.push(pair.clone()) }
+    }
+    out.push((key.clone(), resp.clone()))
+    while out.len() > cap {
+        out = out.slice(1, out.len())
+    }
+    move out
+}
+
 priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
@@ -3682,10 +4159,22 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
     if clean == "/_astro/server-islands.js" {
         return serve_cached(cached_text("text/javascript; charset=utf-8", server_islands_js()), headers)
     }
-    if method == "GET" && clean == "/_image" {
+    // Guards/middleware/credentials: static files and the image
+    // endpoint must not bypass them. When any apply, fall
+    // through to handle_shared (guards first, then routes).
+    let split_clean = split_locale(app, clean)
+    let guarded: bool = app.middlewares.len() > 0
+        || !header_value(headers, "authorization").is_empty()
+    if !guarded {
+        for guard in app.guards {
+            if match_pattern(guard.pattern, split_clean.1).is_some() { guarded = true }
+        }
+    }
+    if method == "GET" && clean == "/_image" && !guarded {
         return image_endpoint(app, path)
     }
-    if method == "GET" && clean.contains(".") && !clean.contains("..") {
+    if method == "GET" && !guarded && clean.contains(".") && !clean.contains("..")
+        && !clean.contains("\\") {
         for pair in app.static_cache {
             if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
         }
@@ -3700,7 +4189,9 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
                 headers: [("etag", etag_for_bytes(bytes.clone())),
                     ("cache-control", "public, max-age=0, must-revalidate")],
                 bytes }
-            app.static_cache.push((clean.clone(), stored.clone()))
+            if stored.bytes.len() <= 2097152 {
+                app.static_cache = cache_push(app.static_cache, clean.clone(), stored.clone(), 256)
+            }
             return serve_cached(stored, headers)
         }
     }
@@ -3711,8 +4202,7 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
             if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
         }
         let fresh: Response = handle_shared(mut app, shared, method, path, headers, body, unix_now())
-        if fresh.status == 200 && fresh.content_type.contains("text/html")
-            && fresh.header("set-cookie").is_none() {
+        if response_cacheable(fresh) {
             let stored: Response = fresh.clone()
             if app.compress_html {
                 stored.body = minify_html(stored.body)
@@ -3726,7 +4216,7 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
             stored.headers.push(("etag", etag_for(stored.body)))
             stored.headers.push(("cache-control", "public, max-age=0, must-revalidate"))
             stored.gz_bytes = gzip_variant(std.bytes.of_str(stored.body))
-            app.page_cache.push((clean.clone(), stored.clone()))
+            app.page_cache = cache_push(app.page_cache, clean.clone(), stored.clone(), 256)
             return serve_cached(stored, headers)
         }
         return fresh
@@ -3777,30 +4267,34 @@ priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<Share
     let session_ttl: u64 = app.session_ttl
     let db_path: str = app.db_path.clone()
     let db_tables: Vec<Table> = app.db_tables.clone()
+    // Merge session/state under the lock; database work (disk
+    // I/O + busy-retry sleeps) happens AFTER releasing it, so a
+    // slow insert never blocks every other worker. SQLite's own
+    // locking plus the retry loop serialize concurrent writers.
     let resp: Response = std.sync.Shared.with_mutex(shared, { mut store =>
         let applied = apply_outcome_to(store.sessions.clone(), store.state.clone(), outcome, headers, now, session_ttl, token)
         store.sessions = applied.0
         store.state = applied.1
-        if outcome.db_insert.len() > 0 && !db_path.is_empty() {
-            // Serialized by this lock, but a concurrent reader can
-            // still make SQLite report busy: retry briefly instead
-            // of silently dropping the insert.
-            let applied_db: bool = false
-            let attempt: u64 = 0
-            while attempt < 10 && !applied_db {
-                applied_db = DbHook.apply_inserts(db_path, outcome.db_insert.clone())
-                if !applied_db {
-                    std.time.sleep(std.time.Duration { ns: 50000000 })
-                }
-                attempt += 1
-            }
-            if !applied_db {
-                std.sys.Stdio.eprintln("warning: db_insert not persisted after retries (${outcome.db_insert.len()} inserts)")
-            }
-            store.db_rows = DbHook.load_rows(db_path, db_tables)
-        }
         applied.2
     })
+    if outcome.db_insert.len() > 0 && !db_path.is_empty() {
+        let applied_db: bool = false
+        let attempt: u64 = 0
+        while attempt < 10 && !applied_db {
+            applied_db = DbHook.apply_inserts(db_path, outcome.db_insert.clone())
+            if !applied_db {
+                std.time.sleep(std.time.Duration { ns: 50000000 })
+            }
+            attempt += 1
+        }
+        if !applied_db {
+            std.sys.Stdio.eprintln("warning: db_insert not persisted after retries (${outcome.db_insert.len()} inserts)")
+        }
+        let fresh_rows: Vec<(str, Row)> = DbHook.load_rows(db_path, db_tables)
+        std.sync.Shared.with_mutex(shared, { mut store =>
+            store.db_rows = fresh_rows.clone()
+        })
+    }
     resp
 }
 
@@ -4035,6 +4529,9 @@ priv fn mdx_close_at(after: str, name: str) -> u64 {
     let depth: u64 = 1
     let i: u64 = 0
     while i < after.len() {
+        // Never slice mid-character: emoji before the close tag
+        // used to panic here.
+        if !after.is_char_boundary(i) { i += 1; continue }
         let tail: str = after[i..after.len()].clone()
         if tail.starts_with(close_tag) {
             depth -= 1
@@ -4072,8 +4569,42 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
     let rendered: Vec<str> = []
     let text: str = ""
     let rest: str = md.clone()
+    // Placeholder prefix guaranteed absent from the source, so
+    // author text can never forge a component placeholder and
+    // duplicate rendered component HTML.
+    let placeholder: str = "ASTROBLOODMDXCOMPONENT"
+    while md.contains(placeholder) { placeholder.push("X") }
     while true {
-        let open: u64 = try { rest.find("<")? } catch { _ => rest.len() }
+        // Components inside fenced code blocks or inline code
+        // spans are literal code, never executed: copy the code
+        // region verbatim before looking for the next tag.
+        let tick: u64 = try { rest.find("`")? } catch { _ => rest.len() }
+        let lt: u64 = try { rest.find("<")? } catch { _ => rest.len() }
+        if tick < lt {
+            let tail: str = rest[tick..rest.len()].clone()
+            if tail.starts_with("```") {
+                let close: u64 = try { tail[3..tail.len()].find("```")? }
+                    catch { _ => tail.len() }
+                let take: u64 = if close < tail.len() { tick + 3 + close + 3 }
+                    else { rest.len() }
+                text.push(rest[0..take])
+                rest = rest[take..rest.len()].clone()
+                continue
+            }
+            let close: u64 = try { tail[1..tail.len()].find("`")? }
+                catch { _ => tail.len() }
+            if close < tail.len() {
+                let take: u64 = tick + 1 + close + 1
+                text.push(rest[0..take])
+                rest = rest[take..rest.len()].clone()
+                continue
+            }
+            // Unclosed backtick is literal text; move past it.
+            text.push(rest[0..tick + 1])
+            rest = rest[tick + 1..rest.len()].clone()
+            continue
+        }
+        let open: u64 = lt
         if open >= rest.len() {
             text.push(rest)
             break
@@ -4102,7 +4633,7 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
             match mdx_component(tag, "", components) {
                 .Some(html) => {
                     text.push(rest[0..open])
-                    text.push("\n\nASTROBLOODMDXCOMPONENT${rendered.len()}X\n\n")
+                    text.push("\n\n${placeholder}${rendered.len()}X\n\n")
                     rendered.push(html)
                     rest = after
                 }
@@ -4125,7 +4656,7 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
         match mdx_component(tag, inner, components) {
             .Some(html) => {
                 text.push(rest[0..open])
-                text.push("\n\nASTROBLOODMDXCOMPONENT${rendered.len()}X\n\n")
+                text.push("\n\n${placeholder}${rendered.len()}X\n\n")
                 rendered.push(html)
                 rest = after[close_at + close_tag.len()..after.len()].clone()
             }
@@ -4138,7 +4669,7 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
     let html: str = markdown_to_html(text)
     let i: u64 = 0
     while i < rendered.len() {
-        html = std.text.replace(html, "<p>ASTROBLOODMDXCOMPONENT${i}X</p>", rendered[i])
+        html = std.text.replace(html, "<p>${placeholder}${i}X</p>", rendered[i])
         i += 1
     }
     html
@@ -4225,16 +4756,29 @@ priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 pub fn rfc822_date(ymd: str) -> str {
+    // Strict YYYY-MM-DD with ASCII digits only: slicing a
+    // 10-byte multi-byte string at fixed offsets panics, and a
+    // parse fallback would silently invent a date.
     if ymd.len() != 10 { return "" }
-    let y: i64 = (std.num.parse_u64(ymd[0..4].clone()) ?? 1970).to_i64()
-    let m: i64 = (std.num.parse_u64(ymd[5..7].clone()) ?? 1).to_i64()
-    let d: i64 = (std.num.parse_u64(ymd[8..10].clone()) ?? 1).to_i64()
+    if ymd.byte(4) != 45 || ymd.byte(7) != 45 { return "" }
+    let i: u64 = 0
+    while i < 10 {
+        if i != 4 && i != 7 {
+            let b: u8 = ymd.byte(i)
+            if b < 48 || b > 57 { return "" }
+        }
+        i += 1
+    }
+    let y: i64 = (std.num.parse_u64(ymd[0..4].clone()) ?? 0).to_i64()
+    let m: i64 = (std.num.parse_u64(ymd[5..7].clone()) ?? 0).to_i64()
+    let d: i64 = (std.num.parse_u64(ymd[8..10].clone()) ?? 0).to_i64()
+    if m < 1 || m > 12 || d < 1 || d > 31 { return "" }
     let days: i64 = days_from_civil(y, m, d)
     let dow: i64 = ((days % 7) + 11) % 7
     let dow_names: Vec<str> = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
     let mon_names: Vec<str> = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
-    let mon: str = if m >= 1 && m <= 12 { mon_names[(m - 1).to_u64()].clone() } else { "Jan" }
+    let mon: str = mon_names[(m - 1).to_u64()].clone()
     "${dow_names[dow.to_u64()]} ${d} ${mon} ${y} 00:00:00 GMT"
 }
 
@@ -4323,7 +4867,8 @@ priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Imag
         if pair.0 == "fmt" { fmt = pair.1.clone() }
         if pair.0 == "q" { quality = std.num.parse_u64(pair.1) ?? 82 }
     }
-    if !src.starts_with("/") || src.contains("..") || width == 0 {
+    if !image_src_is_local(src) || width == 0
+        || (fmt != "png" && fmt != "jpg" && fmt != "jpeg" && fmt != "bmp") {
         return Response { status: 400, content_type: "text/plain", body: "bad image request" }
     }
     let bytes = try { std.sys.Fs.read("${app.static_dir}${src}")? } catch { _ => [] }

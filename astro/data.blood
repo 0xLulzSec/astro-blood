@@ -122,22 +122,74 @@ pub fn Table.timestamps(mut t: Table) {
     t.columns.push(Column { name: "updated_at", kind: "text", default_sql: "''" })
 }
 
+
+// Identifier allowlist + quoting: [A-Za-z_][A-Za-z0-9_]* plus
+// non-ASCII letters (unicode column names stay legal), max 128
+// bytes. Anything else (quotes, spaces, semicolons, dots,
+// controls) collapses to a sentinel identifier that fails at
+// the database instead of breaking out of the statement.
+priv fn sql_ident(name: str) -> str {
+    if name.is_empty() || name.len() > 128 {
+        return "\"__astro_invalid_identifier__\""
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let alpha: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 95 || b >= 128
+        let digit: bool = b >= 48 && b <= 57
+        if !alpha && !(digit && i > 0) {
+            return "\"__astro_invalid_identifier__\""
+        }
+        i += 1
+    }
+    "\"${name}\""
+}
+
+priv fn sql_kind(kind: str) -> str {
+    match kind {
+        "text" | "integer" | "real" | "boolean" | "blob" | "numeric" => kind.clone(),
+        _ => "text",
+    }
+}
+
+priv fn sql_default(default_sql: str) -> str {
+    match default_sql {
+        "" | "false" | "true" | "0" | "1" | "''" => default_sql.clone(),
+        _ => "",
+    }
+}
+
+// Comparison operator allowlist; anything else is not an operator
+// this builder will emit (the clause becomes 1 = 0, no param).
+priv fn sql_operator(op: str) -> str {
+    match op.trim().lower() {
+        "=" | "!=" | "<>" | "<" | "<=" | ">" | ">=" | "like"
+        | "not like" | "is" | "is not" => op.trim().lower(),
+        _ => "",
+    }
+}
+
 pub fn create_table_sql(t: Table) -> str {
     let parts: Vec<str> = []
     for col in t.columns {
-        let def: str = "${col.name} ${col.kind}"
+        let def: str = "${sql_ident(col.name)} ${sql_kind(col.kind)}"
         if col.primary { def.push(" primary key") }
         if col.unique { def.push(" unique") }
         if !col.nullable && !col.primary { def.push(" not null") }
-        if !col.default_sql.is_empty() { def.push(" default ${col.default_sql}") }
+        let default_value: str = sql_default(col.default_sql)
+        if !default_value.is_empty() { def.push(" default ${default_value}") }
         parts.push(def)
     }
-    "create table if not exists ${t.name} (${std.text.join(parts, ", ")})"
+    if parts.is_empty() { parts.push("\"__astro_invalid_identifier__\" text") }
+    "create table if not exists ${sql_ident(t.name)} (${std.text.join(parts, ", ")})"
 }
 
 // ------------------------------------------------------------------
 // Query builder: bound parameters everywhere, never interpolation
-// of values. Identifiers (table/column/op) come from code, not input.
+// of values. Identifiers (table/column/order_by) are allowlist-
+// validated and quoted, operators are allowlisted, so even
+// input-derived identifiers cannot break out of the statement.
 // ------------------------------------------------------------------
 
 pub struct Query {
@@ -180,17 +232,24 @@ pub fn Query.offset(mut q: Query, n: u64) {
 }
 
 pub fn Query.to_sql(q: Query) -> (str, Vec<DbValue>) {
-    let sql: str = "select * from ${q.table}"
+    let sql: str = "select * from ${sql_ident(q.table)}"
     let params: Vec<DbValue> = []
     let first: bool = true
     for w in q.wheres {
         sql.push(if first { " where " } else { " and " })
         first = false
-        sql.push("${w.0} ${w.1} ?")
-        params.push(w.2.clone())
+        let op: str = sql_operator(w.1)
+        if op.is_empty() {
+            // Invalid operator: fail closed, bind nothing.
+            sql.push("1 = 0")
+        } else {
+            sql.push("${sql_ident(w.0)} ${op} ?")
+            params.push(w.2.clone())
+        }
     }
-    if !q.order_by.is_empty() {
-        sql.push(" order by ${q.order_by}")
+    if !q.order_by.is_empty()
+        && sql_ident(q.order_by) != "\"__astro_invalid_identifier__\"" {
+        sql.push(" order by ${sql_ident(q.order_by)}")
         if q.order_desc { sql.push(" desc") }
     }
     if q.limit > 0 {
@@ -209,11 +268,14 @@ pub fn insert_sql(table: str, fields: Vec<(str, DbValue)>) -> (str, Vec<DbValue>
     let marks: Vec<str> = []
     let params: Vec<DbValue> = []
     for pair in fields {
-        cols.push(pair.0.clone())
+        cols.push(sql_ident(pair.0))
         marks.push("?")
         params.push(pair.1.clone())
     }
-    ("insert into ${table} (${std.text.join(cols, ", ")}) values (${std.text.join(marks, ", ")})",
+    if cols.is_empty() {
+        return ("insert into \"__astro_invalid_identifier__\" default values", move params)
+    }
+    ("insert into ${sql_ident(table)} (${std.text.join(cols, ", ")}) values (${std.text.join(marks, ", ")})",
         move params)
 }
 
