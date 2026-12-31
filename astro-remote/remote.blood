@@ -18,6 +18,14 @@ namespace astro_remote
 // https:// needs the TLS layers provided at the root:
 //   provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live }
 // plus a direct tls.awslc dep (caps [.Fs, .Random], allow_ffi).
+// SSRF guard: http_get/https_get/load_remote_collection refuse
+// non-global IPs (loopback/private/link-local/metadata/CGNAT/...),
+// localhost/metadata names and ambiguous IP encodings (hex/octal/
+// integer/short forms), after DNS resolution, connecting to the
+// exact checked IP. The *_allow_private variants and
+// load_local_json_collection are the explicit opt-ins for local
+// development; load_remote_collection's local-file branch only
+// accepts a relative .json path without ".." components.
 // If HTTPS_PROXY/https_proxy is set (http://[user:pass@]host:port),
 // https_get tunnels through it with HTTP CONNECT (Proxy-Authorization
 // Basic when userinfo is present) and runs TLS over the same socket;
@@ -41,6 +49,27 @@ priv fn json_skip_ws(text: str, start: u64) -> u64 {
 }
 
 // Parse a JSON string at i (text[i] == '"'). Returns (value, next_i).
+priv fn hex_digit(b: u8) -> Option<u64> {
+    if b >= 48 && b <= 57 { return .Some((b - 48).to_u64()) }
+    if b >= 97 && b <= 102 { return .Some((b - 87).to_u64()) }
+    if b >= 65 && b <= 70 { return .Some((b - 55).to_u64()) }
+    .None
+}
+
+// Strict hex parse: None on empty/non-hex/overflow (never wraps).
+priv fn parse_hex_strict(hex: str) -> Option<u64> {
+    if hex.is_empty() { return .None }
+    let out: u64 = 0
+    let i: u64 = 0
+    while i < hex.len() {
+        let digit: u64 = match hex_digit(hex.byte(i)) { .Some(d) => d, .None => return .None }
+        if out > (18446744073709551615 - digit) / 16 { return .None }
+        out = out * 16 + digit
+        i += 1
+    }
+    .Some(out)
+}
+
 priv fn json_string_at(text: str, start: u64) -> (str, u64) {
     let out: str = ""
     let i: u64 = start + 1
@@ -52,40 +81,56 @@ priv fn json_string_at(text: str, start: u64) -> (str, u64) {
             if n == 110 { out.push_byte(10); i += 2; continue }
             if n == 116 { out.push_byte(9); i += 2; continue }
             if n == 114 { out.push_byte(13); i += 2; continue }
-            if n == 117 && i + 5 < text.len() {
-                // \uXXXX: keep ASCII, replace the rest (honest subset)
-                let hex: str = text[i + 2..i + 6].clone()
-                let code: u64 = parse_hex(hex)
-                if code > 0 && code < 128 { out.push_byte(code.to_u8()) } else { out.push("?") }
-                i += 6
+            if n == 98 { out.push_byte(8); i += 2; continue }
+            if n == 102 { out.push_byte(12); i += 2; continue }
+            if n == 34 || n == 92 || n == 47 { out.push_byte(n); i += 2; continue }
+            if n == 117 {
+                // \uXXXX: validate 4 hex *bytes* (no slicing: the
+                // next chars may be multi-byte). Keep ASCII, replace
+                // the rest (honest subset). Invalid hex: emit "?"
+                // and reparse from after \u, boundary-safe.
+                let code: u64 = 0
+                let valid: bool = i + 5 < text.len()
+                if valid {
+                    let k: u64 = 0
+                    while k < 4 {
+                        match hex_digit(text.byte(i + 2 + k)) {
+                            .Some(d) => code = code * 16 + d,
+                            .None => valid = false,
+                        }
+                        k += 1
+                    }
+                }
+                if valid {
+                    if code > 0 && code < 128 { out.push_byte(code.to_u8()) } else { out.push("?") }
+                    i += 6
+                } else {
+                    out.push("?")
+                    i += 2
+                }
                 continue
             }
-            out.push_byte(n)
-            i += 2
+            // Unknown escape: never push a lone lead byte of a
+            // multi-byte char; skip the whole char.
+            out.push("?")
+            let clen: u64 = astro.md_char_len(n)
+            let end: u64 = if i + 1 + clen <= text.len() && text.is_char_boundary(i + 1 + clen) { i + 1 + clen } else { i + 2 }
+            i = end
             continue
         }
-        // copy one UTF-8 char
+        // copy one UTF-8 char, boundary-checked
         let clen: u64 = astro.md_char_len(b)
-        let end: u64 = if i + clen <= text.len() { i + clen } else { text.len() }
+        let end: u64 = i + clen
+        if end > text.len() || !text.is_char_boundary(end) {
+            out.push("?")
+            i += 1
+            while i < text.len() && !text.is_char_boundary(i) { i += 1 }
+            continue
+        }
         out.push(text[i..end].clone())
         i = end
     }
     (out, i)
-}
-
-priv fn parse_hex(hex: str) -> u64 {
-    let out: u64 = 0
-    let i: u64 = 0
-    while i < hex.len() {
-        let b: u8 = hex.byte(i)
-        let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
-            else if b >= 97 && b <= 102 { (b - 87).to_u64() }
-            else if b >= 65 && b <= 70 { (b - 55).to_u64() }
-            else { return 0 }
-        out = out * 16 + digit
-        i += 1
-    }
-    out
 }
 
 // Skip any JSON value at i. Returns index just past it.
@@ -103,6 +148,7 @@ priv fn json_skip_value(text: str, start: u64) -> u64 {
             if c == 34 { j = json_string_at(text, j).1; continue }
             if c == b { depth += 1 }
             if c == close {
+                if depth == 0 { return j }
                 depth -= 1
                 if depth == 0 { return j + 1 }
             }
@@ -148,9 +194,34 @@ priv fn json_object_fields(text: str, start: u64) -> (Vec<(str, str)>, u64) {
         if i < text.len() && text.byte(i) == 58 { i += 1 }
         let value_parsed = json_scalar(text, i)
         fields.push((key, value_parsed.0))
+        if value_parsed.1 <= i { break }
         i = value_parsed.1
     }
     (move fields, i)
+}
+
+// Remote slugs are untrusted: they become route segments and file
+// paths downstream. Keep only [A-Za-z0-9_-], collapse other runs to
+// a single '-', trim '-'/'_' at the edges. "../../etc/passwd" ->
+// "etc-passwd"; ".." / emoji-only -> "" (caller falls back).
+priv fn sanitize_slug(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < raw.len() {
+        let b: u8 = raw.byte(i)
+        let ok: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+        if ok {
+            out.push_byte(b)
+        } else if !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+        i += 1
+    }
+    let start: u64 = 0
+    while start < out.len() && (out.byte(start) == 45 || out.byte(start) == 95) { start += 1 }
+    let end: u64 = out.len()
+    while end > start && (out.byte(end - 1) == 45 || out.byte(end - 1) == 95) { end -= 1 }
+    out[start..end].clone()
 }
 
 priv fn entry_from_fields(fields: Vec<(str, str)>, index: u64) -> astro.Entry {
@@ -160,6 +231,7 @@ priv fn entry_from_fields(fields: Vec<(str, str)>, index: u64) -> astro.Entry {
         if pair.0 == "slug" || (pair.0 == "id" && slug.is_empty()) { slug = pair.1.clone() }
         if pair.0 == "body" || pair.0 == "content" { body = pair.1.clone() }
     }
+    slug = sanitize_slug(slug)
     if slug.is_empty() { slug = "remote-${index + 1}" }
     astro.Entry { slug, fields: fields.clone(), body_md: body, kind: "remote" }
 }
@@ -192,7 +264,9 @@ pub fn parse_json_collection(text: str) -> Vec<astro.Entry> {
             entries.push(entry_from_fields(parsed.0, entries.len()))
             i = parsed.1
         } else {
-            i = json_skip_value(text, i)
+            let next: u64 = json_skip_value(text, i)
+            if next <= i { break }
+            i = next
         }
     }
     move entries
@@ -223,16 +297,104 @@ priv fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(text)
 }
 
+// Canonical dotted-quad only: digits, no leading zeros (octal
+// ambiguity), each octet <= 255.
 priv fn parse_ipv4(host: str) -> Option<u32> {
     let parts: Vec<str> = host.split(".")
     if parts.len() != 4 { return .None }
     let addr: u32 = 0
     for part in parts {
-        let n: u64 = std.num.parse_u64(part) ?? 999
+        if part.is_empty() || part.len() > 3 { return .None }
+        if part.len() > 1 && part.starts_with("0") { return .None }
+        let n: u64 = 0
+        let i: u64 = 0
+        while i < part.len() {
+            let b: u8 = part.byte(i)
+            if b < 48 || b > 57 { return .None }
+            n = n * 10 + (b - 48).to_u64()
+            i += 1
+        }
         if n > 255 { return .None }
         addr = addr * 256 + n.to_u32()
     }
     .Some(addr)
+}
+
+// Globally routable unicast only. Blocks 0/8, 10/8, 100.64/10,
+// 127/8, 169.254/16 (incl. cloud metadata), 172.16/12, 192.0.0/24,
+// 192.0.2/24, 192.88.99/24, 192.168/16, 198.18/15, 198.51.100/24,
+// 203.0.113/24, 224/4 multicast and 240/4 reserved/broadcast.
+priv fn is_global_ipv4(ip: u32) -> bool {
+    let a: u32 = ip / 16777216
+    let b: u32 = (ip / 65536) % 256
+    let c: u32 = (ip / 256) % 256
+    if a == 0 || a == 10 || a == 127 { return false }
+    if a == 100 && b >= 64 && b <= 127 { return false }
+    if a == 169 && b == 254 { return false }
+    if a == 172 && b >= 16 && b <= 31 { return false }
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false }
+    if a == 192 && b == 88 && c == 99 { return false }
+    if a == 192 && b == 168 { return false }
+    if a == 198 && (b == 18 || b == 19) { return false }
+    if a == 198 && b == 51 && c == 100 { return false }
+    if a == 203 && b == 0 && c == 113 { return false }
+    if a >= 224 { return false }
+    true
+}
+
+priv fn host_is_blocked_name(host: str) -> bool {
+    let h: str = host.lower()
+    let name: str = if h.ends_with(".") { h[0..h.len() - 1].clone() } else { h }
+    name == "localhost" || name.ends_with(".localhost")
+        || name == "metadata.google.internal" || name == "metadata"
+}
+
+// Hostname / canonical IPv4 literal only: [A-Za-z0-9._-], labels
+// non-empty, no leading/trailing '-' or '.', single trailing dot
+// allowed. Ambiguous IP encodings (single integer, 0x-hex, octal
+// leading zeros, short forms like 127.1) are rejected outright so
+// no downstream parser can reinterpret them as a private address.
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let name: str = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host.clone() }
+    if name.is_empty() || name.starts_with(".") || name.starts_with("-") || name.ends_with("-") { return false }
+    let labels: Vec<str> = name.split(".")
+    let all_numeric: bool = true
+    for label in labels {
+        if label.is_empty() || label.len() > 63 { return false }
+        if label.starts_with("-") || label.ends_with("-") { return false }
+        let lower: str = label.lower()
+        if lower.starts_with("0x") { return false }
+        let numeric: bool = true
+        let i: u64 = 0
+        while i < label.len() {
+            let b: u8 = label.byte(i)
+            let ok: bool = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+            if !ok { return false }
+            if b < 48 || b > 57 { numeric = false }
+            i += 1
+        }
+        if !numeric { all_numeric = false }
+    }
+    if all_numeric {
+        match parse_ipv4(name) { .Some(_) => return true, .None => return false }
+    }
+    true
+}
+
+priv fn parse_port(text: str) -> Option<u64> {
+    if text.is_empty() || text.len() > 5 { return .None }
+    if text.len() > 1 && text.starts_with("0") { return .None }
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b < 48 || b > 57 { return .None }
+        n = n * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    if n == 0 || n > 65535 { return .None }
+    .Some(n)
 }
 
 priv struct ParsedUrl {
@@ -243,7 +405,17 @@ priv struct ParsedUrl {
     pub path: str = "/",
 }
 
+// Strict URL parse: no controls/space/backslash/fragment anywhere
+// (CRLF request smuggling), no userinfo, no IPv6 literals (the
+// socket layer is IPv4; fail closed instead of misparsing), port
+// must be canonical 1..=65535.
 priv fn parse_url(url: str) -> Option<ParsedUrl> {
+    let i: u64 = 0
+    while i < url.len() {
+        let b: u8 = url.byte(i)
+        if b <= 32 || b == 127 || b == 92 || b == 35 { return .None }
+        i += 1
+    }
     let scheme: str = ""
     let rest: str = ""
     let default_port: u64 = 80
@@ -257,26 +429,43 @@ priv fn parse_url(url: str) -> Option<ParsedUrl> {
     let slash: u64 = try { rest.find("/")? } catch { _ => rest.len() }
     let authority: str = rest[0..slash].clone()
     let path: str = if slash < rest.len() { rest[slash..rest.len()].clone() } else { "/" }
+    if authority.is_empty() || authority.contains("@") || authority.contains("[") || authority.contains("]") { return .None }
     let host: str = authority.clone()
     let port: u64 = default_port
     let colon: u64 = try { authority.find(":")? } catch { _ => authority.len() }
     if colon < authority.len() {
         host = authority[0..colon].clone()
-        port = std.num.parse_u64(authority[colon + 1..authority.len()].clone()) ?? default_port
+        port = match parse_port(authority[colon + 1..authority.len()].clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
     }
-    if host.is_empty() { return .None }
-    .Some(ParsedUrl { scheme, host, authority, port, path })
+    if !valid_host(host) { return .None }
+    let clean_host: str = if host.ends_with(".") { host[0..host.len() - 1].clone() } else { host }
+    let clean_authority: str = if colon < authority.len() { "${clean_host}:${port}" } else { clean_host.clone() }
+    .Some(ParsedUrl { scheme, host: clean_host, authority: clean_authority, port, path })
 }
 
-priv fn resolve_ipv4(host: str) -> Option<u32> needs { std.sys.Dns } {
+// Resolve and return the exact IP to connect to. Unless
+// allow_private (explicit local-dev opt-in, or the user-configured
+// proxy itself), the address must be globally routable; a DNS name
+// resolving only to non-global addresses is refused. Connecting to
+// the checked IP (not re-resolving) closes the rebinding window.
+priv fn resolve_ipv4(host: str, allow_private: bool) -> Option<u32> needs { std.sys.Dns } {
+    if !allow_private && host_is_blocked_name(host) { return .None }
     match parse_ipv4(host) {
-        .Some(ip) => return .Some(ip),
+        .Some(ip) => {
+            if allow_private || is_global_ipv4(ip) { return .Some(ip) }
+            return .None
+        }
         .None => (),
     }
     let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => return .None }
     for addr in addrs {
         match parse_ipv4(addr) {
-            .Some(ip) => return .Some(ip),
+            .Some(ip) => {
+                if allow_private || is_global_ipv4(ip) { return .Some(ip) }
+            }
             .None => (),
         }
     }
@@ -287,34 +476,67 @@ priv fn http_request_text(parsed: ParsedUrl) -> str {
     "GET ${parsed.path} HTTP/1.1\r\nhost: ${parsed.authority}\r\naccept: application/json\r\nuser-agent: astro-blood\r\nconnection: close\r\n\r\n"
 }
 
+priv fn status_is_200(head: str) -> bool {
+    let nl: u64 = try { head.find("\r\n")? } catch { _ => head.len() }
+    let line: str = head[0..nl].clone()
+    if line == "HTTP/1.1 200" || line == "HTTP/1.0 200" { return true }
+    line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.0 200 ")
+}
+
+priv fn head_is_chunked(head: str) -> bool {
+    for line in head.split("\r\n") {
+        let colon: u64 = try { line.find(":")? } catch { _ => line.len() }
+        if colon < line.len() && line[0..colon].clone().trim().lower() == "transfer-encoding" {
+            for token in line[colon + 1..line.len()].clone().split(",") {
+                if token.trim().lower() == "chunked" { return true }
+            }
+        }
+    }
+    false
+}
+
 priv fn http_response_body(raw: str) -> Option<str> {
     let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
     let head: str = raw[0..head_end].clone()
-    if !head.contains(" 200") { return .None }
+    if !status_is_200(head) { return .None }
     let body: str = raw[head_end + 4..raw.len()].clone()
-    if head.lower().contains("chunked") { return .Some(dechunk(body)) }
+    if head_is_chunked(head) { return dechunk(body) }
     .Some(body)
 }
 
-// Minimal HTTP/1.1 GET over a plain socket. http:// only.
+// Minimal HTTP/1.1 GET over a plain socket. http:// only, global
+// IPs only (see SSRF guard in the header).
 pub fn http_get(url: str) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    http_get_impl(url, false)
+}
+
+// Explicit opt-in for local development servers (loopback/private).
+pub fn http_get_allow_private(url: str) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    http_get_impl(url, true)
+}
+
+priv fn http_get_impl(url: str, allow_private: bool) -> Option<str> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
     let parsed: ParsedUrl = match parse_url(url) {
         .Some(p) => p,
         .None => return .None,
     }
     if parsed.scheme != "http" { return .None }
-    let ip: u32 = match resolve_ipv4(parsed.host) { .Some(v) => v, .None => return .None }
+    let ip: u32 = match resolve_ipv4(parsed.host, allow_private) { .Some(v) => v, .None => return .None }
     let fd = try { std.os.tcp_connect(ip, parsed.port.to_u16(), .None)? } catch { _ => return .None }
     let sent: bool = try { std.os.write_all(fd, std.bytes.of_str(http_request_text(parsed)))?; true } catch { _ => false }
     if !sent { std.os.close_quiet(move fd); return .None }
-    let raw: str = ""
-    while raw.len() < 4194304 {
+    // Accumulate bytes and decode once: a multi-byte char split
+    // across recv chunks must not be silently dropped, and invalid
+    // UTF-8 fails closed instead of becoming "".
+    let raw_bytes = std.bytes.Bytes.new()
+    while raw_bytes.len() < 4194304 {
         let chunk = std.bytes.Bytes.with_capacity(16384)
         let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
         if n == 0 { break }
-        raw.push(chunk.to_str() ?? "")
+        raw_bytes.push_bytes(chunk.view_of())
     }
     std.os.close_quiet(move fd)
+    let raw: str = try { str.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes))? } catch { _ => return .None }
     http_response_body(raw)
 }
 
@@ -326,22 +548,37 @@ priv struct ProxyConfig {
     pub auth_b64: str = "",
 }
 
+// Percent-decode into bytes, then UTF-8-decode once. Only %XX with
+// two real hex digits decodes, and never to a control byte (no
+// smuggled CRLF/NUL); multi-byte chars pass through whole. Invalid
+// resulting UTF-8 returns the input unchanged (wrong credentials,
+// never a smuggled request).
 priv fn percent_decode(text: str) -> str {
-    let out: str = ""
+    let out = std.bytes.Bytes.new()
     let i: u64 = 0
     while i < text.len() {
         if text.byte(i) == 37 && i + 2 < text.len() {
-            let code: u64 = parse_hex(text[i + 1..i + 3].clone())
-            if code > 0 && code < 128 {
-                out.push_byte(code.to_u8())
-                i += 3
-                continue
+            let hi = hex_digit(text.byte(i + 1))
+            let lo = hex_digit(text.byte(i + 2))
+            match hi {
+                .Some(h) => match lo {
+                    .Some(l) => {
+                        let code: u64 = h * 16 + l
+                        if code >= 32 && code != 127 {
+                            out.push_byte(code.to_u8())
+                            i += 3
+                            continue
+                        }
+                    }
+                    .None => (),
+                }
+                .None => (),
             }
         }
         out.push_byte(text.byte(i))
         i += 1
     }
-    out
+    try { str.from_utf8(std.bytes.Bytes.into_vec(move out))? } catch { _ => text.clone() }
 }
 
 // Parse an HTTPS_PROXY value: http://[user:pass@]host[:port][/...]
@@ -350,6 +587,12 @@ priv fn percent_decode(text: str) -> str {
 // IPv4) and parse as None.
 priv fn parse_proxy(raw: str) -> Option<ProxyConfig> {
     let rest: str = raw.trim().clone()
+    let ci: u64 = 0
+    while ci < rest.len() {
+        let cb: u8 = rest.byte(ci)
+        if cb <= 32 || cb == 127 || cb == 92 { return .None }
+        ci += 1
+    }
     if rest.starts_with("http://") {
         rest = rest[7..rest.len()].clone()
     } else if rest.contains("://") {
@@ -378,9 +621,12 @@ priv fn parse_proxy(raw: str) -> Option<ProxyConfig> {
     let colon: u64 = try { rest.find(":")? } catch { _ => rest.len() }
     if colon < rest.len() {
         host = rest[0..colon].clone()
-        port = std.num.parse_u64(rest[colon + 1..rest.len()].clone()) ?? 0
+        port = match parse_port(rest[colon + 1..rest.len()].clone()) {
+            .Some(p) => p,
+            .None => return .None,
+        }
     }
-    if host.is_empty() || port == 0 || port > 65535 { return .None }
+    if !valid_host(host) { return .None }
     .Some(ProxyConfig { host, port, auth_b64 })
 }
 
@@ -407,7 +653,7 @@ priv fn no_proxy_match(host: str) -> bool needs { std.sys.Env } {
 // would be lost before TLS starts, so they fail the tunnel instead.
 priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64)
     -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
-    let ip: u32 = match resolve_ipv4(proxy.host) { .Some(v) => v, .None => return .None }
+    let ip: u32 = match resolve_ipv4(proxy.host, true) { .Some(v) => v, .None => return .None }
     let fd = try { std.os.tcp_connect(ip, proxy.port.to_u16(), .None)? } catch { _ => return .None }
     let authority: str = "${target_host}:${target_port}"
     let request: str = "CONNECT ${authority} HTTP/1.1\r\nhost: ${authority}\r\nproxy-connection: keep-alive\r\n"
@@ -417,17 +663,25 @@ priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64)
     request.push("\r\n")
     let sent: bool = try { std.os.write_all(fd, std.bytes.of_str(request))?; true } catch { _ => false }
     if !sent { std.os.close_quiet(move fd); return .None }
-    let raw: str = ""
-    while raw.len() < 16384 {
-        if raw.contains("\r\n\r\n") { break }
+    let raw_bytes = std.bytes.Bytes.new()
+    while raw_bytes.len() < 16384 {
+        let view = raw_bytes.view_of()
+        let found_head: bool = false
+        let vi: u64 = 0
+        while vi + 3 < view.len() {
+            if view[vi] == 13 && view[vi + 1] == 10 && view[vi + 2] == 13 && view[vi + 3] == 10 { found_head = true; break }
+            vi += 1
+        }
+        if found_head { break }
         let chunk = std.bytes.Bytes.with_capacity(4096)
         let n: u64 = try { std.sys.Net.recv(fd, mut chunk)? } catch { _ => 0 }
         if n == 0 { break }
-        raw.push(chunk.to_str() ?? "")
+        raw_bytes.push_bytes(chunk.view_of())
     }
+    let raw: str = try { str.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes))? } catch { _ => "" }
     let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => raw.len() }
     let head: str = raw[0..head_end].clone()
-    let status_ok: bool = head.starts_with("HTTP/1.1 200") || head.starts_with("HTTP/1.0 200")
+    let status_ok: bool = status_is_200(head)
     if !status_ok || head_end + 4 != raw.len() {
         std.os.close_quiet(move fd)
         return .None
@@ -435,15 +689,19 @@ priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64)
     .Some(move fd)
 }
 
-priv fn tls_seed32(seed: str) -> [u8; 32] {
-    let digest: Vec<u8> = []
-    for b in std.hash.blake3(std.bytes.of_str(seed)) { digest.push(b) }
-    [
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14], digest[15],
-        digest[16], digest[17], digest[18], digest[19], digest[20], digest[21], digest[22], digest[23],
-        digest[24], digest[25], digest[26], digest[27], digest[28], digest[29], digest[30], digest[31],
-    ]
+// TLS 1.3 seed: 32 bytes from the std.sys.Random CSPRNG. None on
+// any failure — callers fail closed; there is deliberately no
+// clock/host-derived fallback (that seed is guessable from the
+// ClientHello random and breaks forward secrecy).
+priv fn tls_random_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => return .None }
+    if bytes.len() != 32 { return .None }
+    .Some([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22], bytes[23],
+        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+    ])
 }
 
 // HTTPS GET: TLS 1.3 client (tls.awslc), system trust roots, SNI and
@@ -452,19 +710,47 @@ priv fn tls_seed32(seed: str) -> [u8; 32] {
 // Honors HTTPS_PROXY/https_proxy (CONNECT tunnel, see parse_proxy)
 // unless the host matches NO_PROXY/no_proxy.
 pub fn https_get(url: str) -> Option<str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
-    https_get_with_ca(url, "")
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    https_get_impl(url, "", false)
+}
+
+// Explicit opt-in for local development servers (loopback/private).
+pub fn https_get_allow_private(url: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    https_get_impl(url, "", true)
 }
 
 // Same as https_get but trusting a PEM CA file instead of the system
-// roots (private CA / local TLS test server). Verification stays on.
+// roots (private CA). Verification stays on. For a local TLS test
+// server use https_get_with_ca_allow_private.
 pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
-    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    https_get_impl(url, ca_pem_path, false)
+}
+
+pub fn https_get_with_ca_allow_private(url: str, ca_pem_path: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    https_get_impl(url, ca_pem_path, true)
+}
+
+priv fn https_get_impl(url: str, ca_pem_path: str, allow_private: bool) -> Option<str>
+    needs { std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
     let parsed: ParsedUrl = match parse_url(url) {
         .Some(p) => p,
         .None => return .None,
     }
     if parsed.scheme != "https" { return .None }
+    // Fail closed before any network I/O if the CSPRNG is down.
+    let seed: [u8; 32] = match tls_random_seed() { .Some(v) => v, .None => return .None }
+    // A literal/name-blocked target stays blocked through a proxy
+    // too (the proxy would resolve it inside its own network).
+    if !allow_private {
+        if host_is_blocked_name(parsed.host) { return .None }
+        match parse_ipv4(parsed.host) {
+            .Some(ip) => if !is_global_ipv4(ip) { return .None },
+            .None => (),
+        }
+    }
     let proxy_raw: str = std.sys.Env.var("HTTPS_PROXY") ?? std.sys.Env.var("https_proxy") ?? ""
     let fd = if !proxy_raw.trim().is_empty() && !no_proxy_match(parsed.host) {
         let proxy: ProxyConfig = match parse_proxy(proxy_raw) {
@@ -476,7 +762,7 @@ pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
             .None => return .None,
         }
     } else {
-        let ip: u32 = match resolve_ipv4(parsed.host) { .Some(v) => v, .None => return .None }
+        let ip: u32 = match resolve_ipv4(parsed.host, allow_private) { .Some(v) => v, .None => return .None }
         match try std.os.tcp_connect(ip, parsed.port.to_u16(), .None) {
             .Ok(direct) => direct,
             .Err(_) => return .None,
@@ -505,8 +791,7 @@ pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
     if !nb { std.os.close_quiet(move fd); return .None }
     let cfg = tls.ClientConfig { server_name, roots, alpn: [] }
     let now = std.time.Timestamp { ns: std.sys.Clock.wall().ns }
-    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd,
-        tls_seed32("astro-https:${parsed.host}:${now.ns}"), now) {
+    let hs = match try tls.io.Handshake.client_manual(move cfg, move fd, seed, now) {
         .Ok(h) => h,
         .Err(_) => return .None,
     }
@@ -524,18 +809,27 @@ pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
             }
         }
     }
-    // write request
+    // write request: .Moved{n} may consume only part of the
+    // buffer — keep writing the remainder until all bytes moved.
     let request: Vec<u8> = std.bytes.of_str(http_request_text(parsed))
     let stream2: tls.io.Stream = {
         let budget: u64 = 10000
-        loop (cur: tls.io.Stream = stream, left: u64 = budget) {
-            let (next, flow) = cur.write(request)
+        loop (cur: tls.io.Stream = stream, left: u64 = budget, sent: u64 = 0) {
+            if sent >= request.len() { break cur }
+            let (next, flow) = cur.write(request.slice(sent, request.len()))
             match flow {
-                .Moved { .. } => break next,
+                .Moved { n } => {
+                    if n == 0 {
+                        if left == 0 { next.close(); return .None }
+                        std.sys.Clock.sleep(std.time.millis(1))
+                        continue(next, left - 1, sent)
+                    }
+                    continue(next, budget, sent + n)
+                }
                 .Blocked => {
                     if left == 0 { next.close(); return .None }
                     std.sys.Clock.sleep(std.time.millis(1))
-                    continue(next, left - 1)
+                    continue(next, left - 1, sent)
                 }
                 .Ended => { next.close(); return .None }
                 .Failed { .. } => { next.close(); return .None }
@@ -543,15 +837,15 @@ pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
         }
     }
     // read until close / cap
-    let raw: str = ""
+    let raw_bytes = std.bytes.Bytes.new()
     let budget: u64 = 30000
     loop (cur: tls.io.Stream = stream2, left: u64 = budget) {
-        if raw.len() >= 4194304 { cur.close(); break }
+        if raw_bytes.len() >= 4194304 { cur.close(); break }
         let plain = std.bytes.Bytes.with_capacity(16384)
         let (next, flow) = cur.read(mut plain)
         match flow {
             .Moved { .. } => {
-                raw.push(plain.to_str() ?? "")
+                raw_bytes.push_bytes(plain.view_of())
                 continue(next, budget)
             }
             .Blocked => {
@@ -563,33 +857,86 @@ pub fn https_get_with_ca(url: str, ca_pem_path: str) -> Option<str>
             .Failed { .. } => { next.close(); break }
         }
     }
+    let raw: str = try { str.from_utf8(std.bytes.Bytes.into_vec(move raw_bytes))? } catch { _ => return .None }
     http_response_body(raw)
 }
 
-priv fn dechunk(body: str) -> str {
+// Strict chunked decoding: hex size (extensions after ';' allowed,
+// overflow rejected), size must fit the remaining body, chunk data
+// must end on UTF-8 boundaries and be followed by CRLF. Any
+// violation returns None (fail closed, no partial body).
+priv fn dechunk(body: str) -> Option<str> {
     let out: str = ""
     let rest: str = body.clone()
     while !rest.is_empty() {
-        let nl: u64 = try { rest.find("\r\n")? } catch { _ => rest.len() }
-        if nl >= rest.len() { break }
-        let size: u64 = parse_hex(rest[0..nl].trim().clone())
-        if size == 0 { break }
+        let nl: u64 = try { rest.find("\r\n")? } catch { _ => return .None }
+        let size_line: str = rest[0..nl].clone()
+        let semi: u64 = try { size_line.find(";")? } catch { _ => size_line.len() }
+        let size: u64 = match parse_hex_strict(size_line[0..semi].trim().clone()) {
+            .Some(v) => v,
+            .None => return .None,
+        }
         let start: u64 = nl + 2
-        let end: u64 = if start + size <= rest.len() { start + size } else { rest.len() }
+        if size == 0 { return .Some(out) }
+        if size > rest.len() || start + size > rest.len() { return .None }
+        let end: u64 = start + size
+        if !rest.is_char_boundary(start) || !rest.is_char_boundary(end) { return .None }
         out.push(rest[start..end].clone())
-        let next: u64 = end + 2
-        if next >= rest.len() { break }
-        rest = rest[next..rest.len()].clone()
+        if end + 2 > rest.len() { return .None }
+        if rest.byte(end) != 13 || rest.byte(end + 1) != 10 { return .None }
+        if end + 2 == rest.len() { return .Some(out) }
+        rest = rest[end + 2..rest.len()].clone()
     }
-    out
+    .Some(out)
+}
+
+// Local-file branch guard for load_remote_collection: relative
+// .json path only, no ".." component, no scheme, no controls, no
+// backslash. Absolute/parent paths need the explicit
+// load_local_json_collection opt-in.
+priv fn local_json_path_ok(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("://") { return false }
+    if !path.lower().ends_with(".json") { return false }
+    let i: u64 = 0
+    while i < path.len() {
+        let b: u8 = path.byte(i)
+        if b < 32 || b == 127 || b == 92 { return false }
+        i += 1
+    }
+    for part in path.split("/") {
+        if part == ".." { return false }
+    }
+    true
 }
 
 // Load a remote/file JSON collection with disk cache.
 // Fresh cache (age < ttl_secs) wins; on fetch failure a stale cache
 // is used and reported in errors. now = unix seconds (0 = no TTL
 // check, always refetch file/http but still write cache).
+// http(s) sources are SSRF-guarded (global IPs only); a local
+// source must be a relative .json path without "..".
 pub fn load_remote_collection(source: str, schema: astro.Schema, cache_dir: str, ttl_secs: u64, now: u64)
-    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, tls.Tls } {
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    load_collection_impl(source, schema, cache_dir, ttl_secs, now, false, false)
+}
+
+// Explicit opt-in: allow loopback/private http(s) sources (local
+// development). Local-file restriction still applies.
+pub fn load_remote_collection_allow_private(source: str, schema: astro.Schema, cache_dir: str, ttl_secs: u64, now: u64)
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    load_collection_impl(source, schema, cache_dir, ttl_secs, now, true, false)
+}
+
+// Explicit opt-in: load a local JSON file by any path (absolute or
+// parent-relative). The caller names the file deliberately; this
+// is not reachable through load_remote_collection.
+pub fn load_local_json_collection(path: str, schema: astro.Schema, cache_dir: str, ttl_secs: u64, now: u64)
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
+    load_collection_impl(path, schema, cache_dir, ttl_secs, now, false, true)
+}
+
+priv fn load_collection_impl(source: str, schema: astro.Schema, cache_dir: str, ttl_secs: u64, now: u64, allow_private: bool, explicit_local: bool)
+    -> RemoteResult needs { std.sys.Fs, std.os.Libc, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.TlsRoots, std.sys.Env, std.sys.Random, tls.Tls } {
     let key: str = remote_cache_key(source)
     let cache_file: str = "${cache_dir}/${key}.json"
     let meta_file: str = "${cache_dir}/${key}.meta"
@@ -610,12 +957,16 @@ pub fn load_remote_collection(source: str, schema: astro.Schema, cache_dir: str,
             .None => (),
         }
     }
-    let fetched: Option<str> = if source.starts_with("https://") {
-        https_get(source)
+    let fetched: Option<str> = if explicit_local {
+        if source.contains("://") { .None } else { read_text_file(source) }
+    } else if source.starts_with("https://") {
+        if allow_private { https_get_allow_private(source) } else { https_get(source) }
     } else if source.starts_with("http://") {
-        http_get(source)
-    } else {
+        if allow_private { http_get_allow_private(source) } else { http_get(source) }
+    } else if local_json_path_ok(source) {
         read_text_file(source)
+    } else {
+        .None
     }
     match fetched {
         .Some(text) => {
@@ -634,7 +985,7 @@ pub fn load_remote_collection(source: str, schema: astro.Schema, cache_dir: str,
                     RemoteResult { entries: checked.0, errors, from_cache: true }
                 }
                 .None => RemoteResult { entries: [],
-                    errors: ["cannot load remote collection ${source} (https://, http:// or local JSON file)"],
+                    errors: ["cannot load remote collection ${source} (https://, http:// or relative local .json file)"],
                     from_cache: false },
             }
         }

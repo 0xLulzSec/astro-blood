@@ -141,7 +141,7 @@ priv fn md_safe_url_static(url: str) -> str {
         if b != 9 && b != 10 && b != 13 { bytes.push_byte(b) }
         i += 1
     }
-    let cleaned: str = bytes.to_str() ?? ""
+    let cleaned: str = bytes.to_str() ?? "#"
     while !cleaned.is_empty() && cleaned.byte(0) <= 32 {
         cleaned = cleaned[1..cleaned.len()].clone()
     }
@@ -270,12 +270,13 @@ priv fn md_slug_static(text: str) -> str {
 }
 
 priv fn heading_level(line: str) -> u64 {
+    let bytes: Vec<u8> = std.bytes.of_str(line)
     let level: u64 = 0
-    while level < line.len() && line[level..level + 1] == "#" {
+    while level < bytes.len() && bytes[level] == 35 {
         level += 1
     }
-    if level >= 1 && level <= 6 && level < line.len()
-        && line[level..level + 1] == " " {
+    if level >= 1 && level <= 6 && level < bytes.len()
+        && bytes[level] == 32 {
         level
     } else {
         0
@@ -294,7 +295,8 @@ priv fn list_item(line: str) -> (bool, bool, str) {
         if b < 48 || b > 57 { break }
         i += 1
     }
-    if i > 0 && i + 1 < t.len() && t[i..i + 2] == ". " {
+    if i > 0 && i + 1 < t.len() && std.bytes.of_str(t)[i] == 46
+        && std.bytes.of_str(t)[i + 1] == 32 {
         return (true, true, t[i + 2..t.len()].clone())
     }
     (false, false, "")
@@ -435,9 +437,9 @@ pub fn counter_markup(start: u64) -> str {
 // {{content}} and {{counter}} / {{counter:N}}. Unknown keys are
 // left as-is so a typo is visible in the output, not silent.
 pub fn render_template(tpl: str, vars: Vec<(str, str)>, content: str) -> str {
+    // Vars/counter first, content LAST: placeholders inside the
+    // rendered content must stay literal, never re-interpolated.
     let out: str = tpl.clone()
-    out = std.text.replace(out, "{{content}}", content)
-    out = std.text.replace(out, "{{ content }}", content)
     for pair in vars {
         out = std.text.replace(out, "{{${pair.0}}}", esc_html(pair.1))
         out = std.text.replace(out, "{{ ${pair.0} }}", esc_html(pair.1))
@@ -449,7 +451,31 @@ pub fn render_template(tpl: str, vars: Vec<(str, str)>, content: str) -> str {
         out = std.text.replace(out, "{{counter:${n}}}", counter_markup(n))
         n += 1
     }
+    out = std.text.replace(out, "{{content}}", content)
+    out = std.text.replace(out, "{{ content }}", content)
     out
+}
+
+// Byte offset of "</tag>" (ASCII case-insensitive) at/after from,
+// or hay.len(). Byte scan: never slices mid-UTF-8.
+priv fn find_close_tag(hay: str, tag: str, from: u64) -> u64 {
+    let bytes: Vec<u8> = std.bytes.of_str(hay)
+    let needle: Vec<u8> = std.bytes.of_str("</${tag}>")
+    let i: u64 = from
+    while i + needle.len() <= bytes.len() {
+        let j: u64 = 0
+        let hit: bool = true
+        while j < needle.len() {
+            let a: u8 = bytes[i + j]
+            let b: u8 = needle[j]
+            let la: u8 = if a >= 65 && a <= 90 { a + 32 } else { a }
+            if la != b { hit = false }
+            j += 1
+        }
+        if hit { return i }
+        i += 1
+    }
+    hay.len()
 }
 
 // Whitespace minification for static output: collapse runs,
@@ -464,12 +490,22 @@ pub fn minify_static(html: str) -> str {
         let rest: str = html[i..html.len()].clone()
         let verbatim: str = ""
         for tag in ["pre", "textarea", "script", "style"] {
-            if rest.lower().starts_with("<${tag}") {
+            // Tag-name boundary required: <prefix> is not <pre>.
+            if rest.lower().starts_with("<${tag}")
+                && (rest.len() == tag.len() + 1
+                    || std.bytes.of_str(rest)[tag.len() + 1] == 62
+                    || std.bytes.of_str(rest)[tag.len() + 1] == 32
+                    || std.bytes.of_str(rest)[tag.len() + 1] == 47
+                    || std.bytes.of_str(rest)[tag.len() + 1] == 9
+                    || std.bytes.of_str(rest)[tag.len() + 1] == 10) {
                 verbatim = tag.clone()
             }
         }
         if !verbatim.is_empty() {
-            let close: u64 = find_from(html.lower(), "</${verbatim}>", i)
+            // Search the close tag ASCII-case-insensitively in the
+            // ORIGINAL text: lower() can change byte lengths
+            // (e.g. dotted capital I), corrupting offsets.
+            let close: u64 = find_close_tag(html, verbatim, i)
             let stop: u64 = if close < html.len() {
                 close + verbatim.len() + 3
             } else {
@@ -543,8 +579,9 @@ priv fn ensure_parent_dir(file: str) needs { std.sys.Fs } {
     let slash: u64 = try { file.find("/")? } catch { _ => file.len() }
     let last: u64 = slash
     let i: u64 = 0
-    while i < file.len() {
-        if file[i..i + 1] == "/" { last = i }
+    let fbytes: Vec<u8> = std.bytes.of_str(file)
+    while i < fbytes.len() {
+        if fbytes[i] == 47 { last = i }
         i += 1
     }
     if last > 0 && last < file.len() {

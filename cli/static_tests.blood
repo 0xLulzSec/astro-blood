@@ -1,0 +1,41 @@
+namespace astro_cli
+
+test "M7 content placeholders are not re-interpolated" {
+    let out: str = render_template("<h1>{{title}}</h1>{{content}}{{counter}}",
+        [("title", "Hi <b>")], "literal {{counter}} and {{title}} <script>x</script>")
+    assert out.contains("<h1>Hi &lt;b&gt;</h1>")
+    assert out.contains("literal {{counter}} and {{title}}")
+    assert out.contains("<button id=c>Count: 0</button>")
+}
+
+test "M7 minify prefix tag and unicode lower offsets" {
+    let out: str = minify_static("<prefix>  keep   space  </prefix><pre>  keep   space  </pre>")
+    assert !out.contains("<prefix>  keep")
+    assert out.contains("keep space")
+    assert out.contains("<pre>  keep   space  </pre>")
+    let uni: str = minify_static("<p>İstanbul</p>  <script>let s = 1;  </script>")
+    assert uni.contains("İstanbul")
+    assert uni.contains("<script>let s = 1;  </script>")
+}
+
+test "H10 static markdown emoji does not panic" {
+    let html: str = markdown_static("🌍 intro\n\n# Héllo 🌍\n\n- item 🌍\n- 1. not ordered\n\n1. first 🌍\n")
+    assert html.contains("🌍 intro")
+    assert html.contains("Héllo 🌍")
+    assert html.contains("first 🌍")
+}
+
+test "M2 preview content type fail closed" {
+    assert preview_content_type("x.html") == "text/html; charset=utf-8"
+    assert preview_content_type("x.HTML") == "text/html; charset=utf-8"
+    assert preview_content_type("x.evil") == "application/octet-stream"
+    assert preview_content_type("noext") == "application/octet-stream"
+}
+
+test "L scaffold name validation" {
+    assert scaffold_name_ok("my-site_1")
+    assert !scaffold_name_ok("../evil")
+    assert !scaffold_name_ok("a/b")
+    assert !scaffold_name_ok("a\"b")
+    assert !scaffold_name_ok("")
+}

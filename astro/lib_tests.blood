@@ -531,11 +531,19 @@ test "hybrid rendering per-page prerender and ssr modes" {
 
 test "image endpoint 501 without handler, variant via hook layer" {
     provide { std.sys.Host, ImageHook.None } {
+        // Self-contained fixture (the old example/public/hero.png
+        // path does not exist, so this used to 404).
+        let public_dir: str = ".astro-img-endpoint-public"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG"))?
         let app = App.new()
-        app.static_dir = "example/public"
+        app.static_dir = public_dir.clone()
         let resp: Response = image_endpoint(app, "/_image?src=/hero.png&w=320")
         assert resp.status == 501
         assert resp.body.contains("astro-image")
+        // Traversal in fmt/src is a 400, never a file path.
+        assert image_endpoint(app, "/_image?src=/hero.png&w=320&fmt=png/../../evil").status == 400
+        assert image_endpoint(app, "/_image?src=/../secret&w=320").status == 400
     }
 }
 
@@ -558,9 +566,9 @@ test "db outcome pending inserts and row snapshot, no hook" {
     let table = Table.new("guestbook")
     table.id()
     table.text("name")
-    assert create_table_sql(table).contains("create table if not exists guestbook")
+    assert create_table_sql(table).contains("create table if not exists \"guestbook\"")
     let built = insert_sql("guestbook", [("name", .Text("ch"))])
-    assert built.0 == "insert into guestbook (name) values (?)"
+    assert built.0 == "insert into \"guestbook\" (\"name\") values (?)"
     assert built.1.len() == 1
   }
 }
@@ -944,4 +952,263 @@ test "adapter files optional, manifest outside dist, compress opt-out" {
         app.emit_rss = false
         assert app.emits("sitemap") && !app.emits("rss")
     }
+}
+
+// ------------------------------------------------------------------
+// Hardening regression tests (hardening/qc-pass): adversarial
+// cases per audit ID. Each asserts the fail-closed behavior.
+// ------------------------------------------------------------------
+
+test "H1 slug and image fmt cannot traverse out of dist" {
+    assert static_image_variant_name("/hero.png", 320, "png/../../evil") == "hero-320.png"
+    assert static_image_variant_name("/hero.png", 320, "..\\evil") == "hero-320.png"
+    let evil: Vec<ImageVariantRequest> = image_variant_requests(
+        "<img src=\"/_image?src=/hero.png&w=320&fmt=png/../../target\">")
+    assert evil.len() == 0
+    let app = App.new()
+    app.page("/blog/{slug}", post)
+    app.with_entries([
+        Entry { slug: "../../evil" },
+        Entry { slug: "/abs/path" },
+        Entry { slug: "a\\b" },
+        Entry { slug: "good-post" },
+        Entry { slug: "nested/good" },
+    ])
+    let paths: Vec<str> = app.static_paths()
+    assert paths.contains("/blog/good-post")
+    assert paths.contains("/blog/nested/good")
+    assert paths.len() == 2
+    assert static_file_name("/../evil") == "404.html"
+    assert static_file_name("/blog/good") == "blog/good/index.html"
+    assert path_inside_dist("dist", "dist/blog/x/index.html")
+    assert !path_inside_dist("dist", "dist/../evil")
+    assert !path_inside_dist("dist", "dist//evil")
+    assert !path_inside_dist("dist", "other/x")
+    assert safe_slug("kopi-☕")
+    assert !safe_slug("..")
+    assert !safe_slug("a//b")
+}
+
+test "H2 request framing fails closed on smuggling shapes" {
+    // Transfer-Encoding + Content-Length: invalid, not ignored.
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\ncontent-length: 4\r\n\r\nbody").0 == 2
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n").0 == 2
+    // Duplicate Content-Length must agree.
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 4\r\ncontent-length: 5\r\n\r\nbody!").0 == 2
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 4\r\ncontent-length: 4\r\n\r\nbody").0 == 1
+    // Invalid / negative / oversized Content-Length is not 0.
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: abc\r\n\r\n").0 == 2
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: -1\r\n\r\n").0 == 2
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 99999999\r\n\r\n").0 == 2
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 4, 4\r\n\r\nbody").0 == 2
+    // Bare LF and obs-fold are malformed.
+    assert split_request_checked("GET / HTTP/1.1\n\n").0 == 2
+    assert split_request_checked(
+        "GET / HTTP/1.1\r\n x-folded: y\r\n\r\n").0 == 2
+    // Incomplete stays incomplete (not invalid).
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 9\r\n\r\nshort").0 == 0
+    // Body slice must land on a UTF-8 boundary.
+    assert split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 1\r\n\r\né").0 == 2
+    let ok = split_request_checked(
+        "POST / HTTP/1.1\r\ncontent-length: 2\r\n\r\né")
+    assert ok.0 == 1
+    assert (ok.1 ?? (ParsedRequest {}, "")).0.body == "é"
+    // UTF-8 split across recv chunks: prefix waits, never drops.
+    assert utf8_prefix([195]).0 == 0 && !utf8_prefix([195]).1
+    assert utf8_prefix([195, 169]).0 == 2
+    assert utf8_prefix([255]).1
+    assert utf8_prefix([192, 128]).1
+    assert utf8_prefix([237, 160, 128]).1
+}
+
+test "H3 redirect and response headers cannot split or leave site" {
+    assert (redirect_response("https://evil.example/phish").header("location") ?? "") == "/"
+    assert (redirect_response("//evil.example").header("location") ?? "") == "/"
+    assert (redirect_response("/\\evil.example").header("location") ?? "") == "/"
+    assert (redirect_response("/ok\r\nset-cookie: x").header("location") ?? "") == "/"
+    assert (redirect_response("/dashboard?ok=1").header("location") ?? "") == "/dashboard?ok=1"
+    assert referer_local_path("https://evil.example/guestbook?x=1") == "/guestbook?x=1"
+    assert referer_local_path("javascript:alert(1)") == "/"
+    assert referer_local_path("") == "/"
+    let resp = Response { status: 200, content_type: "text/html\r\nx-evil: 1",
+        body: "hi", headers: [("x-good", "yes"), ("x-bad", "a\r\nset-cookie: pwn"),
+            ("bad name", "v")] }
+    let head: str = response_head(resp, false)
+    assert head.contains("x-good: yes")
+    assert !head.contains("x-bad")
+    assert !head.contains("set-cookie: pwn")
+    assert !head.contains("bad name")
+    assert head.contains("content-type: application/octet-stream")
+    assert head.contains("x-content-type-options: nosniff")
+}
+
+priv fn guard_block_all(ctx: Context) -> Option<str> {
+    .Some("/login")
+}
+
+test "H6 guards run before api actions and server islands" {
+  provide { std.sys.Host, DbHook.None } {
+    let app = App.new()
+    app.guard("/api/{rest...}", guard_block_all)
+    app.guard("/_actions/{rest...}", guard_block_all)
+    app.guard("/_server-island/{rest...}", guard_block_all)
+    app.api("POST", "/api/echo", api_echo)
+    app.action("echo", echo_action)
+    app.server_island("clock", clock_island)
+    app.page("/", home)
+    let api: Response = app.handle_request("POST", "/api/echo",
+        [("content-type", "application/json")], "{\"name\":\"ch\"}", 1000)
+    assert api.status == 303
+    assert (api.header("location") ?? "") == "/login"
+    let act: Response = app.handle_request("POST", "/_actions/echo",
+        [("referer", "/")], "name=ch", 1000)
+    assert act.status == 303
+    assert app.state.len() == 0
+    assert app.sessions.len() == 0
+    let island: Response = app.handle_request("GET", "/_server-island/clock", [], "", 1000)
+    assert island.status == 303
+    assert app.handle_request("GET", "/", [], "", 1000).status == 200
+  }
+}
+
+test "H5 page cache never serves or stores credentialed responses" {
+    let app = App.new()
+    app.page("/", home)
+    assert app.cache_page("/")
+    assert cacheable_path(app, "GET", "/", [])
+    assert !cacheable_path(app, "GET", "/", [("authorization", "Bearer x")])
+    assert !cacheable_path(app, "GET", "/", [("cookie", "other=1")])
+    assert !cacheable_path(app, "GET", "/", [("cookie", "astro_session=abc")])
+    // Middleware present: cache bypassed so middleware always runs.
+    app.use(mw_locals)
+    assert !cacheable_path(app, "GET", "/", [])
+    // Storing: Set-Cookie / private / Vary responses stay out.
+    assert response_cacheable(Response { status: 200,
+        content_type: "text/html; charset=utf-8", body: "x" })
+    assert !response_cacheable(Response { status: 200,
+        content_type: "text/html", body: "x",
+        headers: [("Set-Cookie", "a=b")] })
+    assert !response_cacheable(Response { status: 200,
+        content_type: "text/html", body: "x",
+        headers: [("cache-control", "private, max-age=60")] })
+    assert !response_cacheable(Response { status: 200,
+        content_type: "text/html", body: "x",
+        headers: [("vary", "cookie")] })
+    assert response_cacheable(Response { status: 200,
+        content_type: "text/html", body: "x",
+        headers: [("vary", "accept-encoding")] })
+}
+
+test "H7 H8 session and cache caps evict oldest" {
+    let sessions: Vec<Session> = []
+    let i: u64 = 0
+    while i < 10000 {
+        sessions.push(Session { token: "t${i}", data: [], expires: 999999 })
+        i += 1
+    }
+    let outcome = Outcome { resp: Response {},
+        session_set: [("user", "new")] }
+    let applied = apply_outcome_to(sessions, [], outcome, [], 1000, 86400, "newtoken")
+    assert applied.0.len() == 10000
+    assert applied.0[0].token == "t1"
+    assert applied.0[applied.0.len() - 1].token == "newtoken"
+    let cache: Vec<(str, Response)> = []
+    let j: u64 = 0
+    while j < 300 {
+        cache = cache_push(cache, "/p${j}", Response { body: "x" }, 256)
+        j += 1
+    }
+    assert cache.len() == 256
+    assert cache[0].0 == "/p44"
+}
+
+test "H10 non-ASCII survives json url markdown mdx and dates" {
+    let json: Vec<(str, str)> = parse_json_fields(
+        "{\"msg\": \"kopi ☕ é\", \"emoji\": \"\\ud83d\\ude00\", \"q\": \"a\\\"b\"}")
+    assert json[0].1 == "kopi ☕ é"
+    assert json[1].1 == "😀"
+    assert json[2].1 == "a\"b"
+    assert parse_json_fields("{\"msg\": \"bad\\xescape\"}").len() == 0
+    assert url_decode("%C3%A9") == "é"
+    assert url_decode("kopi+☕") == "kopi ☕"
+    assert url_decode("%zz") == "%zz"
+    assert md_ref_norm("Kopi  É ☕") == "kopi É ☕"
+    assert markdown_to_html("# Kopi ☕\n\n- item é\n- ☕ dua").contains("Kopi ☕")
+    assert mdx_to_html("<Badge>kopi ☕ é</Badge>").contains("kopi ☕ é")
+    assert json_string("é☕") == "\"é☕\""
+    assert rfc822_date("ééééé") == ""
+    assert rfc822_date("2026-13-01") == ""
+    assert rfc822_date("2026-12-30") == "Wed 30 Dec 2026 00:00:00 GMT"
+}
+
+test "H11 sql identifiers and operators are allowlisted and quoted" {
+    let built = insert_sql("guestbook; drop table users",
+        [("name\"); drop", .Text("ch"))])
+    assert !built.0.contains("drop")
+    assert built.0.contains("__astro_invalid_identifier__")
+    let q = Query.new("guestbook")
+    q.where_op("name", "= 'ch' or 1=1 --", .Text("ch"))
+    q.order_desc("id; drop table users")
+    let sql = q.to_sql()
+    assert sql.0.contains("1 = 0")
+    assert !sql.0.contains("drop")
+    assert !sql.0.contains("order by")
+    assert sql.1.len() == 0
+    let q2 = Query.new("guestbook")
+    q2.where_op("likes", ">=", .Int(1))
+    q2.order_desc("id")
+    let sql2 = q2.to_sql()
+    assert sql2.0 == "select * from \"guestbook\" where \"likes\" >= ? order by \"id\" desc"
+    assert sql2.1.len() == 1
+    let table = Table.new("names")
+    table.columns.push(Column { name: "héllo", kind: "text); drop table users",
+        default_sql: "x); drop" })
+    let ddl: str = create_table_sql(table)
+    assert ddl.contains("\"héllo\" text")
+    assert !ddl.contains("drop")
+}
+
+test "M2 M5 unknown extension is octet-stream, highlight backslash" {
+    assert content_type_for("upload.html.exe") == "application/octet-stream"
+    assert content_type_for("file.unknownext") == "application/octet-stream"
+    assert content_type_for("page.HTML") == "text/html; charset=utf-8"
+    assert content_type_for("img.PNG") == "image/png"
+    let hl: str = highlight_code("\"abc\\", "rust")
+    assert hl.contains("tok-string")
+    assert highlight_code("'\\", "rust").contains("tok-string")
+}
+
+test "M6 mdx components stay literal inside code, placeholder unforgeable" {
+    let fenced: str = mdx_to_html("```\n<Badge>x</Badge>\n```")
+    assert !fenced.contains("class=\"badge\"")
+    assert fenced.contains("&lt;Badge&gt;")
+    let inline: str = mdx_to_html("Use `<Badge>x</Badge>` literally")
+    assert !inline.contains("class=\"badge\"")
+    let forged: str = mdx_to_html(
+        "ASTROBLOODMDXCOMPONENT0X\n\n<Badge>real</Badge>")
+    assert forged.contains("ASTROBLOODMDXCOMPONENT0X")
+    assert forged.split("class=\"badge\"").len() == 2
+    assert forged.contains(">real</span>")
+}
+
+test "M7 M8 minify keeps utf8 and script text, bind defaults loopback" {
+    let min: str = minify_html("<p>kopi ☕ — susu</p><!-- gone --><p>x</p>")
+    assert min.contains("kopi ☕ — susu")
+    assert !min.contains("gone")
+    assert minify_html("<script>let s = \"a <!-- b --> c\";</script><p>x</p>")
+        .contains("a <!-- b --> c")
+    assert bind_addr_bits("127.0.0.1") == 2130706433u32
+    assert bind_addr_bits("0.0.0.0") == 0u32
+    assert bind_addr_bits("not-an-ip") == 2130706433u32
+    assert ServeConfig {}.host == "127.0.0.1"
 }

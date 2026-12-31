@@ -65,3 +65,94 @@ test "db hook layer migrate load apply roundtrip" {
         assert load_rows(path, [table.clone()]).len() == 1
     }
 }
+
+test "db column name non-ascii emoji and long name decode whole" {
+  provide { Sqlite } {
+    let path: str = "/tmp/astro-blood-name-test.db"
+    let db: Db = db_open(path)
+    assert db.raw != 0
+    let long_name: str = ""
+    let i: u64 = 0
+    while i < 300 {
+        long_name.push("a")
+        i += 1
+    }
+    assert db_exec(db, "drop table if exists names")
+    assert db_exec(db,
+        "create table names (\"héllo_🌍\" text, \"${long_name}\" text)")
+    assert db_run(db,
+        "insert into names (\"héllo_🌍\", \"${long_name}\") values (?, ?)",
+        [.Text("dunia 🌍"), .Text("panjang")])
+    let rows: Vec<astro.Row> = db_query(db, "select * from names", [])
+    assert rows.len() == 1
+    assert rows[0].text("héllo_🌍") == "dunia 🌍"
+    assert rows[0].text(long_name) == "panjang"
+    db_close(mut db)
+  }
+}
+
+test "db identifier and operator injection fail closed" {
+  provide { Sqlite } {
+    let path: str = "/tmp/astro-blood-ident-test.db"
+    let table = astro.Table.new("guestbook")
+    table.id()
+    table.text("name")
+    let db: Db = db_open(path)
+    assert db.raw != 0
+    assert db_migrate(db, [table.clone()])
+    let _ = db_query(db, "delete from guestbook", [])
+    assert db_insert(db, "guestbook", [("name", .Text("ch"))]) > 0
+    // Malicious identifiers never reach SQL.
+    assert db_all(db, "guestbook; drop table guestbook").is_empty()
+    assert db_count(db, "guestbook where 1=1") == 0
+    assert db_insert(db, "guestbook (name) values ('x'); drop table guestbook; --",
+        [("name", .Text("evil"))]) == 0
+    assert db_insert(db, "guestbook",
+        [("name); drop table guestbook; --", .Text("evil"))]) == 0
+    assert db_find(db, "guestbook or 1=1", 1) is .None
+    assert !db_delete(db, "guestbook; drop table guestbook", 1)
+    // Malicious operator / column in the query builder path.
+    let q = astro.Query.new("guestbook")
+    q.where_op("name", "= 'ch' or 1=1 --", .Text("ch"))
+    assert db_select(db, q).is_empty()
+    let q2 = astro.Query.new("guestbook; drop table guestbook")
+    assert db_select(db, q2).is_empty()
+    // Table and its one row survive every attempt.
+    assert db_count(db, "guestbook") == 1
+    db_close(mut db)
+  }
+}
+
+test "db insert failure does not return stale rowid" {
+  provide { Sqlite } {
+    let path: str = "/tmp/astro-blood-insert-test.db"
+    let table = astro.Table.new("accounts")
+    table.id()
+    table.unique_text("email")
+    let db: Db = db_open(path)
+    assert db.raw != 0
+    assert db_migrate(db, [table.clone()])
+    let _ = db_query(db, "delete from accounts", [])
+    let id1: i64 = db_insert(db, "accounts", [("email", .Text("a@example.com"))])
+    assert id1 > 0
+    // Unique violation: must be 0, not id1 again.
+    assert db_insert(db, "accounts", [("email", .Text("a@example.com"))]) == 0
+    // Missing table: must be 0, not the stale rowid.
+    assert db_insert(db, "no_such_table", [("email", .Text("b@example.com"))]) == 0
+    assert db_count(db, "accounts") == 1
+    db_close(mut db)
+    // apply_inserts propagates failure instead of claiming success.
+    assert !apply_inserts(path, [("no_such_table", [("email", .Text("c@example.com"))])])
+    assert apply_inserts(path, [("accounts", [("email", .Text("d@example.com"))])])
+  }
+}
+
+test "db open failure returns closed handle" {
+  provide { Sqlite } {
+    let db: Db = db_open("/nonexistent-dir-astro-blood/db.sqlite")
+    assert db.raw == 0
+    assert db_count(db, "guestbook") == 0
+    assert db_insert(db, "guestbook", [("name", .Text("x"))]) == 0
+    assert !migrate("/nonexistent-dir-astro-blood/db.sqlite", [])
+  }
+}

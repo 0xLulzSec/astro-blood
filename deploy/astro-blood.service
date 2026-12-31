@@ -8,6 +8,11 @@ Environment=PORT=4321
 ExecStart=/opt/astro-blood/astro-blood-example
 Restart=always
 User=www-data
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/astro-blood
 
 [Install]
 WantedBy=multi-user.target
