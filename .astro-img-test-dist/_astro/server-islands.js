@@ -1,1 +1,0 @@
-document.querySelectorAll('[data-server-island]').forEach(e=>fetch('/_server-island/'+e.dataset.serverIsland).then(r=>r.ok&&r.text()).then(h=>h&&(e.innerHTML=h)).catch(()=>{}));
