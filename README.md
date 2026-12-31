@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.1.0**, built and tested on Blood 0.0.28 (51/51 tests).
+> **Status: v1.1.0**, built and tested on Blood 0.0.28 (52/52 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -297,7 +297,11 @@ GFM tables with alignment, footnotes (two-way), horizontal rules,
 and fenced code with server-side syntax highlighting
 (keywords/strings/comments/numbers as `tok-*` spans). Input is
 escaped before markup generation, so raw HTML in markdown never
-passes through, and `javascript:` URLs are blocked.
+passes through. Link and image URLs are allowlisted: `http`,
+`https`, `mailto` and `tel` schemes, schemeless URLs, and
+`data:` raster images pass; everything else (including
+obfuscated `javascript:` and scriptable `data:` URLs) becomes
+`#`.
 
 `.mdx` entries embed components in the markdown:
 
@@ -659,7 +663,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 51/51 on Blood 0.0.28
+blood test   # 52/52 on Blood 0.0.28
 ```
 
 Tests cover routing/codegen, islands, collections + schema,

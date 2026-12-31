@@ -993,14 +993,68 @@ priv fn md_ref_lookup(refs: Vec<(str, str, str)>, id: str) -> Option<(str, str)>
     .None
 }
 
-// Block script-bearing URL schemes in generated href/src.
+// Allowlist for generated href/src URLs. Browsers strip leading
+// and trailing C0 controls/spaces and remove tab/CR/LF anywhere
+// in a URL before scheme parsing, so do the same before checking:
+// otherwise "java<TAB>script:" or a leading control byte slips
+// past a prefix check and still executes on click. Only http,
+// https, mailto and tel schemes pass, plus data: for raster
+// images (data:image/svg+xml and data:text/html are scriptable).
+// Anything with no scheme (relative, fragment, query or
+// protocol-relative) cannot execute script and passes unchanged.
 priv fn md_safe_url(url: str) -> str {
-    let lower: str = url.trim().lower()
-    if lower.starts_with("javascript:") || lower.starts_with("vbscript:")
-        || lower.starts_with("data:text/html") {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < url.len() {
+        let b: u8 = url.byte(i)
+        if b != 9 && b != 10 && b != 13 { bytes.push_byte(b) }
+        i += 1
+    }
+    let cleaned: str = bytes.to_str() ?? ""
+    while !cleaned.is_empty() && cleaned.byte(0) <= 32 {
+        cleaned = cleaned[1..cleaned.len()].clone()
+    }
+    while !cleaned.is_empty() && cleaned.byte(cleaned.len() - 1) <= 32 {
+        cleaned = cleaned[0..cleaned.len() - 1].clone()
+    }
+    // Any remaining control character: not a URL we emit.
+    let j: u64 = 0
+    while j < cleaned.len() {
+        let b: u8 = cleaned.byte(j)
+        if b < 32 || b == 127 { return "#" }
+        j += 1
+    }
+    let lower: str = cleaned.lower()
+    if lower.starts_with("data:") {
+        for mime in ["data:image/png", "data:image/jpeg", "data:image/gif",
+            "data:image/webp", "data:image/avif", "data:image/bmp",
+            "data:image/x-icon"] {
+            if lower.starts_with("${mime};") || lower.starts_with("${mime},") {
+                return cleaned
+            }
+        }
         return "#"
     }
-    url.clone()
+    // A scheme is [a-z][a-z0-9+.-]* before the first ':' that
+    // comes before any '/', '?' or '#' (those bytes are not scheme
+    // bytes, so the scan stops there and the URL is relative).
+    let k: u64 = 0
+    while k < lower.len() {
+        let b: u8 = lower.byte(k)
+        if b == 58 && k > 0 {
+            let scheme: str = lower[0..k].clone()
+            if scheme == "http" || scheme == "https"
+                || scheme == "mailto" || scheme == "tel" {
+                return cleaned
+            }
+            return "#"
+        }
+        let scheme_byte: bool = (b >= 97 && b <= 122)
+            || (k > 0 && ((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46))
+        if !scheme_byte { return cleaned }
+        k += 1
+    }
+    cleaned
 }
 
 priv fn md_title_attr(title: str) -> str {
@@ -1147,7 +1201,7 @@ priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool)
                     } else {
                         bare.0.clone()
                     }
-                    out.push("<a href=\"${esc(href)}\">${esc(bare.0)}</a>")
+                    out.push("<a href=\"${esc(md_safe_url(href))}\">${esc(bare.0)}</a>")
                     i += bare.1
                     continue
                 }
@@ -1195,6 +1249,19 @@ priv fn md_link_parts(s: str) -> (bool, str, str, u64, str) {
     let url_rest: str = after[mid + 2..after.len()].clone()
     let close: u64 = try { url_rest.find(")")? } catch { _ => url_rest.len() }
     if close >= url_rest.len() { return (false, "", "", 0, "") }
+    // Angle-bracket destinations may contain ')' (and spaces):
+    // "[x](<javascript:alert(1)>)" ends at the ')' after '>', not
+    // the one inside the brackets. Without this the destination
+    // is misparsed and never reaches the URL allowlist as a
+    // javascript: URL.
+    if url_rest.trim().starts_with("<") {
+        let gt: u64 = try { url_rest.find(">")? } catch { _ => url_rest.len() }
+        if gt < url_rest.len() {
+            let tail: str = url_rest[gt..url_rest.len()].clone()
+            let paren: u64 = try { tail.find(")")? } catch { _ => tail.len() }
+            if paren < tail.len() { close = gt + paren }
+        }
+    }
     let dest = md_parse_dest(url_rest[0..close].trim().clone())
     (true, label, dest.0, mid + close + 4, dest.1)
 }

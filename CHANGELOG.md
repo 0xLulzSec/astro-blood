@@ -2,6 +2,16 @@
 
 ## Unreleased — page cache, inline islands, build cache, connection-drop fix
 
+- **Markdown XSS hardening**: link/image URLs are now
+  allowlisted (`http`/`https`/`mailto`/`tel`, schemeless, and
+  `data:` raster images) instead of denylisting a few schemes,
+  after stripping the tab/CR/LF and leading control bytes
+  browsers remove before scheme parsing — obfuscated
+  `javascript:` and scriptable `data:` URLs (HTML/SVG) become
+  `#`. Angle-bracket destinations containing `)` are parsed
+  whole so they reach the allowlist. Raw HTML in markdown and
+  MDX remains escaped. New XSS payload test; tests 51/51 ->
+  **52/52**.
 - **Build/dist tuning round** (final six-framework benchmark,
   instabox `render`): build 0.22 s -> **0.003 s** warm median
   via the CLI compile cache (forced recompile 0.034 s, raw
