@@ -4,13 +4,23 @@ namespace astro_cli
 //   astro-blood new <name>     scaffold a starter site
 //   astro-blood gen [dir]      regenerate routes.gen.blood from src/pages
 //   astro-blood dev [dir]      gen + dev server with watch-restart
+//                              (separate astro_cli.dev_main binary,
+//                              built on demand by the wrapper: the
+//                              watcher needs std.sys.Process/Signals,
+//                              whose machinery would otherwise be
+//                              compiled into every CLI cold build)
 //   astro-blood build [dir]    gen + prerender dist/ (incremental)
 //   astro-blood preview [dir] [port]  serve dist/ statically
 //   astro-blood check [dir]    validate routes/content/env, no serve
 //   astro-blood help
 // Project config: astro-blood.config (key=value) in the project dir:
 //   entry, root, pages, routes_out, run_dir, dist, content, port,
-//   codegen (false = manual routing, skip gen), compress_html,
+//   mode (static = template site, dynamic = config-driven
+//   server site; both compile no site code), dynamic (site
+//   definition file, default site.dynamic), session_ttl,
+//   persist, store_file, layout, public, site_url,
+//   codegen (false = manual routing,
+//   skip gen), compress_html,
 //   adapter_files, emit_404, emit_headers, emit_sitemap,
 //   emit_robots, emit_rss, incremental, prerender_log
 // The build switches are passed to the prerender run as
@@ -21,7 +31,7 @@ namespace astro_cli
 //   namespace example.pages.blog.slug
 //   pub fn page(ctx: astro.Context) -> str { ... }
 
-priv fn arg_or(args: Vec<str>, index: u64, fallback: str) -> str {
+pub fn arg_or(args: Vec<str>, index: u64, fallback: str) -> str {
     if index < args.len() { args[index].clone() } else { fallback.clone() }
 }
 
@@ -140,6 +150,20 @@ pub struct Config {
     pub emit_rss: str = "",
     pub incremental: str = "",
     pub prerender_log: str = "",
+    // mode=static: pages are .html/.md templates under `pages`,
+    // rendered by this CLI binary itself (Hugo-style) — building a
+    // static site compiles no site code at all. Default "" is the
+    // Blood app mode (compile + prerender).
+    pub mode: str = "",
+    // mode=dynamic: site definition file + session/store settings
+    // (cli/dynamic.blood).
+    pub dynamic_file: str = "site.dynamic",
+    pub session_ttl: str = "86400",
+    pub persist: bool = true,
+    pub store_file: str = ".astro-cache/dynamic-store.tsv",
+    pub layout: str = "",
+    pub public_dir: str = "public",
+    pub site_url: str = "",
 }
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } {
@@ -176,6 +200,14 @@ pub fn load_config(dir: str) -> Config needs { std.sys.Fs } {
         else if key == "emit_rss" { cfg.emit_rss = value }
         else if key == "incremental" { cfg.incremental = value }
         else if key == "prerender_log" { cfg.prerender_log = value }
+        else if key == "mode" { cfg.mode = value }
+        else if key == "dynamic" { cfg.dynamic_file = value }
+        else if key == "session_ttl" { cfg.session_ttl = value }
+        else if key == "persist" { cfg.persist = value != "false" && value != "0" }
+        else if key == "store_file" { cfg.store_file = value }
+        else if key == "layout" { cfg.layout = value }
+        else if key == "public" { cfg.public_dir = value }
+        else if key == "site_url" { cfg.site_url = value }
     }
     cfg.run_dir = join(dir, cfg.run_dir)
     cfg
@@ -187,7 +219,7 @@ priv fn join(dir: str, path: str) -> str {
     "${dir}/${path}"
 }
 
-priv fn run_gen(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_gen(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     if !cfg.codegen { return 0 }
     let files: Vec<str> = []
     scan(join(cfg.dir, cfg.pages), "", mut files)
@@ -202,40 +234,58 @@ priv fn run_gen(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { 
     files.len()
 }
 
-priv fn spawn_opts() -> std.sys.SpawnOptions {
-    std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Inherit, stderr: .Inherit,
-        own_group: true, reset_sigpipe: false, detached: false,
+// Running child commands (blood build, the prerender binary)
+// goes through libc system() with every argument shell-quoted,
+// not std.sys.spawn_io: the Process service machinery is ~1,100
+// compiler units on a cold build (measured: a spawn-only program
+// is 1,659 units vs 505 for stdio-only), which made the CLI the
+// slowest part of a cold build. system() inherits our
+// environment (so BLOOD_* store/toolchain settings reach the
+// child, which the old env-replacing spawn dropped) and the
+// shell only ever sees quoted words. The dev watcher, which
+// needs a non-blocking child it can kill, keeps spawn_io in the
+// separate dev binary (cli/dev.blood).
+pub extern service LibcSystem {
+    fn system(@ptr cmd: [u8]) -> i32 = "system"
+    // A failed build/check must exit nonzero (CI, scripts);
+    // main() returning normally would report success.
+    fn exit(code: i32) -> () = "exit"
+}
+
+// Build the quoted shell line for run_cmd. Pure, so tests can
+// pin the quoting: cwd via cd, env as KEY='value' prefixes.
+pub fn shell_command(args: Vec<str>, cwd: str, env_pairs: Vec<(str, str)>) -> str {
+    let out: str = ""
+    if !cwd.is_empty() && cwd != "." {
+        out.push("cd ${std.os.shell_quote(cwd)} && ")
     }
+    for pair in env_pairs {
+        out.push("${pair.0}=${std.os.shell_quote(pair.1)} ")
+    }
+    let i: u64 = 0
+    for arg in args {
+        if i > 0 { out.push(" ") }
+        out.push(std.os.shell_quote(arg))
+        i += 1
+    }
+    out
 }
 
 priv fn run_cmd(args: Vec<str>, cwd: str, env_pairs: Vec<(str, str)>)
-    -> bool needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
-    let cmd = std.sys.command(args[0].clone())
-    let rest_args: Vec<str> = []
-    let ai: u64 = 1
-    while ai < args.len() { rest_args.push(args[ai].clone()); ai += 1 }
-    cmd.args = rest_args
-    cmd.cwd = cwd.clone()
-    cmd.stdout = .Inherit
-    cmd.stderr = .Inherit
-    let env_list: Vec<str> = []
-    // cmd.env replaces the environment: keep PATH/HOME so blood/clang resolve
-    match std.sys.Env.var("PATH") { .Some(v) => env_list.push("PATH=${v}"), .None => () }
-    match std.sys.Env.var("HOME") { .Some(v) => env_list.push("HOME=${v}"), .None => () }
-    for pair in env_pairs {
-        env_list.push("${pair.0}=${pair.1}")
-    }
-    if env_list.len() > 0 { cmd.env = .Some(env_list) }
-    let child = try { std.sys.spawn_io(cmd, spawn_opts())? } catch { _ => {
-        std.sys.Stdio.eprintln("astro-blood: failed to spawn ${args[0]} (is blood on PATH?)")
+    -> bool needs { LibcSystem, std.sys.Stdio } {
+    let line: Vec<u8> = std.bytes.of_str(shell_command(args, cwd, env_pairs))
+    line.push(0)
+    let status: i32 = LibcSystem.system(line)
+    if status == -1 {
+        std.sys.Stdio.eprintln("astro-blood: failed to run ${args[0]} (is blood on PATH?)")
         return false
-    } }
-    let status = try { child.wait()? } catch { _ => return false }
-    "${status}".contains("0")
+    }
+    // wait status: low 7 bits are the terminating signal (0 =
+    // exited normally), next byte is the exit code.
+    status & 127 == 0 && (status >> 8) & 255 == 0
 }
 
-priv fn fingerprint(dir: str) -> str needs { std.sys.Fs } {
+pub fn fingerprint(dir: str) -> str needs { std.sys.Fs } {
     let files: Vec<str> = []
     scan(dir, "", mut files)
     files.sort()
@@ -247,57 +297,31 @@ priv fn fingerprint(dir: str) -> str needs { std.sys.Fs } {
     out
 }
 
-priv fn cmd_dev(cfg: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
-    let _ = run_gen(cfg.clone())?
-    std.sys.Stdio.eprintln("astro-blood dev: ${cfg.entry} in ${cfg.run_dir} (watching .blood, Ctrl-C stops)")
-    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
-    let seen: str = fingerprint(cfg.dir)
-    while true {
-        let cmd = std.sys.command("blood")
-        cmd.args = ["run", cfg.entry.clone()]
-        cmd.cwd = cfg.run_dir.clone()
-        cmd.stdout = .Inherit
-        cmd.stderr = .Inherit
-        cmd.env = .Some(["ASTRO_DEV=1", "PORT=${cfg.port}", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=${std.sys.Env.var("HOME") ?? "/tmp"}"])
-        let child = try { std.sys.spawn_io(cmd, spawn_opts())? } catch { _ => {
-            std.sys.Stdio.eprintln("astro-blood dev: failed to spawn blood run ${cfg.entry}")
-            break
-        } }
-        let outcome: str = "exited"
-        while true {
-            std.time.sleep(std.time.Duration { ns: 500000000 })
-            let got = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
-            if got is .Some(_) { outcome = "stopped"; break }
-            if fingerprint(cfg.dir) != seen { outcome = "changed"; break }
-            let exited = try { child.try_wait()? } catch { _ => .None }
-            if exited is .Some(_) { outcome = "exited"; break }
-        }
-        child.abort()
-        if outcome == "stopped" {
-            std.sys.Stdio.eprintln("astro-blood dev: stopped")
-            break
-        }
-        if outcome == "changed" {
-            std.sys.Stdio.eprintln("astro-blood dev: change detected, regenerating + restarting")
-            let _ = try { run_gen(cfg.clone())? } catch { _ => 0 }
-        } else {
-            std.sys.Stdio.eprintln("astro-blood dev: app exited, waiting for changes")
-            while fingerprint(cfg.dir) == seen {
-                let got = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
-                if got is .Some(_) { break }
-                std.time.sleep(std.time.Duration { ns: 500000000 })
-            }
-        }
-        seen = fingerprint(cfg.dir)
+// FNV-1a 64-bit hex (see astro.content_hash for why not blake3:
+// the stamp is a change-detection token, not a security boundary,
+// and std.hash cost ~100 compiler units in this binary too).
+pub fn fnv1a_hex(text: str) -> str {
+    let h: u64 = 14695981039346656037u64
+    for b in std.bytes.of_str(text) {
+        h = (h ^ b.to_u64()).wrapping_mul(1099511628211u64)
     }
-    let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+    let digits: str = "0123456789abcdef"
+    let out: str = ""
+    let shift: u64 = 60
+    while true {
+        let digit: u64 = (h >> shift) & 15u64
+        out.push(digits[digit..digit + 1].clone())
+        if shift == 0 { break }
+        shift -= 4
+    }
+    out
 }
 
 // Content stamp of everything that can change the compiled
 // binary: project .blood sources plus the sibling framework
 // packages the project actually depends on (read from its
 // package.blood; astro-db/-image/-remote are skipped when the
-// project does not reference them). Per-file blake3 hashes are
+// project does not reference them). Per-file FNV-1a hashes are
 // cached in .astro-cache keyed by (path, mtime-ns, len), so a
 // repeat build stats files instead of reading+hashing the whole
 // framework; a file whose mtime and length both survive an edit
@@ -315,7 +339,11 @@ priv fn stamp_dirs(cfg: Config) -> Vec<str> needs { std.sys.Fs } {
     move dirs
 }
 
-priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { std.sys.Fs } {
+// Returns (stamp, newest source mtime-ns). The mtime lets the
+// build accept a binary the wrapper pre-compiled in parallel
+// with the CLI itself (make-style: binary at least as new as
+// every source), without trusting it blindly after an edit.
+priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> (str, i64) needs { std.sys.Fs } {
     // Cached (path, mtime-ns, len, hash) rows from the last build.
     let cached_rows: Vec<(str, str, str, str)> = []
     if !force {
@@ -329,6 +357,7 @@ priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { s
     }
     let material: str = cfg.entry.clone()
     let cache_text: str = ""
+    let newest: i64 = 0
     for dir in stamp_dirs(cfg) {
         let files: Vec<str> = []
         scan(dir, "", mut files)
@@ -336,6 +365,7 @@ priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { s
         for file in files {
             let path: str = "${dir}/${file}"
             let stat = try { std.sys.Fs.lstat(path)? } catch { _ => continue }
+            if stat.modified.ns > newest { newest = stat.modified.ns }
             let mtime: str = "${stat.modified.ns}"
             let len: str = "${stat.len}"
             let hash: str = ""
@@ -345,8 +375,7 @@ priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { s
                 }
             }
             if hash.is_empty() {
-                hash = std.enc.hex_str(std.hash.blake3(
-                    std.bytes.of_str(read_file(path))))[0..16].clone()
+                hash = fnv1a_hex(read_file(path))
             }
             material.push("${path}:${hash};")
             cache_text.push("${path} ${mtime} ${len} ${hash}\n")
@@ -356,7 +385,7 @@ priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { s
         let _ = try { std.sys.Fs.write_atomic(cache_file, std.bytes.of_str(cache_text))? }
             catch { _ => () }
     }
-    std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+    (fnv1a_hex(material), newest)
 }
 
 // "bench.main" -> "bench-main" for per-entry cache file names,
@@ -387,7 +416,103 @@ pub fn build_env_pairs(cfg: Config) -> Vec<(str, str)> {
     move pairs
 }
 
-priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+
+// Primed release cache: a release tarball ships a Blood store +
+// object cache primed for the CLI/dev/framework units, installed
+// to ~/.cache/astro-blood/primed/{db,cache} (scripts/release.sh).
+// The prebuilt CLI binary picks it up by itself — no wrapper, no
+// env vars — so a cold dynamic build on a clean machine reuses
+// compiled units instead of paying LLVM for them, the same way
+// Hugo's prebuilt binary skips compiling Hugo. Explicit
+// ASTRO_BLOOD_DB / ASTRO_BLOOD_CACHE always win; an existing
+// XDG_CACHE_HOME is left alone.
+pub fn primed_db_path(home: str) -> str {
+    "${home}/.cache/astro-blood/primed/db"
+}
+
+pub fn primed_cache_path(home: str) -> str {
+    "${home}/.cache/astro-blood/primed/cache"
+}
+
+// Pure precedence, pinned by tests: env override > primed dir
+// (when it exists) > "" (Blood defaults).
+pub fn resolve_primed_path(env_value: str, primed: str, primed_exists: bool) -> str {
+    if !env_value.is_empty() { env_value.clone() }
+    else if primed_exists { primed.clone() }
+    else { "" }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; true } catch { _ => false }
+}
+
+// (db, cache) to hand to a child blood compile; "" = default.
+pub fn resolve_primed() -> (str, str) needs { std.sys.Env, std.sys.Fs } {
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    let db: str = resolve_primed_path(
+        std.sys.Env.var("ASTRO_BLOOD_DB") ?? "",
+        primed_db_path(home.clone()),
+        !home.is_empty() && path_exists(primed_db_path(home.clone())))
+    // ASTRO_BLOOD_CACHE names the object-cache root (it becomes
+    // XDG_CACHE_HOME for the child); a user-set XDG_CACHE_HOME
+    // already says where Blood's cache lives, so do not override.
+    let cache_env: str = std.sys.Env.var("ASTRO_BLOOD_CACHE") ?? ""
+    let cache: str = if !cache_env.is_empty() { cache_env }
+        else if !(std.sys.Env.var("XDG_CACHE_HOME") ?? "").is_empty() { "" }
+        else {
+            resolve_primed_path("", primed_cache_path(home.clone()),
+                !home.is_empty() && path_exists(primed_cache_path(home)))
+        }
+    (db, cache)
+}
+
+// blood build argv for the site binary. ASTRO_BLOOD_DB points
+// every compile (wrapper CLI build, this site build, dev) at one
+// shared Blood store, so std/framework units compiled once are
+// reused by all of them — and a release can ship a primed store
+// the same way Hugo ships a prebuilt binary. Without it Blood's
+// default per-user store is already shared. ASTRO_BUILD_DEV=1
+// compiles the prerender/server binary unoptimised: faster cold
+// compile, slower serving — a build-only tradeoff, off by default.
+priv fn blood_build_args(cfg: Config) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let args: Vec<str> = ["blood"]
+    let db: str = resolve_primed().0
+    if !db.is_empty() { args.push("--db"); args.push(db) }
+    args.push("build")
+    args.push(cfg.entry.clone())
+    let pwd: str = std.sys.Env.var("PWD") ?? "."
+    let cache_dir: str = if cfg.run_dir.starts_with("/") { "${cfg.run_dir}/.astro-cache" }
+        else { "${pwd}/${cfg.run_dir}/.astro-cache" }
+    args.push("-o")
+    args.push("${cache_dir}/astro-blood-server-${entry_slug(cfg.entry)}")
+    if (std.sys.Env.var("ASTRO_BUILD_DEV") ?? "") == "1" {
+        args.push("--dev")
+    }
+    move args
+}
+
+// Env for a child blood compile: point its object cache at the
+// primed/ASTRO_BLOOD_CACHE root when resolve_primed says so, and
+// its package cache at the primed pkgs mirror when one shipped
+// (a clean machine then needs no network for the tls lock deps).
+pub fn blood_env_pairs() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let cache: str = resolve_primed().1
+    if cache.is_empty() { return [] }
+    let pairs: Vec<(str, str)> = [("XDG_CACHE_HOME", cache.clone())]
+    let pkgs: str = "${cache}/blood/v1/pkgs"
+    if (std.sys.Env.var("BLOOD_PKG_CACHE") ?? "").is_empty() && path_exists(pkgs.clone()) {
+        pairs.push(("BLOOD_PKG_CACHE", pkgs))
+    }
+    move pairs
+}
+
+priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, LibcSystem, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if cfg.mode == "static" {
+        return cmd_build_static(cfg)?
+    }
+    if cfg.mode == "dynamic" {
+        return cmd_build_dynamic(cfg)?
+    }
     let _ = run_gen(cfg.clone())?
     let pwd: str = std.sys.Env.var("PWD") ?? "."
     let cache_dir: str = if cfg.run_dir.starts_with("/") { "${cfg.run_dir}/.astro-cache" }
@@ -400,15 +525,16 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.
     // bypasses (and rehashes). Prerender always runs (it is
     // incremental itself and picks up content/public changes).
     let force: bool = (std.sys.Env.var("ASTRO_FORCE_BUILD") ?? "") == "1"
-    let stamp: str = source_stamp(cfg.clone(), "${cache_dir}/stamp-${slug}.cache", force)
+    let stamped = source_stamp(cfg.clone(), "${cache_dir}/stamp-${slug}.cache", force)
+    let stamp: str = stamped.0.clone()
     let stamp_file: str = "${cache_dir}/build-${slug}.stamp"
     let binary_len: u64 = try { std.sys.Fs.lstat(binary)?.len } catch { _ => 0 }
-    let cached: bool = !force
-        && read_file(stamp_file) == stamp
-        && binary_len > 0
+    let binary_mtime: i64 = try { std.sys.Fs.lstat(binary)?.modified.ns } catch { _ => 0 }
+    let cached: bool = !force && binary_len > 0
+        && (read_file(stamp_file) == stamp || binary_mtime >= stamped.1)
     if cached {
         std.sys.Stdio.eprintln("astro-blood build: compile cached (sources unchanged)")
-    } else if !run_cmd(["blood", "build", cfg.entry.clone(), "-o", binary.clone()], cfg.run_dir, []) {
+    } else if !run_cmd(blood_build_args(cfg), cfg.run_dir, blood_env_pairs()) {
         std.sys.Stdio.eprintln("astro-blood build: compile failed")
         return false
     } else {
@@ -437,21 +563,32 @@ priv fn preview_content_type(name: str) -> str {
 }
 
 // Serve dist/ statically, Astro `astro preview` style.
-priv fn cmd_preview(cfg: Config, port_text: str)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, std.os.Libc } fails { std.os.Errno } {
+// rebuild_static (dev binary, mode=static): re-render before
+// answering whenever a template/layout changed since last build.
+// std.os.recv, not std.sys.Net.recv (see astro.next_request).
+pub fn cmd_preview(cfg: Config, port_text: str, rebuild_static: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } fails { std.os.Errno, std.sys.IoError } {
     let dist: str = join(cfg.dir, if cfg.preview_dist.is_empty() { cfg.dist } else { cfg.preview_dist })
     let port: u16 = (std.num.parse_u64(port_text) ?? 4321).to_u16()
     let listener = std.os.tcp_listen(0, port, 128)?
     defer std.os.close_quiet(move listener)
     std.sys.Stdio.eprintln("astro-blood preview: http://0.0.0.0:${port} serving ${dist}/")
+    let seen: str = if rebuild_static { static_fingerprint(cfg) } else { "" }
     while true {
         let conn = try { std.os.accept(listener)? } catch { _ => continue }
+        if rebuild_static {
+            let now_fp: str = static_fingerprint(cfg)
+            if now_fp != seen {
+                seen = now_fp
+                let _ = try { cmd_build_static(cfg.clone())? } catch { _ => false }
+            }
+        }
         let buffer: str = ""
         while buffer.len() < 65536 && !buffer.contains("\r\n\r\n") {
-            let chunk = std.bytes.Bytes.with_capacity(16384)
-            let n: u64 = try { std.sys.Net.recv(conn, mut chunk)? } catch { _ => 0 }
+            let chunk = std.bytes.Bytes.zeroed(16384)
+            let n: u64 = try { std.os.recv(conn, mut chunk.slice_mut(0, 16384))? } catch { _ => 0 }
             if n == 0 { break }
-            buffer.push(chunk.to_str() ?? "")
+            buffer.push(chunk.to_str_range(0, n) ?? "")
         }
         let lines: Vec<str> = buffer.split("\r\n")
         let parts: Vec<str> = lines[0].split(" ")
@@ -483,6 +620,12 @@ priv fn cmd_preview(cfg: Config, port_text: str)
 
 // Validate routes/content/env without serving. Returns error count.
 priv fn cmd_check(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if cfg.mode == "static" {
+        return cmd_check_static(cfg)
+    }
+    if cfg.mode == "dynamic" {
+        return cmd_check_dynamic(cfg)
+    }
     let errors: u64 = 0
     // routes: generated file must match a fresh scan
     if !cfg.codegen {
@@ -549,7 +692,7 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
     // ASTRO_BLOOD_PATH to a local astro/ folder for framework dev.
     let astro_dep: str = match std.sys.Env.var("ASTRO_BLOOD_PATH") {
         .Some(path) => "Dep { name: \"astro\", source: .Path { path: \"${path}\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
-        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.1.0\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
+        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.2.0\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
     }
     std.sys.Fs.make_dir_all("${name}/app/src/pages/blog")?
     std.sys.Fs.make_dir_all("${name}/app/src/content/blog")?
@@ -579,7 +722,7 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
         "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1rem; line-height: 1.6; }\nnav a { margin-right: 1rem; }\n.card { border: 1px solid #ddd; border-radius: 12px; padding: 1rem; margin: 1rem 0; }\n")?
     write_file("${name}/.gitignore", "dist/\n.astro-cache/\n*.db\n")?
     write_file("${name}/README.md",
-        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.1.0` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
+        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.2.0` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
     std.sys.Stdio.eprintln("created ${name}/ — next: astro-blood dev ${name}")
 }
 
@@ -597,35 +740,67 @@ priv fn scaffold_layout() -> str {
 
 priv fn print_help() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("astro-blood — Astro rewritten in pure Blood")
-    std.sys.Stdio.eprintln("  new <name>          scaffold a starter site")
+    std.sys.Stdio.eprintln("  new <name> [--static|--dynamic] scaffold a starter site")
     std.sys.Stdio.eprintln("  gen [dir]           regenerate routes.gen.blood")
     std.sys.Stdio.eprintln("  dev [dir]           dev server with watch-restart")
-    std.sys.Stdio.eprintln("  build [dir]         prerender dist/ (incremental)")
+    std.sys.Stdio.eprintln("  build [dir]         prerender dist/ (mode=static/dynamic: no native compile)")
+    std.sys.Stdio.eprintln("  serve [dir] [port]  dynamic-mode server (sessions/actions/API); static: preview")
     std.sys.Stdio.eprintln("  preview [dir] [port] serve dist/ statically")
-    std.sys.Stdio.eprintln("  check [dir]         validate routes/content/env")
+    std.sys.Stdio.eprintln("  check [dir]         validate routes/content/env/config")
+    std.sys.Stdio.eprintln("  hash-password <salt> argon2id hex of $$ASTRO_PASSWORD (site.dynamic users=)")
 }
 
 pub fn main() fails { std.sys.IoError, std.os.Errno } {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, LibcSystem } {
         let args = std.os.args()
         let command: str = arg_or(args, 0, "help")
         if command == "new" {
             let name: str = arg_or(args, 1, "my-astro-site")
-            cmd_new(name)?
+            if arg_or(args, 2, "") == "--static" {
+                cmd_new_static(name)?
+            } else if arg_or(args, 2, "") == "--dynamic" {
+                cmd_new_dynamic(name)?
+            } else {
+                cmd_new(name)?
+            }
+        } else if command == "hash-password" {
+            let password: str = std.sys.Env.var("ASTRO_PASSWORD") ?? ""
+            if password.is_empty() {
+                std.sys.Stdio.eprintln("hash-password: set ASTRO_PASSWORD (never put the password in argv)")
+                LibcSystem.exit(1)
+            }
+            std.sys.Stdio.write_out("${dyn_hash_password(password, arg_or(args, 1, "astro-blood"))}\n")?
         } else if command == "gen" || command == "dev" || command == "build"
-            || command == "preview" || command == "check" {
+            || command == "preview" || command == "check" || command == "serve" {
             let dir: str = arg_or(args, 1, ".")
             let cfg: Config = load_config(dir)
             if command == "gen" {
                 let _ = run_gen(cfg)?
             } else if command == "dev" {
-                cmd_dev(cfg)?
+                // The watcher lives in the separate dev binary so
+                // this CLI stays cheap to cold-compile (cli/dev.blood).
+                // A release installs astro-blood-dev beside this
+                // binary on PATH; forward to it when present.
+                if !run_cmd(["astro-blood-dev", dir.clone()], ".", []) {
+                    std.sys.Stdio.eprintln("astro-blood dev: astro-blood-dev not found on PATH — use scripts/astro-blood.sh dev ${dir} (or blood run astro_cli.dev.main -- ${dir})")
+                }
             } else if command == "build" {
-                let _ = cmd_build(cfg)?
+                if !cmd_build(cfg)? { LibcSystem.exit(1) }
             } else if command == "preview" {
-                cmd_preview(cfg, arg_or(args, 2, cfg.port.clone()))?
-            } else {
-                let _ = cmd_check(cfg)
+                cmd_preview(cfg, arg_or(args, 2, cfg.port.clone()), false)?
+            } else if command == "serve" {
+                if cfg.mode == "dynamic" {
+                    provide { std.tasks.PoolTasks } {
+                        cmd_serve_dynamic(cfg, arg_or(args, 2, cfg.port.clone()))?
+                    }
+                } else if cfg.mode == "static" {
+                    cmd_preview(cfg, arg_or(args, 2, cfg.port.clone()), false)?
+                } else {
+                    std.sys.Stdio.eprintln("astro-blood serve: mode=dynamic sites only (Blood-app sites: astro-blood dev, or run the built server binary)")
+                    LibcSystem.exit(1)
+                }
+            } else if cmd_check(cfg) > 0 {
+                LibcSystem.exit(1)
             }
         } else {
             print_help()

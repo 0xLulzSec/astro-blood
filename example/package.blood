@@ -1,6 +1,6 @@
 Package {
     name: "example"
-    version: "1.1.0"
+    version: "1.2.0"
     entry: "example.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]

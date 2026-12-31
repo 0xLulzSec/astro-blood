@@ -1,0 +1,13 @@
+# Dynamic features on top of the equivalent bench content:
+# sessions (argon2id login demo/astro-blood), guestbook action
+# + store, API routes, guard, server island. Interpreted by
+# the prebuilt CLI binary — cold build compiles nothing.
+api GET /api/health json={"ok":true}
+api GET /api/now json={"now":{{now}}}
+api GET /api/me session=user
+api GET /api/guestbook store=guestbook
+api POST /api/echo echo
+action guestbook kind=append store=guestbook fields=name,message required=name,message redirect=/guestbook
+action login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account
+action logout kind=logout redirect=/
+guard /account redirect=/login

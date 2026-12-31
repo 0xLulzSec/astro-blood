@@ -1,0 +1,620 @@
+{
+ "astro-blood": {
+  "build_s": 0.12,
+  "build_runs": [
+   0.62,
+   0.12,
+   0.12
+  ],
+  "home_js_bytes": 56,
+  "home_html_bytes": 191,
+  "dist_bytes": 3367,
+  "cold_start_s": 0.02,
+  "rss_bytes": 3334144,
+  "serve": {
+   "/": {
+    "rps": 20697,
+    "p50": 1.3,
+    "p99": 5.2,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 21320.0,
+      "p50": 1.3,
+      "p99": 4.2,
+      "errors": 0,
+      "requests": 106598
+     },
+     {
+      "rps": 20697.0,
+      "p50": 1.3,
+      "p99": 5.2,
+      "errors": 0,
+      "requests": 103487
+     },
+     {
+      "rps": 13458.0,
+      "p50": 1.3,
+      "p99": 41.7,
+      "errors": 0,
+      "requests": 67292
+     }
+    ]
+   },
+   "/about": {
+    "rps": 11551,
+    "p50": 1.5,
+    "p99": 39.5,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 11551.0,
+      "p50": 1.5,
+      "p99": 39.5,
+      "errors": 0,
+      "requests": 57757
+     },
+     {
+      "rps": 7181.0,
+      "p50": 1.6,
+      "p99": 62.5,
+      "errors": 0,
+      "requests": 35906
+     },
+     {
+      "rps": 16483.0,
+      "p50": 1.3,
+      "p99": 14.0,
+      "errors": 0,
+      "requests": 82413
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 5109,
+    "p50": 1.9,
+    "p99": 66.9,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 17710.0,
+      "p50": 1.4,
+      "p99": 18.0,
+      "errors": 0,
+      "requests": 88548
+     },
+     {
+      "rps": 4643.0,
+      "p50": 1.9,
+      "p99": 67.8,
+      "errors": 0,
+      "requests": 23215
+     },
+     {
+      "rps": 5109.0,
+      "p50": 1.9,
+      "p99": 66.9,
+      "errors": 0,
+      "requests": 25546
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 3215360
+ },
+ "Astro": {
+  "build_s": 2.88,
+  "build_runs": [
+   3.7,
+   2.57,
+   2.88
+  ],
+  "home_js_bytes": 84,
+  "home_html_bytes": 233,
+  "dist_bytes": 494123,
+  "cold_start_s": 0.3,
+  "rss_bytes": 88571904,
+  "serve": {
+   "/": {
+    "rps": 3351,
+    "p50": 3.4,
+    "p99": 66.1,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 8006.0,
+      "p50": 2.4,
+      "p99": 38.0,
+      "errors": 0,
+      "requests": 40028
+     },
+     {
+      "rps": 2780.0,
+      "p50": 3.4,
+      "p99": 83.8,
+      "errors": 0,
+      "requests": 13899
+     },
+     {
+      "rps": 3351.0,
+      "p50": 4.7,
+      "p99": 66.1,
+      "errors": 0,
+      "requests": 16757
+     }
+    ]
+   },
+   "/about": {
+    "rps": 4185,
+    "p50": 4.7,
+    "p99": 49.7,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 4185.0,
+      "p50": 4.7,
+      "p99": 49.7,
+      "errors": 0,
+      "requests": 20923
+     },
+     {
+      "rps": 349.0,
+      "p50": 89.2,
+      "p99": 291.3,
+      "errors": 0,
+      "requests": 1746
+     },
+     {
+      "rps": 5383.0,
+      "p50": 3.1,
+      "p99": 42.2,
+      "errors": 0,
+      "requests": 26915
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 2487,
+    "p50": 4.8,
+    "p99": 70.6,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 6529.0,
+      "p50": 3.1,
+      "p99": 33.9,
+      "errors": 0,
+      "requests": 32644
+     },
+     {
+      "rps": 1135.0,
+      "p50": 11.6,
+      "p99": 91.9,
+      "errors": 0,
+      "requests": 5673
+     },
+     {
+      "rps": 2487.0,
+      "p50": 4.8,
+      "p99": 70.6,
+      "errors": 0,
+      "requests": 12433
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 105762816
+ },
+ "Next SSG": {
+  "build_s": 5.55,
+  "build_runs": [
+   7.45,
+   5.55,
+   4.92
+  ],
+  "home_js_bytes": 515,
+  "home_html_bytes": 1462,
+  "dist_bytes": 9954368,
+  "cold_start_s": 0.54,
+  "rss_bytes": 98541568,
+  "serve": {
+   "/": {
+    "rps": 3998,
+    "p50": 5.4,
+    "p99": 50.4,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 3998.0,
+      "p50": 5.3,
+      "p99": 50.4,
+      "errors": 0,
+      "requests": 19991
+     },
+     {
+      "rps": 856.0,
+      "p50": 15.8,
+      "p99": 184.2,
+      "errors": 0,
+      "requests": 4281
+     },
+     {
+      "rps": 4237.0,
+      "p50": 5.4,
+      "p99": 41.4,
+      "errors": 0,
+      "requests": 21187
+     }
+    ]
+   },
+   "/about": {
+    "rps": 747,
+    "p50": 19.2,
+    "p99": 167.3,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 2743.0,
+      "p50": 5.6,
+      "p99": 60.7,
+      "errors": 0,
+      "requests": 13714
+     },
+     {
+      "rps": 454.0,
+      "p50": 79.9,
+      "p99": 208.6,
+      "errors": 0,
+      "requests": 2269
+     },
+     {
+      "rps": 747.0,
+      "p50": 19.2,
+      "p99": 167.3,
+      "errors": 0,
+      "requests": 3737
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 816,
+    "p50": 18.2,
+    "p99": 98.2,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 4279.0,
+      "p50": 5.3,
+      "p99": 37.0,
+      "errors": 0,
+      "requests": 21395
+     },
+     {
+      "rps": 816.0,
+      "p50": 18.2,
+      "p99": 98.2,
+      "errors": 0,
+      "requests": 4079
+     },
+     {
+      "rps": 550.0,
+      "p50": 65.6,
+      "p99": 171.2,
+      "errors": 0,
+      "requests": 2748
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 212856832
+ },
+ "Nuxt SSG": {
+  "build_s": 10.56,
+  "build_runs": [
+   14.8,
+   10.56,
+   9.85
+  ],
+  "home_js_bytes": 193779,
+  "home_html_bytes": 1129,
+  "dist_bytes": 1530714,
+  "cold_start_s": 0.18,
+  "rss_bytes": 78204928,
+  "serve": {
+   "/": {
+    "rps": 6023,
+    "p50": 3.6,
+    "p99": 33.1,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 6938.0,
+      "p50": 2.9,
+      "p99": 33.1,
+      "errors": 0,
+      "requests": 34688
+     },
+     {
+      "rps": 773.0,
+      "p50": 17.2,
+      "p99": 168.5,
+      "errors": 0,
+      "requests": 3866
+     },
+     {
+      "rps": 6023.0,
+      "p50": 3.6,
+      "p99": 29.5,
+      "errors": 0,
+      "requests": 30115
+     }
+    ]
+   },
+   "/about": {
+    "rps": 661,
+    "p50": 23.0,
+    "p99": 188.7,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 3905.0,
+      "p50": 4.2,
+      "p99": 57.1,
+      "errors": 0,
+      "requests": 19524
+     },
+     {
+      "rps": 357.0,
+      "p50": 90.5,
+      "p99": 297.7,
+      "errors": 0,
+      "requests": 1784
+     },
+     {
+      "rps": 661.0,
+      "p50": 23.0,
+      "p99": 188.7,
+      "errors": 0,
+      "requests": 3304
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 1399,
+    "p50": 9.4,
+    "p99": 83.4,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 5887.0,
+      "p50": 3.8,
+      "p99": 38.1,
+      "errors": 0,
+      "requests": 29436
+     },
+     {
+      "rps": 1088.0,
+      "p50": 10.5,
+      "p99": 104.1,
+      "errors": 0,
+      "requests": 5438
+     },
+     {
+      "rps": 1399.0,
+      "p50": 9.4,
+      "p99": 83.4,
+      "errors": 0,
+      "requests": 6997
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 75137024
+ },
+ "Hugo": {
+  "build_s": 0.06,
+  "build_runs": [
+   0.25,
+   0.06,
+   0.05
+  ],
+  "home_js_bytes": 56,
+  "home_html_bytes": 240,
+  "dist_bytes": 436,
+  "cold_start_s": 0.09,
+  "rss_bytes": 52228096,
+  "serve": {
+   "/": {
+    "rps": 8165,
+    "p50": 2.1,
+    "p99": 50.0,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 9845.0,
+      "p50": 1.4,
+      "p99": 50.0,
+      "errors": 0,
+      "requests": 49223
+     },
+     {
+      "rps": 2477.0,
+      "p50": 4.3,
+      "p99": 74.1,
+      "errors": 0,
+      "requests": 12386
+     },
+     {
+      "rps": 8165.0,
+      "p50": 2.1,
+      "p99": 48.0,
+      "errors": 0,
+      "requests": 40826
+     }
+    ]
+   },
+   "/about": {
+    "rps": 2550,
+    "p50": 4.4,
+    "p99": 77.3,
+    "errors": 52883,
+    "runs": [
+     {
+      "rps": 5859.0,
+      "p50": 2.4,
+      "p99": 61.1,
+      "errors": 29294,
+      "requests": 29294
+     },
+     {
+      "rps": 2168.0,
+      "p50": 5.4,
+      "p99": 78.4,
+      "errors": 10840,
+      "requests": 10840
+     },
+     {
+      "rps": 2550.0,
+      "p50": 4.4,
+      "p99": 77.3,
+      "errors": 12749,
+      "requests": 12749
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 3367,
+    "p50": 3.2,
+    "p99": 69.9,
+    "errors": 90388,
+    "runs": [
+     {
+      "rps": 12175.0,
+      "p50": 1.4,
+      "p99": 45.5,
+      "errors": 60875,
+      "requests": 60875
+     },
+     {
+      "rps": 3367.0,
+      "p50": 3.2,
+      "p99": 69.9,
+      "errors": 16833,
+      "requests": 16833
+     },
+     {
+      "rps": 2536.0,
+      "p50": 4.4,
+      "p99": 78.2,
+      "errors": 12680,
+      "requests": 12680
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 36442112
+ },
+ "Eleventy": {
+  "build_s": 0.49,
+  "build_runs": [
+   0.93,
+   0.49,
+   0.43
+  ],
+  "home_js_bytes": 56,
+  "home_html_bytes": 192,
+  "dist_bytes": 387,
+  "cold_start_s": 0.51,
+  "rss_bytes": 105832448,
+  "serve": {
+   "/": {
+    "rps": 2533,
+    "p50": 6.4,
+    "p99": 87.6,
+    "errors": 0,
+    "runs": [
+     {
+      "rps": 1910.0,
+      "p50": 6.4,
+      "p99": 121.5,
+      "errors": 0,
+      "requests": 9552
+     },
+     {
+      "rps": 2533.0,
+      "p50": 6.4,
+      "p99": 87.6,
+      "errors": 0,
+      "requests": 12667
+     },
+     {
+      "rps": 4344.0,
+      "p50": 5.6,
+      "p99": 36.6,
+      "errors": 0,
+      "requests": 21721
+     }
+    ]
+   },
+   "/about": {
+    "rps": 2275,
+    "p50": 4.2,
+    "p99": 85.7,
+    "errors": 34260,
+    "runs": [
+     {
+      "rps": 1101.0,
+      "p50": 9.8,
+      "p99": 111.5,
+      "errors": 5503,
+      "requests": 5503
+     },
+     {
+      "rps": 2275.0,
+      "p50": 4.2,
+      "p99": 85.7,
+      "errors": 11377,
+      "requests": 11377
+     },
+     {
+      "rps": 3476.0,
+      "p50": 3.5,
+      "p99": 73.7,
+      "errors": 17380,
+      "requests": 17380
+     }
+    ]
+   },
+   "/blog/hello-astro-blood": {
+    "rps": 1906,
+    "p50": 5.4,
+    "p99": 89.3,
+    "errors": 41095,
+    "runs": [
+     {
+      "rps": 4607.0,
+      "p50": 3.0,
+      "p99": 66.2,
+      "errors": 23034,
+      "requests": 23034
+     },
+     {
+      "rps": 1906.0,
+      "p50": 5.4,
+      "p99": 91.0,
+      "errors": 9529,
+      "requests": 9529
+     },
+     {
+      "rps": 1706.0,
+      "p50": 6.3,
+      "p99": 89.3,
+      "errors": 8532,
+      "requests": 8532
+     }
+    ]
+   }
+  },
+  "rss_bytes_after_load": 204599296
+ }
+}

@@ -7,6 +7,19 @@ connections), interleaved rounds, median reported.
 
 Usage: python3 bench/run_bench.py [--skip-build] [--dur 5] [--rounds 3]
 Writes bench/results.json and prints a markdown table.
+
+astro-blood builds through its own CLI (scripts/astro-blood.sh
+build bench, cached native CLI binary + compile cache, like
+Hugo's prebuilt binary / installed node_modules for the JS
+frameworks). For honesty the harness also records
+force_build_s (ASTRO_FORCE_BUILD=1: full native recompile,
+warm Blood store), direct_build_s (raw `blood build` +
+prerender, bypassing the CLI compile cache), static_build_s
+(mode=static template site bench-static/, byte-identical dist,
+rendered by the CLI binary with no site compile), and
+cold_build_s / cold_static_build_s (fresh HOME = clean Blood
+store, no cached CLI/server binaries: the first build on a
+clean machine), median of 3 where repeated.
 """
 import argparse, json, os, re, shutil, signal, statistics, subprocess
 import sys, time, urllib.request
@@ -22,12 +35,11 @@ ENV = {**os.environ, "NODE_OPTIONS": "--max-old-space-size=1536",
 #              js_root=path for resolving /src.js, serve=(cmd,cwd,env), port)
 FW = {
     "astro-blood": dict(
-        build=[[BLOOD, "build", "bench.main", "-o", "/tmp/bench-blood"],
-               ["/tmp/bench-blood"]],
-        build_env={"PRERENDER": "1", "DIST_DIR": "bench/dist"},
+        build=[["scripts/astro-blood.sh", "build", "bench"]],
         build_cwd=ROOT, clean=["bench/dist"],
         dist="bench/dist", home_html="bench/dist/index.html", js_root="bench/dist",
-        serve=(["/tmp/bench-blood"], ROOT, {"PORT": "14401", "WORKERS": "8"}),
+        serve=([".astro-cache/astro-blood-server-bench-main"], ROOT,
+               {"PORT": "14401", "WORKERS": "8"}),
         port=14401),
     "Astro": dict(
         build=[["./node_modules/.bin/astro", "build"]],
@@ -71,6 +83,11 @@ FW = {
         port=14406),
 }
 ENDPOINTS = ["/", "/about", "/blog/hello-astro-blood"]
+# Hugo/Eleventy dev servers canonicalise to trailing-slash URLs
+# (301 otherwise); measure their canonical path, note it in results.
+SLASH = {"Hugo", "Eleventy"}
+def ep_path(name, ep):
+    return ep + "/" if name in SLASH and ep != "/" else ep
 
 
 def run(cmd, cwd, env=None, timeout=900):
@@ -104,6 +121,8 @@ def home_js(fw):
         src = re.search(r'src="([^"]+)"', attrs)
         if src:
             p = src.group(1).split("?")[0].lstrip("/")
+            if p.startswith("_next/"):  # Next serves .next/ at /_next/
+                p = p[len("_next/"):]
             fp = os.path.join(ROOT, fw["js_root"], p)
             if os.path.exists(fp):
                 total += os.path.getsize(fp)
@@ -192,6 +211,55 @@ def main():
     results = {name: {} for name in FW}
 
     if not args.skip_build:
+        # astro-blood honesty extras: full recompile + raw
+        # blood build/prerender without the CLI compile cache.
+        fw = FW["astro-blood"]
+        # Cold builds first (they delete the cached binaries the
+        # warm measurements below then rebuild).
+        def cold_build(site):
+            home = "/tmp/astro-blood-cold-home"
+            shutil.rmtree(home, ignore_errors=True)
+            os.makedirs(home)
+            shutil.rmtree(os.path.join(ROOT, ".astro-cache"),
+                          ignore_errors=True)
+            shutil.rmtree(os.path.join(ROOT, site, "dist"),
+                          ignore_errors=True)
+            return run(["scripts/astro-blood.sh", "build", site],
+                       ROOT, {"HOME": home})
+        for key, site in [("cold_build_s", "bench"),
+                          ("cold_static_build_s", "bench-static")]:
+            results["astro-blood"][key] = round(cold_build(site), 3)
+            print(f"astro-blood: {key} {results['astro-blood'][key]}s")
+        static_times = []
+        for _ in range(3):
+            shutil.rmtree(os.path.join(ROOT, "bench-static/dist"),
+                          ignore_errors=True)
+            static_times.append(run(
+                ["scripts/astro-blood.sh", "build", "bench-static"], ROOT))
+        results["astro-blood"]["static_build_s"] = round(
+            statistics.median(static_times), 3)
+        results["astro-blood"]["static_build_runs"] = [
+            round(t, 3) for t in static_times]
+        print(f"astro-blood: static build median "
+              f"{results['astro-blood']['static_build_s']}s {static_times}")
+        for c in fw["clean"]:
+            shutil.rmtree(os.path.join(ROOT, c), ignore_errors=True)
+        results["astro-blood"]["force_build_s"] = round(
+            run(["scripts/astro-blood.sh", "build", "bench"], ROOT,
+                {"ASTRO_FORCE_BUILD": "1"}), 3)
+        print(f"astro-blood: force build {results['astro-blood']['force_build_s']}s")
+        direct = []
+        for _ in range(3):
+            for c in fw["clean"]:
+                shutil.rmtree(os.path.join(ROOT, c), ignore_errors=True)
+            t = run([BLOOD, "build", "bench.main", "-o", "/tmp/bench-blood-direct"], ROOT)
+            t += run(["/tmp/bench-blood-direct"], ROOT,
+                     {"PRERENDER": "1", "DIST_DIR": "bench/dist"})
+            direct.append(t)
+        results["astro-blood"]["direct_build_s"] = round(statistics.median(direct), 3)
+        results["astro-blood"]["direct_build_runs"] = [round(t, 3) for t in direct]
+        print(f"astro-blood: direct build median "
+              f"{results['astro-blood']['direct_build_s']}s {direct}")
         for name, fw in FW.items():
             times = []
             for _ in range(3):
@@ -201,8 +269,8 @@ def main():
                 for cmd in fw["build"]:
                     t += run(cmd, fw["build_cwd"], fw.get("build_env"))
                 times.append(t)
-            results[name]["build_s"] = round(statistics.median(times), 2)
-            results[name]["build_runs"] = [round(t, 2) for t in times]
+            results[name]["build_s"] = round(statistics.median(times), 3)
+            results[name]["build_runs"] = [round(t, 3) for t in times]
             print(f"{name}: build median {results[name]['build_s']}s {times}")
 
     for name, fw in FW.items():
@@ -221,7 +289,7 @@ def main():
             finally:
                 stop(proc)
                 time.sleep(0.3)
-        results[name]["cold_start_s"] = round(statistics.median(times), 2)
+        results[name]["cold_start_s"] = round(statistics.median(times), 3)
         print(f"{name}: cold start median {results[name]['cold_start_s']}s")
 
     # Serving: all up, content check, warmup, interleaved rounds.
@@ -230,7 +298,7 @@ def main():
         for name, fw in FW.items():
             wait_up(fw["port"])
             for ep in ENDPOINTS:
-                status, body = fetch(fw["port"], ep)
+                status, body = fetch(fw["port"], ep_path(name, ep))
                 assert status == 200, (name, ep, status)
                 if ep == "/":
                     assert b"Count:" in body and b"<h1>Home</h1>" in body, name
@@ -242,7 +310,7 @@ def main():
             for rnd in range(args.rounds):
                 order = names[rnd % len(names):] + names[:rnd % len(names)]
                 for name in order:
-                    per[name].append(load(FW[name]["port"], ep, args.dur))
+                    per[name].append(load(FW[name]["port"], ep_path(name, ep), args.dur))
                     print(f"{ep} r{rnd} {name}: {per[name][-1]}")
             for name in names:
                 runs = per[name]

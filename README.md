@@ -4,9 +4,9 @@
 
 **Astro, rewritten in pure [Blood](https://blood-lang.org).**
 
-[![version](https://img.shields.io/badge/version-1.1.0-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.1.0)
+[![version](https://img.shields.io/badge/version-1.2.0-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.2.0)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-black)](https://blood-lang.org)
-[![tests](https://img.shields.io/badge/tests-51%2F51-brightgreen)](#testing)
+[![tests](https://img.shields.io/badge/tests-60%2F60-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-0xLulzSec-ea4aaa)](https://github.com/sponsors/0xLulzSec)
 
@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.1.0**, built and tested on Blood 0.0.28 (52/52 tests).
+> **Status: v1.2.0**, built and tested on Blood 0.0.28 (60/60 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -124,9 +124,31 @@ service), `astro-remote` (remote content + HTTPS).
 | Dev toolbar | Full dev toolbar | Route/locale/render-ms/island-count bar (`ASTRO_DEV=1`) |
 | Adapters | Cloudflare, Vercel, Netlify, Node, … | Static + plain VPS (systemd/nginx) |
 | Ecosystem | npm integrations (Tailwind, …) | None — Blood packages only |
-| Maturity | Production, years of development | v1.1.0 on pre-alpha Blood; honest limits below |
+| Maturity | Production, years of development | v1.2.0 on pre-alpha Blood; honest limits below |
 
 ## Quick start
+
+### Prebuilt release (no Blood needed for static/dynamic sites)
+
+Download the release tarball/zip for your platform, verify it
+against the published `SHA256SUMS`, extract, and run
+`./install.sh` — it puts `astro-blood` + `astro-blood-dev` in
+`~/.local/bin` and the primed Blood cache in
+`~/.cache/astro-blood/primed` (the CLI finds it by itself).
+Static sites, dynamic config sites (`mode=dynamic`, below —
+sessions/actions/API interpreted by the binary itself),
+`preview`, `check`, and `new --static/--dynamic` then work
+with no Blood and no Node installed, and a first static or
+dynamic build on a clean machine takes ~1-2 ms (Hugo: 22 ms
+on the same content/box; see BENCHMARK.md). Blood-app builds/dev
+additionally need Blood 0.0.28 on PATH; the primed cache
+carries the package mirror and cuts that first native compile
+from ~8.3 s to ~3.8 s measured (~1.2 s with
+`ASTRO_BUILD_DEV=1`). Maintainers build the package with
+`scripts/release.sh [version]` (binaries + primed cache +
+checksums into `dist-release/`).
+
+### From source
 
 Requires Blood 0.0.28 (`blood --version`).
 
@@ -141,7 +163,7 @@ cd my-site
 ```
 
 The scaffold depends on
-`github:0xLulzSec/astro-blood@v1.1.0` (`--path astro`) — core only,
+`github:0xLulzSec/astro-blood@v1.2.0` (`--path astro`) — core only,
 no native code, so it builds and serves standalone. Add `astro-db`,
 `astro-image`, or `astro-remote` from the same repo/tag when you
 need them. For framework development, `ASTRO_BLOOD_PATH` overrides
@@ -172,10 +194,14 @@ blood test
 
 | Command | What it does |
 | --- | --- |
-| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.1.0 tag |
+| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.2.0 tag |
+| `new <name> --static` | Scaffold a static template site (below), no Blood package needed |
+| `new <name> --dynamic` | Scaffold a dynamic config site (below), no Blood package needed |
+| `serve [dir] [port]` | Dynamic-mode server (sessions/actions/API); static mode: preview |
+| `hash-password <salt>` | Argon2id hex of `$ASTRO_PASSWORD` for `site.dynamic` `users=` |
 | `gen` | Scan `src/pages/**/*.blood`, regenerate `routes.gen.blood` |
-| `dev` | Codegen + dev server with watch-restart and dev toolbar |
-| `build` | Codegen + compile + incremental prerender to `dist/` |
+| `dev` | Codegen + dev server with watch-restart and dev toolbar (separate dev binary, below) |
+| `build` | Codegen + compile + incremental prerender to `dist/`; `mode=static`/`mode=dynamic` render templates with no compile |
 | `preview` | Serve `dist/` statically (correct 404 handling) |
 | `check` | Validate routes freshness, content frontmatter, env sanity |
 | `help` | Usage |
@@ -183,7 +209,8 @@ blood test
 Per-project settings live in `astro-blood.config` (see
 `example/astro-blood.config`): `entry`, `root`, `pages`,
 `routes_out`, `run_dir`, `dist`, `content`, `port`, plus build
-switches — `codegen=false` (manual routing, skip gen),
+switches — `mode=static` (template site, below), `layout`,
+`public`, `site_url`, `codegen=false` (manual routing, skip gen),
 `compress_html`, `adapter_files`, `emit_404`, `emit_headers`,
 `emit_sitemap`, `emit_robots`, `emit_rss`, `incremental`,
 `prerender_log`. The CLI passes the switches to the prerender
@@ -191,11 +218,157 @@ run as `ASTRO_*` env; the app applies them with
 `app.apply_build_env()` in `main()` before prerendering (the
 example, bench, and scaffold do). The wrapper
 `scripts/astro-blood.sh` runs a cached native CLI binary
-(`.astro-cache/astro-blood-cli`, rebuilt when `cli/main.blood`
-changes), and `build` skips the native compile when sources are
-unchanged (per-entry binary + stamp in `.astro-cache/`;
-`ASTRO_FORCE_BUILD=1` rehashes and recompiles).
+(`.astro-cache/astro-blood-cli`, rebuilt when `cli/main.blood` /
+`cli/static.blood` changes), and `build` skips the native compile
+when sources are unchanged (per-entry binary + stamp in
+`.astro-cache/`; `ASTRO_FORCE_BUILD=1` rehashes and recompiles).
+On a cold dynamic build the wrapper pre-compiles the site binary
+in parallel with the CLI binary against the same Blood store.
+`ASTRO_BLOOD_DB=/path` / `ASTRO_BLOOD_CACHE=/path` point every
+compile (CLI, site, dev) at one shared Blood store + object
+cache (the object cache is the dominant cold-build cost);
+`scripts/prime-cache.sh` primes both into
+`~/.cache/astro-blood/primed` for release packaging
+(`scripts/release.sh` ships it with the prebuilt CLI/dev
+binaries), and both the wrapper and the prebuilt CLI binary
+auto-use that location. Honest scope: the shipped CLI binary
+is the Hugo-prebuilt equivalent for static sites (1-2 ms cold
+build); the shipped primed cache only partly transfers to
+another machine (Blood keys cached objects by compiler/host
+identity), cutting a first dynamic compile ~8.3 s -> ~3.8 s
+rather than to the ~0.6-1.3 s a same-machine primed cache
+gives — see BENCHMARK.md release round.
+`ASTRO_BUILD_DEV=1` compiles the
+site binary unoptimised (faster cold compile, slower serving).
 
+The dev watcher is a separate binary (`astro_cli.dev.main`,
+`.astro-cache/astro-blood-dev`, built on demand by the wrapper):
+watch-restart needs `std.sys.Process`/`Signals`, whose machinery
+(~1,100 compiler units) would otherwise be compiled into the
+everyday CLI on every cold build. The main CLI runs child
+commands through libc `system()` with shell-quoted arguments
+instead of `std.sys.spawn_io` for the same reason. Direct use:
+`blood run astro_cli.dev.main -- [dir]`.
+
+### Static template mode (`mode=static`)
+
+Hugo-style content sites whose pages are `.html`/`.md` templates,
+rendered by the CLI binary itself — **building compiles no site
+code at all**, so a cold build is just the (cached or shipped)
+CLI binary rendering templates, like Hugo. Blood-app mode above
+remains the full framework (SSR, actions, sessions, DB);
+static mode is for sites that do not need server code.
+
+```ini
+# astro-blood.config
+mode=static
+pages=src/pages
+layout=src/layouts/main.html
+public=public
+dist=dist
+```
+
+`src/pages/index.html` -> `/`, `about.md` -> `/about`,
+`blog/index.md` -> `/blog`, `blog/hello.md` -> `/blog/hello`,
+`404.html` -> `dist/404.html`; `public/**` is copied verbatim.
+Pages take frontmatter (`--- title: … ---`, `draft: true` skips);
+the layout wraps pages that are not full HTML documents.
+Placeholders: `{{content}}`, `{{title}}` and any frontmatter
+key (HTML-escaped), `{{counter}}` / `{{counter:N}}` for the
+inline counter island. Markdown is a subset (headings,
+paragraphs, lists, tables, blockquotes, fenced code,
+links/images, bold/italic/code) — use Blood-app mode for full
+GFM/MDX. Raw HTML in markdown is escaped, never passed
+through, in every mode; pages that need authored markup use
+an `.html` template. Output is minified unless
+`compress_html=false`, adapter files (404/`_headers`/sitemap/
+robots/RSS from dated frontmatter) follow the same
+`adapter_files`/`emit_*` switches, and unchanged outputs are
+not rewritten. `dev` rebuilds on template change and serves;
+`check` validates pages. Scaffold one with
+`astro-blood new my-site --static`. The benchmark's static site
+(`bench-static/`, byte-identical dist to the Blood-app bench
+site) builds in ~2 ms warm; see BENCHMARK.md for cold numbers.
+
+
+### Dynamic config mode (`mode=dynamic`)
+
+The Hugo move applied to dynamic sites: **the prebuilt
+`astro-blood` binary is the server template**, and the site
+is data it interprets — `site.dynamic` directives plus
+`src/pages` templates. Building or serving compiles no site
+code, so a first build on a clean machine (no Blood, no
+Node) is ~1.2 ms measured, vs Hugo's 22 ms and vs ~3.8 s for
+a first Blood-app compile with the shipped primed cache
+(BENCHMARK.md, dynamic-mode round; the bench site's dist is
+byte-identical to the static/Blood-app bench dist).
+
+```ini
+# astro-blood.config
+mode=dynamic
+pages=src/pages
+layout=src/layouts/main.html
+public=public
+dist=dist
+port=4321
+# optional: dynamic=site.dynamic session_ttl=86400
+#           persist=true store_file=.astro-cache/dynamic-store.tsv
+```
+
+```
+# site.dynamic — one directive per line
+api GET /api/health json={"ok":true}
+api GET /api/now json={"now":{{now}}}
+api GET /api/me session=user
+api GET /api/guestbook store=guestbook
+api POST /api/echo echo
+action guestbook kind=append store=guestbook fields=name,message required=name,message redirect=/guestbook
+action login kind=login users=demo:<salt>:<argon2id-hex> redirect=/account
+action logout kind=logout redirect=/
+guard /account redirect=/login
+```
+
+Pages are file-routed templates like static mode
+(`[slug]` -> `{slug}` param); frontmatter `prerender: true`
+renders to `dist/` at build, the rest render per request
+(SSR), `guard: /login` requires a session. Placeholders
+beyond static mode: `{{session:key}}`, `{{query:key}}`,
+`{{param:key}}`, `{{now}}`, `{{count:store}}`,
+`{{counter}}` (island), `{{island:name}}` (client island
+from `public/islands/name.js`), `{{server:name}}` (server
+island fragment from `src/islands/name.html`, fetched from
+`/_server-island/name` with full session/store context),
+`{{#if session:user}}...{{else}}...{{/if}}`, and
+`{{#each store:guestbook}}<li>{{name}}: {{message}}</li>{{/each}}`
+(values HTML-escaped; island names are plain file stems —
+letters, digits, `-`, `_`, nested with `/` — anything else
+stays an unrendered placeholder). Actions POST to `/_actions/<name>`
+with the Blood-app contract: plain form without JS (PRG
+`?ok=1` / `?error=...`), JSON fetch gets `{ok,message,errors}`
+with 422 on validation failure; `/_astro/actions.js` and
+`/_astro/islands.js` are the built-in loaders. Sessions are
+the Blood-app shape: `astro_session` cookie (httpOnly,
+SameSite=Lax, TTL), 32 CSPRNG bytes, in-memory across the
+8-worker pool, argon2id-verified `kind=login` (hash with
+`ASTRO_PASSWORD=... astro-blood hash-password <salt>`),
+guards redirect when logged out. Append stores persist to a
+small TSV file across restarts; sessions do not. Templates
+and config are re-read per request, so `dev` and `serve`
+are the same interpreter and edits are live. `build`
+validates the config (bad directives fail the build),
+renders prerendered pages + public + adapter files, and
+writes `.astro-cache/dynamic-manifest.json`. Scaffold one
+with `astro-blood new my-site --dynamic`; `bench-dynamic/`
+is the benchmark site.
+
+Honest scope: this is a declarative subset, not arbitrary
+server code — API kinds are json/session/store/echo, action
+kinds append/login/logout/session; no custom handlers,
+middleware, DB/SQLite, i18n, MDX components, or image
+service. Sites that need those use Blood-app mode below
+and pay its first native compile. The store file is
+rewritten atomically per append (small stores), and
+interpreter serving throughput is not benchmarked.
 
 ## Routing
 
@@ -301,7 +474,7 @@ passes through. Link and image URLs are allowlisted: `http`,
 `https`, `mailto` and `tel` schemes, schemeless URLs, and
 `data:` raster images pass; everything else (including
 obfuscated `javascript:` and scriptable `data:` URLs) becomes
-`#`.
+`#`. The same policy applies to static/dynamic markdown.
 
 `.mdx` entries embed components in the markdown:
 
@@ -468,8 +641,8 @@ resizes/transcodes files under `public/` (vendored stb compiled
 into the binary) with immutable cache headers and a traversal
 guard; corrupt input is 415. SVG passes through. Without
 astro-image, core answers 501 for `/_image`. The static adapter
-pre-generates real variants into `dist/_image/` (manifest records
-generated/copied/missing). No WebP/AVIF — stb has no WebP codec —
+pre-generates real variants into `dist/_image/` (the manifest
+records each variant's outcome). No WebP/AVIF — stb has no WebP codec —
 and no EXIF handling.
 
 ## RSS and sitemap
@@ -663,7 +836,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 52/52 on Blood 0.0.28
+blood test   # 60/60 on Blood 0.0.28
 ```
 
 Tests cover routing/codegen, islands, collections + schema,
@@ -695,8 +868,11 @@ caveats in [BENCHMARK.md](BENCHMARK.md).
 | dist size | **382 B** | 436 B | 494,122 B | 1,530,714 B | 387 B | 9,982,291 B |
 
 astro-blood leads build (warm CLI compile cache; a forced
-recompile is 0.034 s and the first-ever build 9.6 s — Hugo is
-still the fastest uncached builder), dist size (adapter files
+recompile is 0.034 s and the first-ever Blood-app build
+9.6 s — but static and dynamic config modes now cold-build
+in ~1 ms from the prebuilt binary with no compile at all,
+beating Hugo's 22 ms; see the dynamic-mode round in
+BENCHMARK.md), dist size (adapter files
 off, matching Hugo's `disableKinds` bench config; on by
 default they add 582 B), cold start, memory, and page weight;
 serving is astro-blood/Hugo at noise-level distance (Hugo took
@@ -753,6 +929,14 @@ the counter is a self-contained inline island
   guarded/action pages need the server adapter. Session tokens
   are 32 CSPRNG bytes; Blood's crypto is pre-alpha/unaudited
   upstream.
+- **Dynamic config mode is a declarative subset** (see above):
+  config-declared API/action kinds, guards, template
+  placeholders/conditionals/loops, islands — no custom
+  handlers, middleware, DB, i18n, MDX, or image service, and
+  its serving throughput is unbenchmarked. It exists so a
+  dynamic site's cold build is Hugo-class (~1.2 ms) without
+  pretending the Blood-app compile got faster; Blood-app
+  cold build is unchanged (~3.8 s primed cross-machine).
 - **i18n is routing + dictionaries only**: no locale content
   collections, pluralization, or Accept-Language negotiation.
 - **Middleware is before-only**: it can short-circuit and set
@@ -765,7 +949,7 @@ the counter is a self-contained inline island
   endpoint; the static adapter prerenders only the fallback.
   Prefetch uses `<link rel=prefetch>` (no Speculation Rules).
 - **Standalone scaffold fetches core `astro` only** from the
-  v1.1.0 tag; DB/image/remote are opt-in packages from the same
+  v1.2.0 tag; DB/image/remote are opt-in packages from the same
   repo. Verified with a local git tag without `sqlite3.c`:
   scaffold builds and serves.
 - Blood itself is pre-alpha; expect upstream breaking changes.
@@ -814,5 +998,5 @@ or by Anomaly/Blood.
 
 ---
 
-Built with [Blood](https://blood-lang.org) 0.0.28 · v1.1.0 ·
+Built with [Blood](https://blood-lang.org) 0.0.28 · v1.2.0 ·
 [Changelog](CHANGELOG.md) · [Deploy guide](docs/DEPLOY.md)

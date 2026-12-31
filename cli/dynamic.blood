@@ -1,0 +1,1591 @@
+namespace astro_cli
+
+// Dynamic config mode (mode=dynamic in astro-blood.config):
+// a prebuilt-server-binary template, Hugo-style, for sites that
+// need server behaviour. The shipped astro-blood binary itself
+// is the server: it reads astro-blood.config + site.dynamic +
+// src/pages templates at startup (and per request, so edits are
+// live) and interprets them — building or serving a dynamic
+// site compiles NO site code at all, so a cold build on a clean
+// machine is the binary rendering the prerendered pages and
+// validating the config (~ms, like static mode and Hugo),
+// instead of a first native Blood compile (seconds, and the
+// shipped primed object cache mostly misses cross-machine).
+//
+// What site.dynamic declares (one directive per line, # comments):
+//   api GET /api/health json={"ok":true}
+//   api GET /api/now json={"now":{{now}}}
+//   api GET /api/me session=user
+//   api GET /api/guestbook store=guestbook
+//   api POST /api/echo echo
+//   action guestbook kind=append store=guestbook \
+//       fields=name,message required=name,message redirect=/guestbook
+//   action login kind=login user_field=username pass_field=password \
+//       users=demo:<salt>:<argon2id-hex> redirect=/account
+//   action logout kind=logout redirect=/
+//   action prefs kind=session session_key=theme session_field=theme \
+//       redirect=/
+//   guard /account redirect=/login
+// Pages are file-routed templates like static mode
+// (src/pages/**.html|.md, [slug] -> {slug} param), frontmatter
+// title/prerender/guard/draft. prerender: true pages are
+// rendered to dist/ at build; the rest render per request
+// (SSR). Template placeholders beyond static mode:
+//   {{session:key}} {{query:key}} {{param:key}} {{now}}
+//   {{count:store}} {{counter}} / {{counter:N}} (island)
+//   {{island:name}} (client island, public/islands/name.js)
+//   {{server:name}} (server island, src/islands/name.html,
+//                    fetched from /_server-island/name)
+//   {{#if session:key}}...{{else}}...{{/if}}
+//   {{#each store:guestbook}}<li>{{name}}: {{message}}</li>{{/each}}
+// Actions POST to /_actions/<name>: plain form works without
+// JS (PRG redirect ?ok=1 / ?error=...), JSON fetch gets
+// {ok,message,errors} with 422 on validation failure — the
+// same contract as Blood-app actions. Sessions are the same
+// shape too: astro_session cookie (httpOnly, SameSite=Lax,
+// TTL), 32 CSPRNG bytes hex, in-memory store shared across
+// the worker pool, guards redirect when logged out.
+// Stores (action append targets) persist to a small TSV file
+// (.astro-cache/dynamic-store.tsv) so entries survive restarts;
+// sessions do not (same as Blood-app mode). This mode is a
+// declarative subset, not arbitrary server code: no custom
+// handlers/middleware/DB queries/i18n — sites that need those
+// use Blood-app mode and pay its compile. See README.
+
+pub struct DynApi {
+    pub method: str = "",
+    pub pattern: str = "",
+    // json | session | store | echo
+    pub kind: str = "",
+    // json template / session key / store name
+    pub arg: str = "",
+}
+
+pub struct DynAction {
+    pub name: str = "",
+    // append | login | logout | session
+    pub kind: str = "",
+    pub store: str = "",
+    pub fields: Vec<str> = [],
+    pub required: Vec<str> = [],
+    pub redirect: str = "",
+    pub session_key: str = "user",
+    pub session_field: str = "",
+    pub user_field: str = "username",
+    pub pass_field: str = "password",
+    // (username, salt, argon2id hex)
+    pub users: Vec<(str, str, str)> = [],
+}
+
+pub struct DynGuard {
+    pub pattern: str = "",
+    pub redirect: str = "/login",
+    pub session_key: str = "user",
+}
+
+pub struct DynPage {
+    pub pattern: str = "",
+    pub rel: str = "",
+    pub template: str = "",
+    pub vars: Vec<(str, str)> = [],
+    pub prerender: bool = false,
+    // frontmatter guard: /login (session required, else redirect)
+    pub guard_redirect: str = "",
+    pub is_md: bool = false,
+}
+
+pub struct DynSite {
+    pub apis: Vec<DynApi> = [],
+    pub actions: Vec<DynAction> = [],
+    pub guards: Vec<DynGuard> = [],
+    // server islands: (name, template)
+    pub islands: Vec<(str, str)> = [],
+    pub errors: Vec<str> = [],
+}
+
+pub struct DynLoaded {
+    pub site: DynSite,
+    pub pages: Vec<DynPage> = [],
+    pub layout: str = "",
+}
+
+pub struct DynSession {
+    pub token: str = "",
+    pub data: Vec<(str, str)> = [],
+    pub expires: u64 = 0,
+}
+
+pub struct DynState {
+    pub sessions: Vec<DynSession> = [],
+    // store name -> entries (each a field list)
+    pub stores: Vec<(str, Vec<Vec<(str, str)>>)> = [],
+    pub counter: u64 = 0,
+}
+
+pub struct DynResponse {
+    pub status: u64 = 200,
+    pub content_type: str = "text/html; charset=utf-8",
+    pub body: str = "",
+    pub headers: Vec<(str, str)> = [],
+    // store changed: caller rewrites the persistence file
+    pub persist: bool = false,
+}
+
+pub struct DynContext {
+    pub vars: Vec<(str, str)> = [],
+    pub session: Vec<(str, str)> = [],
+    pub query: Vec<(str, str)> = [],
+    pub params: Vec<(str, str)> = [],
+    pub content: str = "",
+    pub now: u64 = 0,
+    pub request_id: u64 = 0,
+}
+
+pub fn dyn_get(pairs: Vec<(str, str)>, key: str) -> str {
+    for pair in pairs {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn dyn_split_csv(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.is_empty() { return move out }
+    for part in text.split(",") {
+        let trimmed: str = part.trim().clone()
+        if !trimmed.is_empty() { out.push(trimmed) }
+    }
+    move out
+}
+
+// "key=value" tokens after the fixed words of a directive.
+// Values carry no spaces (json templates included) — documented.
+priv fn dyn_kv(tokens: Vec<str>, from: u64) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let i: u64 = from
+    while i < tokens.len() {
+        let token: str = tokens[i].clone()
+        let eq: u64 = try { token.find("=")? } catch { _ => token.len() }
+        if eq < token.len() && eq > 0 {
+            pairs.push((token[0..eq].clone(), token[eq + 1..token.len()].clone()))
+        } else if !token.is_empty() {
+            pairs.push((token, "true"))
+        }
+        i += 1
+    }
+    move pairs
+}
+
+// Parse site.dynamic text. Errors are collected, never thrown:
+// build/check print them and fail, serve answers 500 with them.
+pub fn parse_dynamic_site(text: str) -> DynSite {
+    let site = DynSite { apis: [], actions: [], guards: [], islands: [], errors: [] }
+    let lineno: u64 = 0
+    for raw_line in text.split("\n") {
+        lineno += 1
+        let line: str = raw_line.trim().clone()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let tokens: Vec<str> = []
+        for token in line.split(" ") {
+            if !token.is_empty() { tokens.push(token.clone()) }
+        }
+        if tokens.len() == 0 { continue }
+        let head: str = tokens[0].clone()
+        if head == "api" {
+            if tokens.len() < 4 {
+                site.errors.push("site.dynamic:${lineno}: api needs METHOD PATTERN kind")
+                continue
+            }
+            let kv: Vec<(str, str)> = dyn_kv(tokens, 3)
+            let api = DynApi { method: tokens[1].clone(), pattern: tokens[2].clone() }
+            if !dyn_get(kv, "json").is_empty() {
+                api.kind = "json"; api.arg = dyn_get(kv, "json")
+            } else if !dyn_get(kv, "session").is_empty() {
+                api.kind = "session"; api.arg = dyn_get(kv, "session")
+            } else if !dyn_get(kv, "store").is_empty() {
+                api.kind = "store"; api.arg = dyn_get(kv, "store")
+            } else if dyn_get(kv, "echo") == "true" {
+                api.kind = "echo"
+            } else {
+                site.errors.push("site.dynamic:${lineno}: api ${api.pattern} needs json=, session=, store= or echo")
+                continue
+            }
+            if !api.pattern.starts_with("/") {
+                site.errors.push("site.dynamic:${lineno}: api pattern must start with /")
+                continue
+            }
+            site.apis.push(api)
+        } else if head == "action" {
+            if tokens.len() < 3 {
+                site.errors.push("site.dynamic:${lineno}: action needs NAME kind=...")
+                continue
+            }
+            let kv: Vec<(str, str)> = dyn_kv(tokens, 2)
+            let action = DynAction { name: tokens[1].clone() }
+            action.kind = dyn_get(kv, "kind")
+            action.store = dyn_get(kv, "store")
+            action.fields = dyn_split_csv(dyn_get(kv, "fields"))
+            action.required = dyn_split_csv(dyn_get(kv, "required"))
+            action.redirect = dyn_get(kv, "redirect")
+            if !dyn_get(kv, "session_key").is_empty() {
+                action.session_key = dyn_get(kv, "session_key")
+            }
+            action.session_field = dyn_get(kv, "session_field")
+            if !dyn_get(kv, "user_field").is_empty() {
+                action.user_field = dyn_get(kv, "user_field")
+            }
+            if !dyn_get(kv, "pass_field").is_empty() {
+                action.pass_field = dyn_get(kv, "pass_field")
+            }
+            for user_spec in dyn_split_csv(dyn_get(kv, "users")) {
+                let parts: Vec<str> = user_spec.split(":")
+                if parts.len() == 3 {
+                    action.users.push((parts[0].clone(), parts[1].clone(), parts[2].clone()))
+                } else {
+                    site.errors.push("site.dynamic:${lineno}: users= entries are user:salt:argon2id-hex")
+                }
+            }
+            match action.kind {
+                "append" => {
+                    if action.store.is_empty() {
+                        site.errors.push("site.dynamic:${lineno}: action ${action.name} kind=append needs store=")
+                        continue
+                    }
+                }
+                "login" => {
+                    if action.users.len() == 0 {
+                        site.errors.push("site.dynamic:${lineno}: action ${action.name} kind=login needs users=")
+                        continue
+                    }
+                }
+                "logout" => (),
+                "session" => {
+                    if action.session_field.is_empty() {
+                        site.errors.push("site.dynamic:${lineno}: action ${action.name} kind=session needs session_field=")
+                        continue
+                    }
+                }
+                _ => {
+                    site.errors.push("site.dynamic:${lineno}: action ${action.name} kind must be append|login|logout|session")
+                    continue
+                }
+            }
+            site.actions.push(action)
+        } else if head == "guard" {
+            if tokens.len() < 2 {
+                site.errors.push("site.dynamic:${lineno}: guard needs PATTERN")
+                continue
+            }
+            let kv: Vec<(str, str)> = dyn_kv(tokens, 2)
+            let guard = DynGuard { pattern: tokens[1].clone() }
+            if !dyn_get(kv, "redirect").is_empty() {
+                guard.redirect = dyn_get(kv, "redirect")
+            }
+            if !dyn_get(kv, "session_key").is_empty() {
+                guard.session_key = dyn_get(kv, "session_key")
+            }
+            site.guards.push(guard)
+        } else {
+            site.errors.push("site.dynamic:${lineno}: unknown directive '${head}' (api|action|guard)")
+        }
+    }
+    site
+}
+
+// "/blog/{slug}" vs "/blog/hello" -> params; {rest...} eats the
+// remaining segments. .None when the pattern does not match.
+pub fn dyn_match(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    let pat_parts: Vec<str> = pattern.split("/")
+    let path_parts: Vec<str> = path.split("/")
+    let params: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < pat_parts.len() {
+        let part: str = pat_parts[i].clone()
+        if part.starts_with("{") && part.ends_with("...}") {
+            let name: str = part[1..part.len() - 4].clone()
+            let rest: str = ""
+            let j: u64 = i
+            while j < path_parts.len() {
+                if j > i { rest.push("/") }
+                rest.push(path_parts[j].clone())
+                j += 1
+            }
+            params.push((name, rest))
+            return .Some(move params)
+        }
+        if i >= path_parts.len() { return .None }
+        if part.starts_with("{") && part.ends_with("}") {
+            if path_parts[i].is_empty() { return .None }
+            params.push((part[1..part.len() - 1].clone(), path_parts[i].clone()))
+        } else if part != path_parts[i] {
+            return .None
+        }
+        i += 1
+    }
+    if path_parts.len() != pat_parts.len() { return .None }
+    .Some(move params)
+}
+
+// "blog/[slug].html" -> "/blog/{slug}"; "index.md" -> "/";
+// "[...rest].html" -> "/{rest...}".
+pub fn dyn_page_pattern(rel: str) -> str {
+    let stem: str = if rel.ends_with(".html") {
+        rel[0..rel.len() - 5].clone()
+    } else if rel.ends_with(".md") {
+        rel[0..rel.len() - 3].clone()
+    } else {
+        rel.clone()
+    }
+    if stem == "index" { return "/" }
+    let inner: str = if stem.ends_with("/index") {
+        stem[0..stem.len() - 6].clone()
+    } else {
+        stem
+    }
+    let out: str = ""
+    for part in inner.split("/") {
+        out.push("/")
+        if part.starts_with("[...") && part.ends_with("]") {
+            out.push("{${part[4..part.len() - 1]}...}")
+        } else if part.starts_with("[") && part.ends_with("]") {
+            out.push("{${part[1..part.len() - 1]}}")
+        } else {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+pub fn dyn_store_entries(state: DynState, name: str) -> Vec<Vec<(str, str)>> {
+    for store in state.stores {
+        if store.0 == name { return store.1.clone() }
+    }
+    []
+}
+
+priv fn dyn_truthy(expr: str, ctx: DynContext, state: DynState) -> bool {
+    // session:key / query:key / param:key / count:store / plain var,
+    // optionally =value for equality.
+    let eq: u64 = try { expr.find("=")? } catch { _ => expr.len() }
+    let lhs: str = expr[0..eq].clone()
+    let want: str = if eq < expr.len() { expr[eq + 1..expr.len()].clone() } else { "" }
+    let value: str = if lhs.starts_with("session:") {
+        dyn_get(ctx.session, lhs[8..lhs.len()].clone())
+    } else if lhs.starts_with("query:") {
+        dyn_get(ctx.query, lhs[6..lhs.len()].clone())
+    } else if lhs.starts_with("param:") {
+        dyn_get(ctx.params, lhs[6..lhs.len()].clone())
+    } else if lhs.starts_with("count:") {
+        "${dyn_store_entries(state, lhs[6..lhs.len()].clone()).len()}"
+    } else {
+        dyn_get(ctx.vars, lhs)
+    }
+    if eq < expr.len() { value == want }
+    else if lhs.starts_with("count:") { value != "0" }
+    else { !value.is_empty() && value != "false" }
+}
+
+// Island names are file stems (src/islands/<name>.html,
+// public/islands/<name>.js), optionally nested: letters, digits,
+// '-', '_' and '/' between segments. No dots, quotes or other
+// punctuation, so a name can never break out of the attribute,
+// URL path or JS string it is interpolated into.
+priv fn dyn_island_name_ok(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.ends_with("/")
+        || name.contains("//") || name.contains("..") {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u8 = name.byte(i)
+        let ok: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 47
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn dyn_placeholder(inner: str, ctx: DynContext, state: DynState) -> Option<str> {
+    if inner == "content" { return .Some(ctx.content.clone()) }
+    if inner == "now" { return .Some("${ctx.now}") }
+    if inner == "request_id" { return .Some("${ctx.request_id}") }
+    if inner == "counter" { return .Some(counter_markup(0)) }
+    if inner.starts_with("counter:") {
+        let n: u64 = std.num.parse_u64(inner[8..inner.len()].clone()) ?? 0
+        return .Some(counter_markup(n))
+    }
+    if inner.starts_with("session:") {
+        return .Some(esc_html(dyn_get(ctx.session, inner[8..inner.len()].clone())))
+    }
+    if inner.starts_with("query:") {
+        return .Some(esc_html(dyn_get(ctx.query, inner[6..inner.len()].clone())))
+    }
+    if inner.starts_with("param:") {
+        return .Some(esc_html(dyn_get(ctx.params, inner[6..inner.len()].clone())))
+    }
+    if inner.starts_with("count:") {
+        return .Some("${dyn_store_entries(state, inner[6..inner.len()].clone()).len()}")
+    }
+    if inner.starts_with("server:") {
+        let name: str = inner[7..inner.len()].clone()
+        // The name lands inside a JS string and a URL path, where
+        // HTML-escaping alone does not stop a quote breakout
+        // ({{server:x');alert(1);//}}). Only plain island names
+        // render; anything else stays a visible unknown
+        // placeholder, like a typo.
+        if !dyn_island_name_ok(name) { return .None }
+        // Fallback placeholder + loader: the fragment endpoint
+        // renders with full session/store context, like
+        // server:defer in Blood-app mode.
+        return .Some("<div data-server-island=\"${esc_html(name)}\">Loading…</div><script>(function(){var e=document.currentScript.previousElementSibling;fetch('/_server-island/${esc_html(name)}').then(function(r){return r.text()}).then(function(h){e.outerHTML=h}).catch(function(){})})()</script>")
+    }
+    if inner.starts_with("island:") {
+        let name: str = inner[7..inner.len()].clone()
+        if !dyn_island_name_ok(name) { return .None }
+        return .Some("<div data-island=\"${esc_html(name)}\"></div><script src=\"/_astro/islands.js\"></script><script src=\"/islands/${esc_html(name)}.js\"></script>")
+    }
+    let value: str = dyn_get(ctx.vars, inner)
+    if !value.is_empty() || inner == "title" {
+        return .Some(esc_html(value))
+    }
+    .None
+}
+
+// Find the matching {{/tag}} for a block starting after `from`,
+// honouring nesting of the same tag. Returns (inner_end,
+// after_close, else_start) where else_start is the offset of a
+// top-level {{else}} or inner_end when there is none.
+priv fn dyn_block_bounds(tpl: str, from: u64, tag: str) -> (u64, u64, u64) {
+    let open_mark: str = "{{#${tag} "
+    let close_mark: str = "{{/${tag}}}"
+    let depth: u64 = 1
+    let i: u64 = from
+    let else_at: u64 = tpl.len()
+    while i < tpl.len() {
+        let next_open: u64 = find_from(tpl, "{{", i)
+        if next_open >= tpl.len() { break }
+        let rest: str = tpl[next_open..tpl.len()].clone()
+        if rest.starts_with(open_mark) {
+            depth += 1
+        } else if rest.starts_with(close_mark) {
+            depth -= 1
+            if depth == 0 {
+                return (next_open, next_open + close_mark.len(),
+                    if else_at < next_open { else_at } else { next_open })
+            }
+        } else if depth == 1 && rest.starts_with("{{else}}") {
+            else_at = next_open
+        }
+        i = next_open + 2
+    }
+    (tpl.len(), tpl.len(), tpl.len())
+}
+
+// Render a dynamic template. Unknown placeholders stay visible
+// (same rule as static mode) so typos are not silent.
+pub fn render_dynamic(tpl: str, ctx: DynContext, state: DynState) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < tpl.len() {
+        let open: u64 = find_from(tpl, "{{", i)
+        if open >= tpl.len() {
+            out.push(tpl[i..tpl.len()].clone())
+            break
+        }
+        out.push(tpl[i..open].clone())
+        let close: u64 = find_from(tpl, "}}", open + 2)
+        if close >= tpl.len() {
+            out.push(tpl[open..tpl.len()].clone())
+            break
+        }
+        let inner: str = tpl[open + 2..close].trim().clone()
+        if inner.starts_with("#if ") || inner.starts_with("#unless ") {
+            let unless: bool = inner.starts_with("#unless ")
+            let expr: str = inner[if unless { 8 } else { 4 }..inner.len()].trim().clone()
+            let bounds = dyn_block_bounds(tpl, close + 2, if unless { "unless" } else { "if" })
+            let truth: bool = dyn_truthy(expr, ctx, state) != unless
+            let branch: str = if truth {
+                tpl[close + 2..bounds.2].clone()
+            } else if bounds.2 < bounds.0 {
+                tpl[bounds.2 + 8..bounds.0].clone()
+            } else {
+                ""
+            }
+            out.push(render_dynamic(branch, ctx, state))
+            i = bounds.1
+            continue
+        }
+        if inner.starts_with("#each ") {
+            let expr: str = inner[6..inner.len()].trim().clone()
+            let store_name: str = if expr.starts_with("store:") {
+                expr[6..expr.len()].clone()
+            } else {
+                expr.clone()
+            }
+            let bounds = dyn_block_bounds(tpl, close + 2, "each")
+            let body: str = tpl[close + 2..bounds.0].clone()
+            let entries = dyn_store_entries(state, store_name)
+            let index: u64 = 0
+            for entry in entries {
+                let entry_ctx = ctx.clone()
+                // Entry fields shadow page vars inside the block.
+                let merged: Vec<(str, str)> = entry.clone()
+                for pair in ctx.vars { merged.push(pair.clone()) }
+                merged.push(("@index", "${index}"))
+                entry_ctx.vars = merged
+                out.push(render_dynamic(body, entry_ctx, state))
+                index += 1
+            }
+            if entries.len() == 0 && bounds.2 < bounds.0 {
+                out.push(render_dynamic(tpl[bounds.2 + 8..bounds.0].clone(), ctx, state))
+            }
+            i = bounds.1
+            continue
+        }
+        match dyn_placeholder(inner, ctx, state) {
+            .Some(value) => out.push(value),
+            .None => out.push(tpl[open..close + 2].clone()),
+        }
+        i = close + 2
+    }
+    out
+}
+
+pub fn dyn_json_escape(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 34 { out.push("\\\""); i += 1 }
+        else if b == 92 { out.push("\\\\"); i += 1 }
+        else if b == 10 { out.push("\\n"); i += 1 }
+        else if b == 13 { out.push("\\r"); i += 1 }
+        else if b == 9 { out.push("\\t"); i += 1 }
+        else if b < 32 { out.push(" "); i += 1 }
+        else {
+            let width: u64 = if b < 128 { 1 } else if b < 224 { 2 }
+                else if b < 240 { 3 } else { 4 }
+            let take: u64 = if i + width <= text.len() { width } else { text.len() - i }
+            out.push(text[i..i + take].clone())
+            i += take
+        }
+    }
+    out
+}
+
+priv fn dyn_fields_json(fields: Vec<(str, str)>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    for pair in fields {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${dyn_json_escape(pair.0)}\":\"${dyn_json_escape(pair.1)}\"")
+    }
+    out.push("}")
+    out
+}
+
+// json= template: {{now}} raw, {{param:x}}/{{session:x}}/
+// {{query:x}}/{{count:store}} JSON-escaped (author quotes them).
+priv fn dyn_render_json(tpl: str, ctx: DynContext, state: DynState) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < tpl.len() {
+        let open: u64 = find_from(tpl, "{{", i)
+        if open >= tpl.len() {
+            out.push(tpl[i..tpl.len()].clone())
+            break
+        }
+        out.push(tpl[i..open].clone())
+        let close: u64 = find_from(tpl, "}}", open + 2)
+        if close >= tpl.len() {
+            out.push(tpl[open..tpl.len()].clone())
+            break
+        }
+        let inner: str = tpl[open + 2..close].trim().clone()
+        if inner == "now" { out.push("${ctx.now}") }
+        else if inner.starts_with("param:") {
+            out.push(dyn_json_escape(dyn_get(ctx.params, inner[6..inner.len()].clone())))
+        } else if inner.starts_with("session:") {
+            out.push(dyn_json_escape(dyn_get(ctx.session, inner[8..inner.len()].clone())))
+        } else if inner.starts_with("query:") {
+            out.push(dyn_json_escape(dyn_get(ctx.query, inner[6..inner.len()].clone())))
+        } else if inner.starts_with("count:") {
+            out.push("${dyn_store_entries(state, inner[6..inner.len()].clone()).len()}")
+        } else {
+            out.push(tpl[open..close + 2].clone())
+        }
+        i = close + 2
+    }
+    out
+}
+
+pub fn dyn_url_encode(text: str) -> str {
+    let out: str = ""
+    let digits: str = "0123456789ABCDEF"
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        let safe: bool = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 45 || b == 95 || b == 46 || b == 126
+        if safe {
+            out.push(text[i..i + 1].clone())
+        } else {
+            out.push("%${digits[(b / 16).to_u64()..(b / 16).to_u64() + 1]}${digits[(b % 16).to_u64()..(b % 16).to_u64() + 1]}")
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn dyn_url_decode(text: str) -> str {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let b: u8 = text.byte(i)
+        if b == 43 {
+            bytes.push(32); i += 1
+        } else if b == 37 && i + 2 < text.len() {
+            bytes.push(dyn_hex_value(text.byte(i + 1)) * 16 + dyn_hex_value(text.byte(i + 2)))
+            i += 3
+        } else {
+            bytes.push(b); i += 1
+        }
+    }
+    try { str.from_utf8(bytes)? } catch { _ => text.clone() }
+}
+
+priv fn dyn_hex_value(b: u8) -> u8 {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    0
+}
+
+pub fn dyn_parse_form(body: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    if body.is_empty() { return move fields }
+    for part in body.split("&") {
+        let eq: u64 = try { part.find("=")? } catch { _ => part.len() }
+        if eq < part.len() {
+            fields.push((dyn_url_decode(part[0..eq].clone()),
+                dyn_url_decode(part[eq + 1..part.len()].clone())))
+        } else if !part.is_empty() {
+            fields.push((dyn_url_decode(part.clone()), ""))
+        }
+    }
+    move fields
+}
+
+// Flat JSON object (string/number/bool values), same scope as
+// Blood-app action/API body parsing.
+pub fn dyn_parse_json_fields(body: str) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = []
+    let rest: str = body.clone()
+    while true {
+        let open: u64 = try { rest.find("\"")? } catch { _ => rest.len() }
+        if open >= rest.len() { break }
+        let after_key: str = rest[open + 1..rest.len()].clone()
+        let key_end: u64 = try { after_key.find("\"")? } catch { _ => after_key.len() }
+        if key_end >= after_key.len() { break }
+        let key: str = after_key[0..key_end].clone()
+        let after_colon: str = after_key[key_end + 1..after_key.len()].clone()
+        let colon: u64 = try { after_colon.find(":")? } catch { _ => after_colon.len() }
+        if colon >= after_colon.len() { break }
+        let value_part: str = after_colon[colon + 1..after_colon.len()].trim().clone()
+        if !value_part.starts_with("\"") {
+            let end: u64 = 0
+            while end < value_part.len() {
+                let b: u8 = value_part.byte(end)
+                if b == 44 || b == 125 || b == 32 || b == 10 { break }
+                end += 1
+            }
+            if end == 0 { break }
+            fields.push((key, value_part[0..end].clone()))
+            rest = value_part[end..value_part.len()].clone()
+            continue
+        }
+        let value_rest: str = value_part[1..value_part.len()].clone()
+        let value: str = ""
+        let i: u64 = 0
+        let closed: bool = false
+        while i < value_rest.len() {
+            let b: u8 = value_rest.byte(i)
+            if b == 92 && i + 1 < value_rest.len() {
+                let next: u8 = value_rest.byte(i + 1)
+                if next == 110 { value.push("\n") }
+                else if next == 116 { value.push("\t") }
+                else { value.push(value_rest[i + 1..i + 2].clone()) }
+                i += 2
+            } else if b == 34 {
+                closed = true
+                break
+            } else {
+                let width: u64 = if b < 128 { 1 } else if b < 224 { 2 }
+                    else if b < 240 { 3 } else { 4 }
+                let take: u64 = if i + width <= value_rest.len() { width }
+                    else { value_rest.len() - i }
+                value.push(value_rest[i..i + take].clone())
+                i += take
+            }
+        }
+        if !closed { break }
+        fields.push((key, value))
+        rest = value_rest[i + 1..value_rest.len()].clone()
+    }
+    move fields
+}
+
+// ---- request handling (pure apart from the state it mutates;
+// now + the fresh session token are injected, so tests drive
+// the whole session/action/API surface without sockets) ----
+
+priv fn dyn_header(headers: Vec<(str, str)>, name: str) -> str {
+    for pair in headers {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn dyn_cookie(headers: Vec<(str, str)>, name: str) -> str {
+    for part in dyn_header(headers, "cookie").split(";") {
+        let trimmed: str = part.trim().clone()
+        if trimmed.starts_with("${name}=") {
+            return trimmed[name.len() + 1..trimmed.len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn dyn_hash_password(password: str, salt: str) -> str {
+    let out = try {
+        std.crypto.argon2id(std.bytes.of_str(password), std.bytes.of_str(salt),
+            19456, 2, 1, 32)?
+    } catch { _ => [] }
+    std.enc.hex_str(out)
+}
+
+priv fn dyn_verify_password(password: str, salt: str, expected: str) -> bool {
+    let actual: str = dyn_hash_password(password, salt)
+    if actual.is_empty() || actual.len() != expected.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    while i < actual.len() {
+        if actual.byte(i) != expected.byte(i) { diff += 1 }
+        i += 1
+    }
+    diff == 0
+}
+
+priv fn dyn_json_response(status: u64, body: str) -> DynResponse {
+    DynResponse { status, content_type: "application/json", body: body.clone() }
+}
+
+priv fn dyn_redirect(location: str) -> DynResponse {
+    DynResponse { status: 303, content_type: "text/html; charset=utf-8",
+        body: "", headers: [("location", location.clone())] }
+}
+
+priv fn dyn_action_result(ok: bool, message: str, errors: Vec<(str, str)>,
+    is_json: bool, target: str) -> DynResponse {
+    if is_json {
+        let out: str = "{\"ok\":${if ok { "true" } else { "false" }},\"message\":\"${dyn_json_escape(message)}\",\"errors\":{"
+        let first: bool = true
+        for pair in errors {
+            if !first { out.push(",") }
+            first = false
+            out.push("\"${dyn_json_escape(pair.0)}\":\"${dyn_json_escape(pair.1)}\"")
+        }
+        out.push("}}")
+        return dyn_json_response(if ok { 200 } else { 422 }, out)
+    }
+    if ok {
+        let sep: str = if target.contains("?") { "&" } else { "?" }
+        return dyn_redirect("${target}${sep}ok=1")
+    }
+    let detail: str = if errors.len() > 0 { errors[0].1.clone() } else { message.clone() }
+    let sep: str = if target.contains("?") { "&" } else { "?" }
+    dyn_redirect("${target}${sep}error=${dyn_url_encode(detail)}")
+}
+
+priv fn dyn_render_page(page: DynPage, layout: str, ctx: DynContext,
+    state: DynState, compress: bool) -> str {
+    let content: str = if page.is_md {
+        markdown_static(page.template)
+    } else {
+        page.template.clone()
+    }
+    let full_doc: bool = content.lower().contains("<html")
+    let page_ctx = ctx.clone()
+    page_ctx.vars = page.vars.clone()
+    let rendered: str = render_dynamic(content, page_ctx, state)
+    let html: str = if full_doc || layout.is_empty() {
+        rendered
+    } else {
+        let layout_ctx = ctx.clone()
+        layout_ctx.vars = page.vars.clone()
+        layout_ctx.content = rendered
+        render_dynamic(layout, layout_ctx, state)
+    }
+    if compress { minify_static(html) } else { html }
+}
+
+pub fn dyn_handle(loaded: DynLoaded, mut state: DynState, method: str,
+    raw_path: str, headers: Vec<(str, str)>, body: str, now: u64,
+    new_token: str, session_ttl: u64, compress: bool) -> DynResponse {
+    state.counter += 1
+    // Purge expired sessions, snapshot the caller's session.
+    let kept: Vec<DynSession> = []
+    for session in state.sessions {
+        if session.expires == 0 || session.expires > now { kept.push(session.clone()) }
+    }
+    state.sessions = kept
+    let cookie_token: str = dyn_cookie(headers, "astro_session")
+    let session_data: Vec<(str, str)> = []
+    for session in state.sessions {
+        if !cookie_token.is_empty() && session.token == cookie_token {
+            session_data = session.data.clone()
+        }
+    }
+    let q: u64 = try { raw_path.find("?")? } catch { _ => raw_path.len() }
+    let path: str = dyn_url_decode(raw_path[0..q].clone())
+    let query: Vec<(str, str)> = if q < raw_path.len() {
+        dyn_parse_form(raw_path[q + 1..raw_path.len()].clone())
+    } else { [] }
+    let ctx = DynContext { vars: [], session: session_data.clone(), query,
+        params: [], content: "", now, request_id: state.counter }
+    if loaded.site.errors.len() > 0 {
+        let detail: str = ""
+        for error in loaded.site.errors { detail.push("${error}\n") }
+        return DynResponse { status: 500, body: "<h1>500</h1><pre>${esc_html(detail)}</pre>" }
+    }
+    // Built-in client loaders (islands + action enhancement),
+    // same contract as Blood-app mode.
+    if method == "GET" && path == "/_astro/islands.js" {
+        return DynResponse { status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: "window.AstroBlood=window.AstroBlood||{registry:{},register:function(n,f){this.registry[n]=f;document.querySelectorAll('[data-island=\"'+n+'\"]').forEach(function(e){f(e,{})})}};" }
+    }
+    if method == "GET" && path == "/_astro/actions.js" {
+        return DynResponse { status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: "document.querySelectorAll('form[data-action-form]').forEach(function(f){f.onsubmit=async function(e){e.preventDefault();var r=await fetch(f.action,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(Object.fromEntries(new FormData(f)))}),d=await r.json().catch(function(){return{}}),o=f.querySelector('[data-action-result]');if(!o){o=document.createElement('p');o.dataset.actionResult='';f.append(o)}o.textContent=d.ok?d.message||'OK':Object.values(d.errors||{}).join(' ')||d.message||'Error';if(d.ok&&f.dataset.actionReload!==undefined)location.reload()}});" }
+    }
+    // Server islands: fragment rendered with full context.
+    if path.starts_with("/_server-island/") {
+        if method != "GET" {
+            let resp = dyn_json_response(405, "{\"ok\":false,\"message\":\"method not allowed\"}")
+            resp.headers.push(("allow", "GET"))
+            return resp
+        }
+        let name: str = path[16..path.len()].clone()
+        for island in loaded.site.islands {
+            if island.0 == name {
+                return DynResponse { status: 200,
+                    body: render_dynamic(island.1, ctx, state) }
+            }
+        }
+        return dyn_json_response(404, "{\"ok\":false,\"message\":\"unknown server island\"}")
+    }
+    // Actions.
+    if path.starts_with("/_actions/") {
+        let name: str = path[10..path.len()].clone()
+        for action in loaded.site.actions {
+            if action.name != name { continue }
+            if method != "POST" {
+                let resp = dyn_json_response(405, "{\"ok\":false,\"message\":\"method not allowed\"}")
+                resp.headers.push(("allow", "POST"))
+                return resp
+            }
+            return dyn_run_action(action, mut state, headers, body, now,
+                new_token, session_ttl, cookie_token)
+        }
+        return dyn_json_response(404,
+            "{\"ok\":false,\"message\":\"unknown action\",\"errors\":{}}")
+    }
+    // API routes (405 + Allow when the pattern matches another method).
+    let allowed: Vec<str> = []
+    for api in loaded.site.apis {
+        match dyn_match(api.pattern, path) {
+            .Some(params) => {
+                if api.method == method {
+                    let api_ctx = ctx.clone()
+                    api_ctx.params = params
+                    return dyn_run_api(api, api_ctx, state, headers, body)
+                }
+                allowed.push(api.method.clone())
+            }
+            .None => (),
+        }
+    }
+    if allowed.len() > 0 {
+        let allow: str = ""
+        for m in allowed {
+            if !allow.is_empty() { allow.push(", ") }
+            allow.push(m.clone())
+        }
+        let resp = dyn_json_response(405, "{\"ok\":false,\"message\":\"method not allowed\"}")
+        resp.headers.push(("allow", allow))
+        return resp
+    }
+    // Guards declared in site.dynamic.
+    for guard in loaded.site.guards {
+        match dyn_match(guard.pattern, path) {
+            .Some(_) => {
+                if dyn_get(session_data, guard.session_key).is_empty() {
+                    return dyn_redirect(guard.redirect)
+                }
+            }
+            .None => (),
+        }
+    }
+    // Pages.
+    if method == "GET" || method == "HEAD" {
+        for page in loaded.pages {
+            match dyn_match(page.pattern, path) {
+                .Some(params) => {
+                    if !page.guard_redirect.is_empty()
+                        && dyn_get(session_data, "user").is_empty() {
+                        return dyn_redirect(page.guard_redirect)
+                    }
+                    let page_ctx = ctx.clone()
+                    page_ctx.params = params
+                    let html: str = dyn_render_page(page, loaded.layout,
+                        page_ctx, state, compress)
+                    return DynResponse { status: 200,
+                        body: if method == "HEAD" { "" } else { html } }
+                }
+                .None => (),
+            }
+        }
+        for page in loaded.pages {
+            if page.pattern == "/404" {
+                return DynResponse { status: 404,
+                    body: dyn_render_page(page, loaded.layout, ctx, state, compress) }
+            }
+        }
+    }
+    DynResponse { status: 404,
+        body: "<!DOCTYPE html><html><head><title>404</title></head><body><h1>404</h1><p>Not found.</p></body></html>" }
+}
+
+priv fn dyn_run_api(api: DynApi, ctx: DynContext, state: DynState,
+    headers: Vec<(str, str)>, body: str) -> DynResponse {
+    if api.kind == "json" {
+        return dyn_json_response(200, dyn_render_json(api.arg, ctx, state))
+    }
+    if api.kind == "session" {
+        let value: str = dyn_get(ctx.session, api.arg)
+        if value.is_empty() {
+            return dyn_json_response(200, "{\"${dyn_json_escape(api.arg)}\":null}")
+        }
+        return dyn_json_response(200,
+            "{\"${dyn_json_escape(api.arg)}\":\"${dyn_json_escape(value)}\"}")
+    }
+    if api.kind == "store" {
+        let out: str = "["
+        let first: bool = true
+        for entry in dyn_store_entries(state, api.arg) {
+            if !first { out.push(",") }
+            first = false
+            out.push(dyn_fields_json(entry))
+        }
+        out.push("]")
+        return dyn_json_response(200, out)
+    }
+    // echo: the parsed body fields back as JSON.
+    let is_json: bool = dyn_header(headers, "content-type").contains("application/json")
+    let fields: Vec<(str, str)> = if is_json {
+        dyn_parse_json_fields(body)
+    } else {
+        dyn_parse_form(body)
+    }
+    dyn_json_response(200, dyn_fields_json(fields))
+}
+
+priv fn dyn_set_session(mut state: DynState, cookie_token: str,
+    new_token: str, key: str, value: str, now: u64,
+    session_ttl: u64) -> Option<str> {
+    // Returns the Set-Cookie value, .None when the CSPRNG token
+    // is missing (fail closed: no predictable session).
+    let data: Vec<(str, str)> = []
+    for session in state.sessions {
+        if !cookie_token.is_empty() && session.token == cookie_token {
+            for pair in session.data {
+                if pair.0 != key { data.push(pair.clone()) }
+            }
+        }
+    }
+    data.push((key.clone(), value.clone()))
+    if !cookie_token.is_empty() {
+        for session in mut state.sessions {
+            if session.token == cookie_token {
+                session.data = data
+                session.expires = now + session_ttl
+                return .Some("")
+            }
+        }
+    }
+    if new_token.is_empty() { return .None }
+    state.sessions.push(DynSession { token: new_token.clone(), data,
+        expires: now + session_ttl })
+    .Some("astro_session=${new_token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${session_ttl}")
+}
+
+priv fn dyn_run_action(action: DynAction, mut state: DynState,
+    headers: Vec<(str, str)>, body: str, now: u64, new_token: str,
+    session_ttl: u64, cookie_token: str) -> DynResponse {
+    let is_json: bool = dyn_header(headers, "content-type").contains("application/json")
+    let fields: Vec<(str, str)> = if is_json {
+        dyn_parse_json_fields(body)
+    } else {
+        dyn_parse_form(body)
+    }
+    let referer: str = dyn_header(headers, "referer")
+    let target: str = if !action.redirect.is_empty() {
+        action.redirect.clone()
+    } else if !referer.is_empty() {
+        referer
+    } else {
+        "/"
+    }
+    let errors: Vec<(str, str)> = []
+    for required in action.required {
+        if dyn_get(fields, required).trim().is_empty() {
+            errors.push((required.clone(), "${required} is required"))
+        }
+    }
+    if errors.len() > 0 {
+        return dyn_action_result(false, "validation failed", errors, is_json, target)
+    }
+    if action.kind == "append" {
+        let entry: Vec<(str, str)> = []
+        if action.fields.len() > 0 {
+            for field in action.fields {
+                entry.push((field.clone(), dyn_get(fields, field)))
+            }
+        } else {
+            for pair in fields { entry.push(pair.clone()) }
+        }
+        let found: bool = false
+        for store in mut state.stores {
+            if store.0 == action.store {
+                store.1.push(entry.clone())
+                found = true
+            }
+        }
+        if !found {
+            state.stores.push((action.store.clone(), [entry]))
+        }
+        let resp = dyn_action_result(true, "saved", [], is_json, target)
+        resp.persist = true
+        return resp
+    }
+    if action.kind == "logout" {
+        let kept: Vec<DynSession> = []
+        for session in state.sessions {
+            if session.token != cookie_token { kept.push(session.clone()) }
+        }
+        state.sessions = kept
+        let resp = dyn_action_result(true, "logged out", [], is_json, target)
+        resp.headers.push(("set-cookie",
+            "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
+        return resp
+    }
+    if action.kind == "session" {
+        let value: str = dyn_get(fields, action.session_field)
+        if value.trim().is_empty() {
+            return dyn_action_result(false, "validation failed",
+                [(action.session_field.clone(),
+                    "${action.session_field} is required")], is_json, target)
+        }
+        match dyn_set_session(mut state, cookie_token, new_token,
+            action.session_key, value, now, session_ttl) {
+            .Some(cookie) => {
+                let resp = dyn_action_result(true, "saved", [], is_json, target)
+                if !cookie.is_empty() { resp.headers.push(("set-cookie", cookie)) }
+                return resp
+            }
+            .None => return dyn_action_result(false, "session unavailable",
+                [], is_json, target),
+        }
+    }
+    // login: argon2id verify; unknown users verify against a
+    // dummy hash so the timing does not enumerate accounts.
+    let username: str = dyn_get(fields, action.user_field)
+    let password: str = dyn_get(fields, action.pass_field)
+    let salt: str = "astro-blood-dummy-salt"
+    let expected: str = "0000000000000000000000000000000000000000000000000000000000000000"
+    let known: bool = false
+    for user in action.users {
+        if user.0 == username {
+            salt = user.1.clone()
+            expected = user.2.clone()
+            known = true
+        }
+    }
+    let password_ok: bool = dyn_verify_password(password, salt, expected)
+    if !known || !password_ok {
+        return dyn_action_result(false, "invalid credentials",
+            [(action.pass_field.clone(), "invalid username or password")],
+            is_json, target)
+    }
+    match dyn_set_session(mut state, cookie_token, new_token,
+        action.session_key, username, now, session_ttl) {
+        .Some(cookie) => {
+            let resp = dyn_action_result(true, "logged in", [], is_json, target)
+            if !cookie.is_empty() { resp.headers.push(("set-cookie", cookie)) }
+            resp
+        }
+        .None => dyn_action_result(false, "session unavailable", [], is_json, target),
+    }
+}
+
+// ---- store persistence (small TSV, rewritten atomically) ----
+
+pub fn dyn_encode_stores(state: DynState) -> str {
+    let out: str = ""
+    for store in state.stores {
+        for entry in store.1 {
+            out.push(dyn_url_encode(store.0))
+            for pair in entry {
+                out.push("\t${dyn_url_encode(pair.0)}=${dyn_url_encode(pair.1)}")
+            }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+pub fn dyn_decode_stores(text: str, mut state: DynState) {
+    for line in text.split("\n") {
+        if line.trim().is_empty() { continue }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() == 0 { continue }
+        let store_name: str = dyn_url_decode(parts[0].clone())
+        let entry: Vec<(str, str)> = []
+        let i: u64 = 1
+        while i < parts.len() {
+            let eq: u64 = try { parts[i].find("=")? } catch { _ => parts[i].len() }
+            if eq < parts[i].len() {
+                entry.push((dyn_url_decode(parts[i][0..eq].clone()),
+                    dyn_url_decode(parts[i][eq + 1..parts[i].len()].clone())))
+            }
+            i += 1
+        }
+        let found: bool = false
+        for store in mut state.stores {
+            if store.0 == store_name {
+                store.1.push(entry.clone())
+                found = true
+            }
+        }
+        if !found {
+            state.stores.push((store_name, [entry]))
+        }
+    }
+}
+
+// ---- loading a site from disk ----
+
+pub fn load_dynamic(cfg: Config) -> DynLoaded needs { std.sys.Fs } {
+    let dynamic_path: str = join(cfg.dir, cfg.dynamic_file)
+    let dynamic_text: str = read_file(dynamic_path)
+    let site: DynSite = parse_dynamic_site(dynamic_text)
+    if dynamic_text.is_empty() {
+        site.errors.push("${dynamic_path} is missing or empty (mode=dynamic needs it; see README)")
+    }
+    let layout_path: str = if !cfg.layout.is_empty() {
+        join(cfg.dir, cfg.layout)
+    } else {
+        join(cfg.dir, "src/layouts/main.html")
+    }
+    let layout: str = read_file(layout_path)
+    let pages: Vec<DynPage> = []
+    let pages_dir: str = join(cfg.dir, cfg.pages)
+    let files: Vec<str> = []
+    scan_files(pages_dir, "", ".html", ".md", mut files)
+    files.sort()
+    if files.len() == 0 {
+        site.errors.push("no .html/.md pages under ${pages_dir} (mode=dynamic)")
+    }
+    for rel in files {
+        let parsed = parse_frontmatter(read_file("${pages_dir}/${rel}"))
+        if fm_get(parsed.0, "draft") == "true" { continue }
+        let pattern: str = if rel == "404.html" || rel == "404.md" {
+            "/404"
+        } else {
+            dyn_page_pattern(rel)
+        }
+        pages.push(DynPage {
+            pattern, rel: rel.clone(), template: parsed.1.clone(),
+            vars: parsed.0.clone(),
+            prerender: fm_get(parsed.0, "prerender") == "true",
+            guard_redirect: fm_get(parsed.0, "guard"),
+            is_md: rel.ends_with(".md"),
+        })
+    }
+    // Server island fragments: src/islands/<name>.html
+    let islands_dir: str = join(cfg.dir, "src/islands")
+    let island_files: Vec<str> = []
+    scan_files(islands_dir, "", ".html", ".md", mut island_files)
+    island_files.sort()
+    for rel in island_files {
+        let stem: str = if rel.ends_with(".html") {
+            rel[0..rel.len() - 5].clone()
+        } else {
+            rel[0..rel.len() - 3].clone()
+        }
+        site.islands.push((stem, read_file("${islands_dir}/${rel}")))
+    }
+    DynLoaded { site, pages, layout }
+}
+
+priv fn dyn_dist_file(pattern: str) -> str {
+    if pattern == "/" { return "index.html" }
+    if pattern == "/404" { return "404.html" }
+    "${pattern[1..pattern.len()]}/index.html"
+}
+
+// Build: validate the config, render prerender pages to dist/,
+// copy public/, adapter files like static mode. No compile.
+pub fn cmd_build_dynamic(cfg: Config) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let loaded: DynLoaded = load_dynamic(cfg)
+    if loaded.site.errors.len() > 0 {
+        for error in loaded.site.errors {
+            std.sys.Stdio.eprintln("astro-blood build: ${error}")
+        }
+        return false
+    }
+    let dist: str = join(cfg.dir, if cfg.preview_dist.is_empty() {
+        cfg.dist.clone()
+    } else {
+        cfg.preview_dist.clone()
+    })
+    let compress: bool = switch_on(cfg.compress_html)
+    let now: u64 = dyn_unix_now()
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let written: u64 = 0
+    let skipped: u64 = 0
+    let prerendered: u64 = 0
+    let ssr: u64 = 0
+    let routes: Vec<str> = []
+    let rss_items: Vec<(str, str, str, str)> = []
+    let authored_404: bool = false
+    for page in loaded.pages {
+        if page.pattern == "/404" { authored_404 = true }
+        if !page.prerender {
+            ssr += 1
+            continue
+        }
+        if page.pattern.contains("{") {
+            std.sys.Stdio.eprintln("astro-blood build: ${page.rel} is prerender but its route ${page.pattern} has params — rendered per request instead")
+            ssr += 1
+            continue
+        }
+        prerendered += 1
+        routes.push(page.pattern.clone())
+        let ctx = DynContext { vars: [], session: [], query: [], params: [],
+            content: "", now, request_id: 0 }
+        let html: str = dyn_render_page(page, loaded.layout, ctx, state, compress)
+        if write_if_changed("${dist}/${dyn_dist_file(page.pattern)}",
+            std.bytes.of_str(html))? {
+            written += 1
+        } else {
+            skipped += 1
+        }
+        let date: str = fm_get(page.vars, "date")
+        if !date.is_empty() {
+            rss_items.push((date, fm_get(page.vars, "title"),
+                fm_get(page.vars, "description"), page.pattern.clone()))
+        }
+    }
+    written += write_public_and_adapter(cfg, dist, routes, mut rss_items,
+        authored_404, compress)?
+    // Manifest for deploy tooling: what the server will run.
+    let cache_dir: str = join(cfg.dir, ".astro-cache")
+    let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { _ => () }
+    let manifest: str = "{\"mode\":\"dynamic\",\"prerendered\":${prerendered},\"ssr\":${ssr},\"actions\":["
+    let first: bool = true
+    for action in loaded.site.actions {
+        if !first { manifest.push(",") }
+        first = false
+        manifest.push("\"${dyn_json_escape(action.name)}\"")
+    }
+    manifest.push("],\"api\":[")
+    first = true
+    for api in loaded.site.apis {
+        if !first { manifest.push(",") }
+        first = false
+        manifest.push("\"${api.method} ${dyn_json_escape(api.pattern)}\"")
+    }
+    manifest.push("]}")
+    let _ = try {
+        std.sys.Fs.write_atomic("${cache_dir}/dynamic-manifest.json",
+            std.bytes.of_str(manifest))?
+    } catch { _ => () }
+    std.sys.Stdio.eprintln("astro-blood build: dynamic site in ${dist}/ (${prerendered} prerendered, ${ssr} ssr, ${loaded.site.actions.len()} actions, ${loaded.site.apis.len()} api routes, ${written} written, ${skipped} skipped, no native compile)")
+    true
+}
+
+pub fn cmd_check_dynamic(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded: DynLoaded = load_dynamic(cfg)
+    for error in loaded.site.errors {
+        std.sys.Stdio.eprintln("check: ${error}")
+    }
+    if loaded.site.errors.len() == 0 {
+        std.sys.Stdio.eprintln("check: dynamic site ok (${loaded.pages.len()} pages, ${loaded.site.actions.len()} actions, ${loaded.site.apis.len()} api routes, ${loaded.site.guards.len()} guards, ${loaded.site.islands.len()} server islands)")
+    }
+    loaded.site.errors.len()
+}
+
+priv fn dyn_unix_now() -> u64 needs { std.sys.Clock } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns <= 0 { return 0 }
+    (ns / 1000000000).to_u64()
+}
+
+priv fn dyn_session_token() -> str needs { std.sys.Random } {
+    let bytes: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => [] }
+    if bytes.len() != 32 { return "" }
+    std.enc.hex_str(bytes)
+}
+
+// ---- server: worker pool over one shared state; the site
+// definition is re-read per request so template/config edits
+// are live (dev and production run the same interpreter) ----
+
+priv struct DynConn {
+    fd: std.os.Fd,
+}
+
+priv fn dyn_close_conn(move item: DynConn) needs { std.os.Libc } {
+    std.os.close_quiet(move item.fd)
+}
+
+priv fn dyn_status_text(status: u64) -> str {
+    if status == 200 { return "OK" }
+    if status == 303 { return "See Other" }
+    if status == 404 { return "Not Found" }
+    if status == 405 { return "Method Not Allowed" }
+    if status == 422 { return "Unprocessable Entity" }
+    if status == 500 { return "Internal Server Error" }
+    "OK"
+}
+
+// One complete request from the buffer: (method, path, headers,
+// body, leftover) or .None when more bytes are needed.
+priv fn dyn_split_request(raw: str)
+    -> Option<(str, str, Vec<(str, str)>, str, str)> {
+    let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
+    let head: str = raw[0..head_end].clone()
+    let rest: str = raw[head_end + 4..raw.len()].clone()
+    let lines: Vec<str> = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let parts: Vec<str> = lines[0].split(" ")
+    if parts.len() < 2 { return .None }
+    let headers: Vec<(str, str)> = []
+    let content_length: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
+        let colon: u64 = try { lines[i].find(":")? } catch { _ => lines[i].len() }
+        if colon < lines[i].len() {
+            let name: str = lines[i][0..colon].trim().lower().clone()
+            let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
+            if name == "content-length" {
+                content_length = std.num.parse_u64(value) ?? 0
+            }
+            headers.push((name, value))
+        }
+        i += 1
+    }
+    if rest.len() < content_length { return .None }
+    .Some((parts[0].clone(), parts[1].clone(), headers,
+        rest[0..content_length].clone(),
+        rest[content_length..rest.len()].clone()))
+}
+
+pub fn cmd_serve_dynamic(cfg: Config, port_text: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock,
+        std.sys.Random, std.tasks.Tasks }
+    fails { std.os.Errno, std.sys.IoError } {
+    let loaded: DynLoaded = load_dynamic(cfg)
+    for error in loaded.site.errors {
+        std.sys.Stdio.eprintln("astro-blood serve: ${error}")
+    }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    if cfg.persist {
+        dyn_decode_stores(read_file(join(cfg.dir, cfg.store_file)), mut state)
+    }
+    let shared = std.sync.Shared.new_mutex(state)
+    defer std.sync.Shared.release_mutex(move shared)
+    let port: u16 = (std.num.parse_u64(port_text) ?? 4321).to_u16()
+    let listener = std.os.tcp_listen(0, port, 1024)?
+    defer std.os.close_quiet(move listener)
+    let queue = std.sync.Channel.new<DynConn>(1024)
+    defer std.sync.Channel.close_drain(move queue,
+        { move conn => dyn_close_conn(move conn) })
+    std.sys.Stdio.eprintln("astro-blood serve: dynamic site ${cfg.dir} on http://0.0.0.0:${port} (${loaded.pages.len()} pages, ${loaded.site.actions.len()} actions, ${loaded.site.apis.len()} api routes, no native compile)")
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0
+        while i < 8 {
+            tasks.push(fork {
+                dyn_worker(queue, cfg.clone(), move shared.share())
+            })
+            i += 1
+        }
+        while true {
+            let conn = try { std.os.accept(listener)? } catch { _ => continue }
+            let item = DynConn { fd: move conn }
+            match move queue.try_send(move item) {
+                .Ok(_) => (),
+                .Err(.Full { item }) => dyn_close_conn(move item),
+                .Err(.Closed { item }) => dyn_close_conn(move item),
+            }
+        }
+        for task in move tasks {
+            task.join_ok()
+        }
+    }
+}
+
+priv fn dyn_worker(queue: std.sync.Channel<DynConn>, cfg: Config,
+    move shared: std.sync.Shared<std.sync.Mutex<DynState>>)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock,
+        std.sys.Random, std.tasks.Tasks } {
+    let running: bool = true
+    while running {
+        let received: Option<DynConn> = try { .Some(queue.recv()?) }
+            catch { _ => .None }
+        match move received {
+            .Some(conn) => dyn_handle_conn(cfg, shared, move conn),
+            .None => running = false,
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+}
+
+priv fn dyn_handle_conn(cfg: Config,
+    shared: std.sync.Shared<std.sync.Mutex<DynState>>, move item: DynConn)
+    needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock,
+        std.sys.Random } {
+    let conn = move item.fd
+    let buffer: str = ""
+    let served: u64 = 0
+    while served < 100000 {
+        let extracted = dyn_split_request(buffer)
+        if extracted is .None {
+            if buffer.len() >= 1048576 { break }
+            let chunk = std.bytes.Bytes.zeroed(16384)
+            let n: u64 = try {
+                std.os.recv(conn, mut chunk.slice_mut(0, 16384))?
+            } catch { _ => 0 }
+            if n == 0 { break }
+            buffer.push(chunk.to_str_range(0, n) ?? "")
+            continue
+        }
+        let req = extracted ?? break
+        buffer = req.4.clone()
+        let method: str = req.0.clone()
+        let path: str = req.1.clone()
+        let headers: Vec<(str, str)> = req.2.clone()
+        let body: str = req.3.clone()
+        let close_after: bool = dyn_header(headers, "connection")
+            .trim().lower() == "close"
+        let now: u64 = dyn_unix_now()
+        let token: str = dyn_session_token()
+        let compress: bool = switch_on(cfg.compress_html)
+        let ttl: u64 = std.num.parse_u64(cfg.session_ttl) ?? 86400
+        let started: i64 = std.sys.Clock.wall().ns
+        // Handle under the lock (state mutation is serialized;
+        // network IO stays outside), re-reading the site so
+        // edits are live.
+        let resp: DynResponse = std.sync.Shared.with_mutex(shared,
+            { mut store =>
+                let loaded: DynLoaded = load_dynamic(cfg)
+                let handled: DynResponse = dyn_handle(loaded, mut store,
+                    method, path, headers, body, now, token, ttl, compress)
+                if handled.persist && cfg.persist {
+                    let store_path: str = join(cfg.dir, cfg.store_file)
+                    ensure_parent_dir(store_path)
+                    let _ = try {
+                        std.sys.Fs.write_atomic(store_path,
+                            std.bytes.of_str(dyn_encode_stores(store)))?
+                    } catch { _ => () }
+                }
+                handled
+            })
+        // Public assets fall through the interpreter's 404.
+        if resp.status == 404 && method == "GET" && !path.contains("..") {
+            let q: u64 = try { path.find("?")? } catch { _ => path.len() }
+            let clean: str = dyn_url_decode(path[0..q].clone())
+            let file: str = "${join(cfg.dir, cfg.public_dir)}${clean}"
+            let bytes: Vec<u8> = try { std.sys.Fs.read(file)? }
+                catch { _ => [] }
+            if bytes.len() > 0 {
+                let head: str = "HTTP/1.1 200 OK\r\ncontent-type: ${preview_content_type(clean)}\r\ncontent-length: ${bytes.len()}\r\nconnection: ${if close_after { "close" } else { "keep-alive" }}\r\n\r\n"
+                let out: Vec<u8> = std.bytes.of_str(head)
+                out.push_bytes(bytes)
+                let _ = try { std.os.write_all(conn, out)? }
+                    catch { _ => () }
+                std.sys.Stdio.eprintln("200 ${method} ${path}")
+                served += 1
+                if close_after { break }
+                continue
+            }
+        }
+        let elapsed_ms: u64 = ((std.sys.Clock.wall().ns - started)
+            / 1000000).to_u64()
+        let head: str = "HTTP/1.1 ${resp.status} ${dyn_status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${resp.body.len()}\r\nx-response-time-ms: ${elapsed_ms}\r\n"
+        for pair in resp.headers {
+            head.push("${pair.0}: ${pair.1}\r\n")
+        }
+        head.push("connection: ${if close_after { "close" } else { "keep-alive" }}\r\n\r\n")
+        head.push(resp.body)
+        let ok: bool = try {
+            std.os.write_all(conn, std.bytes.of_str(head))?
+            true
+        } catch { _ => false }
+        std.sys.Stdio.eprintln("${resp.status} ${method} ${path}")
+        served += 1
+        if !ok || close_after { break }
+    }
+    std.os.close_quiet(move conn)
+}
+
+priv fn cmd_new_dynamic(name: str)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${name}/src/pages")?
+    std.sys.Fs.make_dir_all("${name}/src/layouts")?
+    std.sys.Fs.make_dir_all("${name}/src/islands")?
+    std.sys.Fs.make_dir_all("${name}/public/islands")?
+    write_file("${name}/astro-blood.config",
+        "mode=dynamic\npages=src/pages\nlayout=src/layouts/main.html\npublic=public\ndist=dist\nport=4321\n")?
+    // Demo login demo / astro-blood, argon2id hash only
+    // (astro-blood hash-password <salt> with ASTRO_PASSWORD set).
+    write_file("${name}/site.dynamic",
+        "# Dynamic site definition — interpreted by the prebuilt\n# astro-blood binary, no native compile. See README.\napi GET /api/health json={\"ok\":true}\napi GET /api/now json={\"now\":{{now}}}\napi GET /api/me session=user\napi GET /api/guestbook store=guestbook\napi POST /api/echo echo\naction guestbook kind=append store=guestbook fields=name,message required=name,message redirect=/guestbook\naction login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\naction logout kind=logout redirect=/\nguard /account redirect=/login\n")?
+    write_file("${name}/src/layouts/main.html",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>{{title}}</title><link rel=\"stylesheet\" href=\"/style.css\"></head>\n<body><header><nav><a href=\"/\">Home</a> <a href=\"/guestbook\">Guestbook</a> <a href=\"/account\">Account</a></nav></header><main>{{content}}</main><footer>Built with astro-blood (dynamic mode, no native compile).</footer></body>\n</html>\n")?
+    write_file("${name}/src/pages/index.html",
+        "---\ntitle: ${name}\nprerender: true\n---\n<h1>${name}</h1><p>Prerendered at build; the counter is an island.</p>{{counter}}\n")?
+    write_file("${name}/src/pages/about.html",
+        "---\ntitle: About\nprerender: true\n---\n<h1>About</h1><p>This page ships zero JavaScript.</p>\n")?
+    write_file("${name}/src/pages/guestbook.html",
+        "---\ntitle: Guestbook\n---\n<h1>Guestbook</h1>{{#if query:ok}}<p>Thanks for signing.</p>{{/if}}{{#if query:error}}<p>{{query:error}}</p>{{/if}}<form method=\"post\" action=\"/_actions/guestbook\" data-action-form data-action-reload><label>Name <input name=\"name\" required></label><label>Message <input name=\"message\" required></label><button type=\"submit\">Sign</button><p data-action-result></p></form><p>{{count:guestbook}} entries</p><ul>{{#each store:guestbook}}<li><strong>{{name}}</strong>: {{message}}</li>{{else}}<li>No entries yet.</li>{{/each}}</ul>{{server:stats}}<script src=\"/_astro/actions.js\"></script>\n")?
+    write_file("${name}/src/pages/login.html",
+        "---\ntitle: Login\n---\n<h1>Login</h1><p>Demo login: <code>demo</code> / <code>astro-blood</code> (argon2id-verified, session cookie).</p>{{#if query:error}}<p>{{query:error}}</p>{{/if}}<form method=\"post\" action=\"/_actions/login\" data-action-form><label>Username <input name=\"username\" autocomplete=\"username\" required></label><label>Password <input name=\"password\" type=\"password\" autocomplete=\"current-password\" required></label><button type=\"submit\">Login</button><p data-action-result></p></form><script src=\"/_astro/actions.js\"></script>\n")?
+    write_file("${name}/src/pages/account.html",
+        "---\ntitle: Account\n---\n<h1>Account</h1><p>Logged in as {{session:user}}.</p><form method=\"post\" action=\"/_actions/logout\"><button type=\"submit\">Log out</button></form>\n")?
+    write_file("${name}/src/islands/stats.html",
+        "<p>Server island: {{count:guestbook}} guestbook entries, server time {{now}}.</p>")?
+    write_file("${name}/public/style.css",
+        "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1rem; line-height: 1.6; }\n")?
+    write_file("${name}/.gitignore", "dist/\n.astro-cache/\n")?
+    write_file("${name}/README.md",
+        "# ${name}\n\nDynamic config site (astro-blood mode=dynamic): templates + `site.dynamic` interpreted by the prebuilt astro-blood binary — sessions, actions, API routes, islands, no native compile, no Blood needed.\n\n```sh\nastro-blood build .     # validate config + prerender dist/\nastro-blood serve .     # dynamic server (sessions/actions/API)\nastro-blood check .     # validate config + pages\n```\n")?
+    std.sys.Stdio.eprintln("created ${name}/ (dynamic) — next: astro-blood serve ${name}")
+}

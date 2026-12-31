@@ -1,0 +1,4 @@
+---
+title: Login
+---
+<h1>Login</h1><p>Demo login: <code>demo</code> / <code>astro-blood</code>.</p>{{#if query:error}}<p>{{query:error}}</p>{{/if}}<form method="post" action="/_actions/login" data-action-form><label>Username <input name="username" required></label><label>Password <input name="password" type="password" required></label><button type="submit">Login</button><p data-action-result></p></form><script src="/_astro/actions.js"></script>

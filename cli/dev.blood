@@ -1,0 +1,103 @@
+namespace astro_cli.dev
+
+// Dev watcher binary entry (astro_cli.dev.main), split from the
+// main CLI on purpose: watch-restart needs a non-blocking child
+// process it can kill (std.sys.Process spawn_io) and signal
+// handling (std.sys.Signals). That machinery is ~1,100 compiler
+// units; keeping it out of astro_cli.main cuts the cold compile
+// of the everyday CLI (build/gen/check/preview/new) roughly in
+// half. scripts/astro-blood.sh builds this binary on demand for
+// `dev` and caches it beside the main CLI binary; direct use is
+// `blood run astro_cli.dev.main -- [dir]`.
+//
+// Static mode dev needs no child process at all: build once,
+// then serve dist/ with a rebuild whenever a template changes
+// (checked per request in cmd_preview).
+
+priv fn spawn_opts() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit,
+        own_group: true, reset_sigpipe: false, detached: false,
+    }
+}
+
+priv fn cmd_dev(cfg: astro_cli.Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let _ = astro_cli.run_gen(cfg.clone())?
+    std.sys.Stdio.eprintln("astro-blood dev: ${cfg.entry} in ${cfg.run_dir} (watching .blood, Ctrl-C stops)")
+    let watcher = std.sys.Signals.open([.Int, .Term, .Hup])?
+    let seen: str = astro_cli.fingerprint(cfg.dir)
+    while true {
+        let cmd = std.sys.command("blood")
+        // Same primed-cache resolution as `build`: env override,
+        // else ~/.cache/astro-blood/primed from a release install.
+        let primed = astro_cli.resolve_primed()
+        let run_args: Vec<str> = []
+        if !primed.0.is_empty() { run_args.push("--db"); run_args.push(primed.0.clone()) }
+        run_args.push("run")
+        run_args.push(cfg.entry.clone())
+        cmd.args = run_args
+        cmd.cwd = cfg.run_dir.clone()
+        cmd.stdout = .Inherit
+        cmd.stderr = .Inherit
+        let dev_env: Vec<str> = ["ASTRO_DEV=1", "PORT=${cfg.port}", "PATH=${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}", "HOME=${std.sys.Env.var("HOME") ?? "/tmp"}"]
+        if !primed.0.is_empty() { dev_env.push("ASTRO_BLOOD_DB=${primed.0}") }
+        for pair in astro_cli.blood_env_pairs() {
+            dev_env.push("${pair.0}=${pair.1}")
+        }
+        cmd.env = .Some(dev_env)
+        let child = try { std.sys.spawn_io(cmd, spawn_opts())? } catch { _ => {
+            std.sys.Stdio.eprintln("astro-blood dev: failed to spawn blood run ${cfg.entry}")
+            break
+        } }
+        let outcome: str = "exited"
+        while true {
+            std.time.sleep(std.time.Duration { ns: 500000000 })
+            let got = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+            if got is .Some(_) { outcome = "stopped"; break }
+            if astro_cli.fingerprint(cfg.dir) != seen { outcome = "changed"; break }
+            let exited = try { child.try_wait()? } catch { _ => .None }
+            if exited is .Some(_) { outcome = "exited"; break }
+        }
+        child.abort()
+        if outcome == "stopped" {
+            std.sys.Stdio.eprintln("astro-blood dev: stopped")
+            break
+        }
+        if outcome == "changed" {
+            std.sys.Stdio.eprintln("astro-blood dev: change detected, regenerating + restarting")
+            let _ = try { astro_cli.run_gen(cfg.clone())? } catch { _ => 0 }
+        } else {
+            std.sys.Stdio.eprintln("astro-blood dev: app exited, waiting for changes")
+            while astro_cli.fingerprint(cfg.dir) == seen {
+                let got = try { std.sys.Signals.try_recv(watcher)? } catch { _ => .None }
+                if got is .Some(_) { break }
+                std.time.sleep(std.time.Duration { ns: 500000000 })
+            }
+        }
+        seen = astro_cli.fingerprint(cfg.dir)
+    }
+    let _ = try { std.sys.Signals.close(move watcher)? } catch { _ => () }
+}
+
+
+// Entry: astro_cli.dev.main [dir]
+pub fn main() fails { std.sys.IoError, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, astro_cli.LibcSystem } {
+        let args = std.os.args()
+        let dir: str = astro_cli.arg_or(args, 0, ".")
+        let cfg: astro_cli.Config = astro_cli.load_config(dir)
+        if cfg.mode == "dynamic" {
+            // The interpreter re-reads templates/config per
+            // request, so dev == serve for dynamic sites.
+            provide { std.tasks.PoolTasks } {
+                astro_cli.cmd_serve_dynamic(cfg.clone(), cfg.port.clone())?
+            }
+        } else if cfg.mode == "static" {
+            let _ = astro_cli.cmd_build_static(cfg.clone())?
+            std.sys.Stdio.eprintln("astro-blood dev: static mode, rebuild on change (Ctrl-C stops)")
+            astro_cli.cmd_preview(cfg.clone(), cfg.port.clone(), true)?
+        } else {
+            cmd_dev(cfg)?
+        }
+    }
+}

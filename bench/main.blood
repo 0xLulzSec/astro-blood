@@ -1,10 +1,13 @@
 namespace bench
 
-// Benchmark site: byte-equivalent content to bench/astro (the
-// Astro original) — home with counter, about, one blog post, all
-// prerendered/static. Prerender-mode pages are auto-cached,
+// Benchmark site: byte-equivalent content to bench-sites/ (the
+// other frameworks) — home with counter, about, one blog post,
+// all prerendered/static. Prerender-mode pages are auto-cached,
 // answers from memory with ETag/304 like Astro's node adapter
-// serving prerendered files.
+// serving prerendered files. Adapter files are off, matching
+// the Hugo site's disableKinds = [RSS, sitemap] and Eleventy's
+// HTML-only output; bench/astro-blood.config carries the same
+// switches for CLI builds.
 
 pub fn home(ctx: astro.Context) -> str {
     "<!DOCTYPE html><html><head><title>Home</title></head><body><h1>Home</h1>${astro.counter_island(0).render()}</body></html>"
@@ -20,6 +23,7 @@ pub fn post(ctx: astro.Context) -> str {
 
 pub fn build_app() -> astro.App {
     let app = astro.App.new()
+    app.adapter_files = false
     app.static_dir = "bench/public"
     app.page_mode("/", home, "prerender")
     app.page_mode("/about", about, "prerender")
@@ -38,6 +42,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         let prerender: str = std.sys.Env.var("PRERENDER") ?? ""
         if prerender == "1" {
             let app = build_app()
+            app.apply_build_env()
             let dist: str = std.sys.Env.var("DIST_DIR") ?? "bench/dist"
             let report = app.prerender_report(dist)?
             std.sys.Stdio.eprintln("prerendered ${report.pages} pages to ${dist}/")

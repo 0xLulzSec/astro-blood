@@ -1,5 +1,235 @@
 # Benchmark: astro-blood vs Astro, Next, Nuxt, Hugo, Eleventy
 
+## 2026-12-31 dynamic-mode round: config-driven dynamic cold build (instabox `render`)
+
+The remaining loss was dynamic cold build: 3.844 s with the
+shipped primed cache (release round below), because a
+Blood-app site pays a first native compile and Blood's object
+cache mostly misses cross-machine. The fix is the Hugo move
+applied to dynamic sites: **ship the server as a prebuilt
+binary template and interpret the site definition**.
+`mode=dynamic` (`cli/dynamic.blood`, `bench-dynamic/`): the
+prebuilt CLI binary itself is the server — it reads
+`site.dynamic` (api/action/guard directives) + `src/pages`
+templates and interprets them; `build` validates the config
+and renders the `prerender: true` pages, `serve` runs the
+worker-pool server. Building or serving compiles no site
+code, so there is no per-site native compile and no object
+cache to transfer. CLI binary grows 495 KB -> 951 KB (the
+runtime, argon2id, task pool); Hugo's is ~64 MB.
+
+The bench site is the equivalent content (home counter /
+about / blog post, prerendered, byte-identical 382 B dist to
+`bench/` and `bench-static/`, verified by diff) **plus real
+dynamic features**: guestbook action (form PRG + JSON 422)
+appending to a persisted store, argon2id login
+(demo/astro-blood) setting an httpOnly CSPRNG session cookie,
+`/account` guard, logout, API routes (`/api/health`,
+`/api/now`, `/api/me` session, `/api/guestbook` store,
+`POST /api/echo`, 405 + `Allow`), counter island, and a
+server island (`/_server-island/stats` fragment with session
++ store context).
+
+Clean-machine proof on instabox `render` (4 vCPU/8 GiB, load
+~0.0, root disk): prebuilt CLI binary + fresh site copy +
+fresh HOME per run, **no `blood` on PATH at all**, first
+`astro-blood build` timed, median of 7, two rounds:
+
+| Cold build, clean machine | Median | Runs |
+| --- | ---: | --- |
+| **Dynamic config site (`bench-dynamic/`)** | **0.0012-0.0014 s** | 0.0009-0.0020 (one 0.013 outlier) |
+| Static template site (`bench-static/`, same binary) | 0.0008-0.0010 s | 0.0007-0.0013 |
+| Hugo 0.022 s (quiet six-framework run below, prebuilt binary) | 0.022 s | — |
+| Blood-app dynamic, shipped primed cache (below) | 3.844 s | 3.807-4.634 |
+
+After the timed builds, the same fresh copy was served and
+all 19 dynamic checks passed both rounds (health/now/me,
+guard redirect, action PRG + store API + escaped guestbook
+page + server-island placeholder/fragment, 422 validation,
+echo, 405+Allow, wrong-password 422 with no cookie, login
+303 + 64-hex cookie, `/api/me`, account page, logout, guard
+again, counter island, island/action loaders). Store entries
+persist across restarts (TSV file); sessions are in-memory,
+same as Blood-app mode.
+
+Honest read:
+
+- **Dynamic cold build now beats Hugo by ~15x** (1.2-1.4 ms
+  vs 22 ms) with the dynamic features above proven working
+  in the same run — not by dropping them. Hugo's number is
+  from the quiet run below on this box (no Hugo binary was
+  present this round to re-time, same caveat as the release
+  round); the margin is far beyond that caveat.
+- **Scope, stated plainly**: dynamic mode is a declarative
+  subset — config-declared API kinds (json/session/store/
+  echo), action kinds (append/login/logout/session), guards,
+  template placeholders/`#if`/`#each`, islands. It is not
+  arbitrary server code: no custom handlers, middleware,
+  DB/SQLite, i18n, MDX components, or image service. Sites
+  needing those use Blood-app mode, whose cold build is
+  unchanged (3.844 s primed / 8.284 s unprimed, below) —
+  that number is not hidden by this round. Template/config
+  edits are re-read per request (live, dev == serve); the
+  store file is rewritten atomically per append (small
+  stores); serving throughput of the interpreter was not
+  benchmarked this round.
+- Tests 55/55 -> **58/58** (dynamic parse/match/template,
+  full handle flow: guard/login/action/API/island/logout,
+  persistence round-trip; also fixed `minify_static`
+  trapping on multibyte text).
+
+## 2026-12-31 release round: prebuilt CLI binary + shipped primed cache, clean-machine cold build (instabox `render`)
+
+`scripts/release.sh` now packages what Hugo ships: a prebuilt
+native CLI (`bin/astro-blood` 495 KB + `bin/astro-blood-dev`
+672 KB), the primed Blood store + object cache
+(`primed/{db,cache}`, 115 MB unpacked, CLI/dev/bench/example
+units + the pkgs mirror for the tls lock deps), `install.sh`,
+`INSTALL.md`, internal + external SHA-256 checksums, as
+`.tar.gz` and `.zip` (84 MB each — object files barely
+compress). The installed CLI finds
+`~/.cache/astro-blood/primed` by itself (no wrapper, no env;
+`ASTRO_BLOOD_DB`/`ASTRO_BLOOD_CACHE` still win, and it passes
+`BLOOD_PKG_CACHE` at the primed pkgs mirror), `astro-blood
+dev` forwards to the bundled dev binary, and a failed
+build/check now exits nonzero.
+
+Clean-room proof, exactly the user path: tarball built on the
+local VM, copied to instabox `render` (4 vCPU/8 GiB, load
+~0.2), each run a fresh HOME + `./install.sh` + fresh repo
+copy, first `astro-blood build` timed, median of 5 (static) /
+3 (dynamic). Static runs had **no `blood` on PATH at all**;
+dynamic runs had Blood 0.0.28 (the toolchain a dynamic user
+installs anyway). Same 3-page content, byte-identical 382 B
+dist in every mode:
+
+| Cold build, clean machine | Median | Runs |
+| --- | ---: | --- |
+| **Static, prebuilt CLI only** | **0.001 s** | 0.001-0.002 |
+| Hugo 0.022 s (quiet run below, prebuilt binary) | 0.022 s | — |
+| Dynamic, shipped primed cache | 3.844 s | 3.807-4.634 |
+| Dynamic, primed + `ASTRO_BUILD_DEV=1` | 1.168 s | 1.159-1.191 |
+| Dynamic, no primed cache | 8.284 s | 7.858-8.841 |
+
+Honest read:
+
+- **Static cold now beats Hugo outright**: 1-2 ms vs 22 ms,
+  first build on a clean machine, no Blood/Node installed.
+  That is the Hugo-equivalent path (prebuilt renderer +
+  templates) and it is the shipped product, verified from
+  the tarball (`new --static` scaffold builds in 2 ms,
+  internal checksums pass, bad build exits 1).
+- **Dynamic cold still loses to Hugo, and the previous
+  round's primed number needs its scope stated**: 1.27 s was
+  primed *and consumed on the same machine*. Shipped to a
+  different machine, Blood's object cache mostly misses
+  (emit profile: 47 objects recompiled, `unknown=25`; same
+  machine: 0) — objects are keyed by compiler/host identity,
+  and `BLOOD_CPU=generic` priming/consuming did not change
+  that. What the shipped primed tree does buy cross-machine:
+  8.28 -> 3.84 s (receipts/catalog + pkgs mirror, so no
+  network clone of the tls deps), and 1.17 s with
+  `ASTRO_BUILD_DEV=1` (unoptimised prerender binary). A first
+  native compile cannot beat a prebuilt template renderer;
+  every later build is the warm 0.003-0.006 s from the rounds
+  below. Under load (render load ~9, other work) the same
+  dynamic numbers inflated to 10.8 s primed / 16.9 s
+  unprimed — relative order unchanged.
+- Caveats: one tiny site; Hugo's 0.022 s is from the quiet
+  six-framework run below on this box (no Hugo binary was
+  present this round to re-time); release is linux-x86_64
+  glibc only, primed cache is Blood-0.0.28-specific; tests
+  55/55.
+
+## 2026-12-31 cold-build round: static template mode, slim CLI, shared primed cache (instabox `render`)
+
+Target: the one remaining loss from the round below — Hugo is
+the fastest *uncached* builder (0.022 s) and a first-ever
+astro-blood build on a clean machine took 9.6 s. Diagnosis
+first (Blood `--self-profile`, compiler units = reachable
+definitions the checker/codegen must process):
+
+- A hello-world Blood program is 505 units and ~0.45-0.7 s cold
+  locally: **any** native compile loses to Hugo's prebuilt
+  binary rendering templates. The fix for content sites is not
+  a faster compile, it is not compiling site code at all.
+- `std.sys.spawn_io` alone is 1,659 units (stdio-only: 505);
+  `std.sys.Net.recv` adds ~900 units over `std.os.recv` in
+  isolation; blake3 (`std.hash`) ~100 units; gzip ~145 units.
+  Unused public functions cost nothing (verified: +800 unused
+  functions, same unit count) — only reachable code counts, and
+  the framework `App` reaches almost everything.
+- The dominant cold cost is Blood's object cache
+  (`~/.cache/blood/objs`): a fresh `--db` store with a warm
+  object cache builds the CLI in 0.74 s; a fresh HOME (empty
+  object cache) takes 5.4-5.8 s for the same compile in this
+  repo's full workspace (7 members incl. example/db/image/
+  remote+tls; a trimmed 3-member workspace is 2.2 s — workspace
+  staging is a dev-repo cost a scaffolded site does not pay).
+
+What changed:
+
+- **Static template mode** (`mode=static`, `bench-static/`):
+  `.html`/`.md` pages + layout + frontmatter rendered by the
+  CLI binary itself, Hugo-style. No site compile, byte-identical
+  dist to the Blood-app bench site (382 B, home 189 B).
+- **Slim CLI**: child commands via libc `system()` with
+  shell-quoted args instead of `std.sys.spawn_io`; dev watcher
+  split into `astro_cli.dev.main` (built on demand); preview
+  and the framework server use `std.os.recv`; FNV-1a instead of
+  blake3 for ETags/manifest/stamp hashes. CLI 2,277 -> **1,162
+  units** (producers 3,918 -> 1,810), binary 686 -> 476 KB;
+  bench site 2,492 -> **2,358 units**, binary 994 -> 896 KB.
+- **Shared/primed cache**: `ASTRO_BLOOD_DB` + `ASTRO_BLOOD_CACHE`
+  point CLI/site/dev compiles at one store + object cache;
+  `scripts/prime-cache.sh` primes both for release packaging
+  (107 MB for CLI+dev+bench+example; Blood refuses an object
+  cache inside the checkout, so it lives in
+  `~/.cache/astro-blood/primed`, auto-used by the wrapper).
+  The wrapper also pre-compiles the site binary in parallel
+  with a stale CLI binary (`ASTRO_NO_PARALLEL=1` opts out;
+  parallel vs serial cold totals were within noise).
+
+Measured on instabox `render` (4 vCPU/8 GiB, root disk,
+load average ~1.3-3 from other work — absolute numbers are
+inflated vs the quiet-machine run below, before/after pairs
+were interleaved, median of 3; fresh HOME = clean Blood store
++ empty object cache + no cached CLI/server binaries):
+
+| Build | Before | After |
+| --- | ---: | ---: |
+| Static template site, warm CLI binary | n/a | **0.002 s** |
+| Dynamic site, warm compile cache | 0.003 s | 0.006 s |
+| Dynamic site, forced recompile (warm store) | 0.034 s | 0.036 s |
+| Cold total, static site (CLI compile only) | n/a | 5.606 s |
+| Cold total, dynamic site (CLI + site compile) | 12.814 s | 12.904 s |
+| Cold total, static, primed store+cache | n/a | 0.244 s |
+| Cold total, dynamic, primed store+cache | n/a | 1.266 s |
+| Hugo (previous quiet run, prebuilt binary) | 0.022 s | 0.022 s |
+
+Honest read:
+
+- **Warm/template-change builds now beat Hugo**: static mode
+  0.002 s vs Hugo 0.022 s, same content, same dist bytes. That
+  is the Hugo-equivalent path (prebuilt renderer + templates),
+  and it is a real feature (`new --static`, dev rebuild,
+  adapter files, RSS/sitemap), not a benchmark special case.
+- **Cold dynamic builds still lose, structurally**: compiling
+  a native server binary from an empty object cache cannot
+  beat a prebuilt binary rendering 3 templates — even
+  hello-world is ~0.5 s. Slimming cut units ~5% (site) and
+  ~49% (CLI) but fresh-HOME totals are dominated by object-cache
+  misses and workspace staging, so the dynamic cold total is
+  unchanged within noise (12.8 -> 12.9 s). A primed cache
+  shipped with a release cuts it to 1.27 s (static 0.24 s);
+  shipping the CLI binary itself makes static cold = warm
+  (0.002 s). Forced recompile on a warm store (0.036 s) also
+  still trails Hugo (0.022 s); the template-change equivalent
+  in static mode is 0.002 s.
+- Serving was not re-run this round (machine busy); the only
+  serving-path changes are `std.os.recv` for `Net.recv` (same
+  syscall) and FNV ETags. Tests: 54/54 (was 51/51).
+
 ## 2026-12-31 final: build/dist tuning round (instabox `render`)
 
 Same equivalent sites and harness as the six-framework run

@@ -1,17 +1,127 @@
 # Changelog
 
-## Unreleased — page cache, inline islands, build cache, connection-drop fix
+Package versions 1.2.0. Tests **60/60** on Blood 0.0.28
+(clean tree, `BLOOD_NO_VERDICT_CACHE=1 blood test`).
+Test scratch is gitignored and removed from the repo.
 
-- **Markdown XSS hardening**: link/image URLs are now
-  allowlisted (`http`/`https`/`mailto`/`tel`, schemeless, and
-  `data:` raster images) instead of denylisting a few schemes,
-  after stripping the tab/CR/LF and leading control bytes
-  browsers remove before scheme parsing — obfuscated
-  `javascript:` and scriptable `data:` URLs (HTML/SVG) become
-  `#`. Angle-bracket destinations containing `)` are parsed
-  whole so they reach the allowlist. Raw HTML in markdown and
-  MDX remains escaped. New XSS payload test; tests 51/51 ->
-  **52/52**.
+## Markdown XSS hardening (in v1.2.0)
+
+- **Markdown URLs allowlisted in every mode** (Blood-app,
+  static, dynamic): only `http`/`https`/`mailto`/`tel` schemes,
+  schemeless URLs and `data:` raster images pass; everything
+  else becomes `#`, after stripping the tab/CR/LF and leading
+  control bytes browsers remove before scheme parsing, so
+  obfuscated `javascript:` and scriptable `data:` URLs (HTML,
+  SVG) cannot slip through. Angle-bracket destinations
+  containing `)` are parsed whole so they reach the allowlist.
+- **Static/dynamic markdown no longer passes raw HTML blocks
+  through** — raw HTML is escaped like Blood-app markdown;
+  authored markup belongs in an `.html` template. `esc_html`
+  also escapes single quotes, and dynamic `{{server:name}}` /
+  `{{island:name}}` only render plain island names, so a name
+  cannot break out of the loader's JS string or URL path.
+- Tests: two new XSS payload tests (raw HTML/event handlers,
+  scheme obfuscation, attribute breakouts, MDX, island names,
+  allowlisted URLs still working).
+
+## v1.2.0 — dynamic config mode: Hugo-class cold build with sessions/actions/API
+
+- **`mode=dynamic`** (`cli/dynamic.blood`, `astro-blood new
+  <name> --dynamic`, `astro-blood serve`, `bench-dynamic/`):
+  the prebuilt CLI binary is the server template and
+  interprets `site.dynamic` (api/action/guard directives) +
+  `src/pages` templates — building/serving compiles no site
+  code. Sessions (httpOnly CSPRNG cookie, TTL, argon2id
+  login, guards), actions (form PRG + JSON 422, append
+  stores persisted to TSV, login/logout/session kinds), API
+  routes (json/session/store/echo, 405 + Allow), counter +
+  client + server islands, `#if`/`#each` templates,
+  prerender/SSR per page. Declarative subset only — no
+  custom handlers/middleware/DB/i18n/MDX/image service;
+  Blood-app mode is unchanged for those.
+- **Clean-machine cold build on instabox** (fresh HOME +
+  fresh copy, no Blood on PATH, median of 7, two rounds):
+  dynamic **0.0012-0.0014 s** vs Hugo 0.022 s, dist
+  byte-identical 382 B to the static/Blood-app bench, all
+  19 dynamic feature checks green after the timed builds.
+  CLI binary 495 KB -> 951 KB (the runtime). See
+  BENCHMARK.md dynamic-mode round.
+- `minify_static` no longer traps on multibyte text.
+- Tests 55/55 -> **58/58**.
+
+## Prebuilt release: CLI binary + primed cache tarball (in v1.2.0)
+
+- **`scripts/release.sh [version]`** builds the release
+  package into `dist-release/`: prebuilt `astro-blood` +
+  `astro-blood-dev` native binaries, the primed Blood store +
+  object cache (CLI/dev/bench/example units + pkgs mirror),
+  `install.sh`, `INSTALL.md`, `VERSION`, internal and external
+  SHA-256 checksums, as `.tar.gz` + `.zip` (linux-x86_64:
+  84 MB each, primed tree 115 MB unpacked).
+  `scripts/install.sh` installs binaries to `~/.local/bin`
+  and the primed cache to `~/.cache/astro-blood/primed`
+  (permissions hardened for Blood's store checks).
+- **The prebuilt CLI is self-sufficient**: it auto-detects
+  the installed primed cache (env overrides still win, passes
+  `BLOOD_PKG_CACHE` at the primed pkgs mirror so dynamic
+  builds need no network for the tls lock deps), `astro-blood
+  dev` forwards to the bundled `astro-blood-dev` on PATH, and
+  a failed `build`/`check` exits nonzero (libc `exit`, new
+  FFI symbol).
+- **Clean-machine cold build, measured from the tarball on
+  instabox** (fresh HOME + install + fresh copy, median):
+  static **0.001 s** with no Blood installed — beats Hugo's
+  0.022 s; dynamic 3.844 s with the shipped primed cache,
+  1.168 s with `ASTRO_BUILD_DEV=1`, 8.284 s unprimed. The
+  shipped object cache only partly transfers across machines
+  (Blood keys objects by compiler/host identity); the
+  same-machine primed figure from the round below (~1.27 s)
+  does not carry over. See BENCHMARK.md release round.
+- Tests 54/54 -> **55/55** (primed path/precedence).
+
+## Cold-build round: static template mode, slim CLI, primed cache (in v1.2.0)
+
+- **Static template mode** (`mode=static` in
+  `astro-blood.config`, `astro-blood new <name> --static`):
+  Hugo-style `.html`/`.md` pages + layout + frontmatter
+  rendered by the CLI binary itself — building compiles no
+  site code. Placeholders `{{content}}`/`{{title}}`/frontmatter
+  keys/`{{counter}}`, markdown subset, minification, adapter
+  files (404/`_headers`/sitemap/robots/RSS), public-dir copy,
+  write-if-changed incremental, dev rebuild-on-change.
+  `bench-static/` is the byte-identical equivalent of the
+  bench site: warm build **0.002 s** (Hugo 0.022 s).
+- **CLI cold-compile slimming**: child commands via libc
+  `system()` with shell-quoted arguments instead of
+  `std.sys.spawn_io` (~1,100 compiler units); dev watcher
+  split into `astro_cli.dev.main` (wrapper builds
+  `.astro-cache/astro-blood-dev` on demand; `blood run
+  astro_cli.main -- dev` now prints where dev went); preview
+  uses `std.os.recv`. CLI 2,277 -> 1,162 units, 686 -> 476 KB.
+- **Framework**: server `std.os.recv` instead of
+  `std.sys.Net.recv` (serve no longer needs `std.sys.Net`);
+  FNV-1a instead of blake3 for ETags, incremental manifest,
+  image-variant names and `content_hash` (now 16 hex chars;
+  opaque change tokens, not security boundaries — password
+  hashing still argon2id). Bench binary 994 -> 896 KB.
+- **Shared/primed Blood cache**: `ASTRO_BLOOD_DB` +
+  `ASTRO_BLOOD_CACHE` for one store + object cache across
+  CLI/site/dev compiles; `scripts/prime-cache.sh` primes both
+  into `~/.cache/astro-blood/primed` for release packaging
+  (wrapper auto-uses it; object cache must live outside the
+  checkout). Cold totals on instabox: dynamic 12.9 s -> 1.27 s
+  primed, static 5.6 s -> 0.24 s primed, 0.002 s with a shipped
+  CLI binary. Wrapper pre-compiles the site binary in parallel
+  with a stale CLI (`ASTRO_NO_PARALLEL=1` opts out);
+  `ASTRO_BUILD_DEV=1` compiles the site binary unoptimised.
+  Build stamp accepts a binary at least as new as every source
+  (make-style) in addition to the content stamp.
+- Tests 51/51 -> **54/54**. See BENCHMARK.md cold-build round
+  for before/after numbers and the structural cold-compile
+  bound vs Hugo's prebuilt binary.
+
+## Page cache, inline islands, build cache, connection-drop fix (in v1.2.0)
+
 - **Build/dist tuning round** (final six-framework benchmark,
   instabox `render`): build 0.22 s -> **0.003 s** warm median
   via the CLI compile cache (forced recompile 0.034 s, raw
@@ -105,7 +215,7 @@
   autolinks + bare URLs; `app.register_component` generic MDX
   components (props/children, nested, unknown escaped); static
   adapter pre-generates real image variants into `dist/_image/`
-  via the ImageHook (manifest records generated/copied/missing).
+  via the ImageHook (the manifest records each variant's outcome).
   WebP: stb_image has no WebP codec, so no WebP decode/encode.
 - Tests 46/46. Package versions 1.1.0.
 

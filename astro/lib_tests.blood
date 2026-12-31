@@ -144,7 +144,6 @@ test "markdown xss payloads escaped and urls allowlisted" {
     assert ok.contains("src=\"data:image/png;base64,iVBORw0KGgo=\"")
 }
 
-
 test "image component emits srcset to image service" {
     let html: str = image("/hero.png", "Hero", [320, 640]).render()
     assert html.contains("/_image?src=%2Fhero.png&amp;w=320 320w")
@@ -497,6 +496,7 @@ test "incremental prerender skips unchanged outputs" {
         assert second.skipped == first.written
         assert content_hash("abc") == content_hash("abc")
         assert content_hash("abc") != content_hash("abd")
+        assert content_hash("abc").len() == 16
     }
 }
 
@@ -869,4 +869,79 @@ test "gzip variant, etag 304 and content negotiation" {
     let not_modified: Response = serve_cached(cached.clone(),
         [("if-none-match", etag.clone())])
     assert not_modified.status == 304 && not_modified.body.is_empty()
+}
+
+test "minify_html collapses, unquotes, preserves raw text" {
+    let pretty: str = "<!DOCTYPE html>\n<html>\n  <head><title> Hi </title></head>\n  <body>\n    <!-- gone -->\n    <h1 class=\"big  title\" id=\"main\">Hello   world</h1>\n    <p>one <b>two</b>   three</p>\n    <span>a</span> <span>b</span>\n    <button id=\"c\" type=\"button\" disabled=\"disabled\">Count: 0</button>\n    <script type=\"text/javascript\">\n      let n = 0;  c.onclick = e => n++\n    </script>\n    <pre>  keep\n    this</pre>\n    <a href=\"/blog/hello world\">spaced</a>\n  </body>\n</html>\n"
+    let min: str = minify_html(pretty)
+    assert min.starts_with("<!doctype html><html><head><title>Hi</title></head><body>")
+    assert !min.contains("gone")
+    assert min.contains("<h1 class=\"big  title\" id=main>Hello world</h1>")
+    assert min.contains("<p>one <b>two</b> three</p>")
+    assert min.contains("<span>a</span> <span>b</span>")
+    assert min.contains("<button id=c type=button disabled>Count: 0</button>")
+    assert min.contains("<script>let n = 0;  c.onclick = e => n++</script>")
+    assert min.contains("<pre>  keep\n    this</pre>")
+    assert min.contains("href=\"/blog/hello world\"")
+    assert min.ends_with("</body></html>")
+    // Bench home page: only the id quotes go.
+    let bench_home: str = "<!DOCTYPE html><html><head><title>Home</title></head><body><h1>Home</h1>${counter_island(0).render()}</body></html>"
+    assert minify_html(bench_home).len() == bench_home.len() - 2
+    // UTF-8 and stray '<' survive.
+    assert minify_html("<p>kopi — susu &lt; teh</p>").contains("kopi — susu")
+    assert minify_html("<p>a < b</p>") == "<p>a < b</p>"
+    // Legacy doctype (quirks mode) is not rewritten.
+    assert minify_html("<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\"><p>x</p>")
+        .contains("PUBLIC")
+}
+
+priv fn pretty_page(ctx: Context) -> str {
+    "<!DOCTYPE html>\n<html>\n<body>\n  <h1>Pretty</h1>\n</body>\n</html>\n"
+}
+
+test "adapter files optional, manifest outside dist, compress opt-out" {
+    provide { std.sys.Host, ImageHook.None } {
+        let app = App.new()
+        app.static_dir = "/tmp/astro-no-public"
+        app.page("/", pretty_page)
+        // Default: adapter files on, HTML minified, manifest
+        // in the sibling .astro-cache, never inside dist.
+        let dist: str = ".astro-adapter-test"
+        let first = app.prerender_report(dist)?
+        assert first.pages == 1
+        let index: str = str.from_utf8(std.sys.Fs.read("${dist}/index.html")?) ?? ""
+        assert index == "<!doctype html><html><body><h1>Pretty</h1></body></html>"
+        for name in ["404.html", "_headers", "sitemap.xml", "robots.txt", "rss.xml"] {
+            let exists: bool = try { let _ = std.sys.Fs.lstat("${dist}/${name}")?; true }
+                catch { _ => false }
+            assert exists
+        }
+        let manifest_in_dist: bool = try {
+            let _ = std.sys.Fs.lstat("${dist}/.astro-manifest")?; true
+        } catch { _ => false }
+        assert !manifest_in_dist
+        assert manifest_path("bench/dist") == "bench/.astro-cache/dist.manifest"
+        assert manifest_path("dist") == ".astro-cache/dist.manifest"
+        let manifest: str = str.from_utf8(std.sys.Fs.read(manifest_path(dist))?) ?? ""
+        assert manifest.contains(" index.html")
+        // Incremental still skips everything on the second run.
+        let second = app.prerender_report(dist)?
+        assert second.written == 0 && second.skipped == first.written
+        // Adapter files off + compress off: only the page, verbatim.
+        app.with_adapter_files(false)
+        app.with_compress_html(false)
+        assert !app.emits("rss") && !app.emits("404")
+        let bare: str = ".astro-bare-test"
+        let third = app.prerender_report(bare)?
+        assert third.written == 1
+        let raw: str = str.from_utf8(std.sys.Fs.read("${bare}/index.html")?) ?? ""
+        assert raw.contains("\n  <h1>Pretty</h1>\n")
+        let rss_exists: bool = try { let _ = std.sys.Fs.lstat("${bare}/rss.xml")?; true }
+            catch { _ => false }
+        assert !rss_exists
+        // Per-file switch: rss off, the rest on.
+        app.with_adapter_files(true)
+        app.emit_rss = false
+        assert app.emits("sitemap") && !app.emits("rss")
+    }
 }

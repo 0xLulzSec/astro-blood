@@ -1,0 +1,789 @@
+namespace astro_cli
+
+// Static template mode (mode=static in astro-blood.config):
+// Hugo-style sites whose pages are .html/.md templates, rendered
+// by this CLI binary itself. Building one compiles no site code
+// at all — the native compile that dominates a cold Blood-app
+// build (and that a prebuilt Hugo binary never pays) simply does
+// not happen. Blood-app mode remains the full framework; static
+// mode is for content sites that do not need server code.
+//
+//   src/pages/index.html        -> dist/index.html        (/)
+//   src/pages/about.md          -> dist/about/index.html  (/about)
+//   src/pages/blog/index.md     -> dist/blog/index.html   (/blog)
+//   src/pages/blog/hello.md     -> dist/blog/hello/index.html
+//   src/pages/404.html          -> dist/404.html
+//   public/**                   -> dist/** (verbatim)
+//
+// Pages may start with frontmatter (--- key: value ---); draft:
+// true skips a page. A layout (layout= in config, default
+// src/layouts/main.html when present) wraps every page that is
+// not already a full HTML document. Placeholders: {{content}},
+// {{title}} and any frontmatter key, plus {{counter}} /
+// {{counter:N}} for the inline counter island. Markdown is a
+// documented subset (headings, paragraphs, lists, tables,
+// blockquotes, fenced code, links/images, bold/italic/code);
+// use Blood-app mode for full GFM/MDX.
+
+priv fn scan_files(dir: str, prefix: str, ext_a: str, ext_b: str, mut out: Vec<str>)
+    needs { std.sys.Fs } {
+    let listing = try { std.sys.Fs.list(dir)? } catch { _ => return }
+    let entries: Vec<(str, bool)> = []
+    for item in listing {
+        let is_dir: bool = match item.kind { .File => false, _ => true }
+        entries.push((item.name.clone(), is_dir))
+    }
+    entries.sort()
+    for entry in entries {
+        let name: str = entry.0.clone()
+        match name {
+            "dist" | ".astro-cache" | "node_modules" | ".git" => continue,
+            _ => (),
+        }
+        let rel: str = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        if entry.1 {
+            scan_files("${dir}/${name}", rel, ext_a, ext_b, mut out)
+        } else if ext_a.is_empty() || name.ends_with(ext_a) || name.ends_with(ext_b) {
+            out.push(rel)
+        }
+    }
+}
+
+pub fn parse_frontmatter(text: str) -> (Vec<(str, str)>, str) {
+    let vars: Vec<(str, str)> = []
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") {
+        return (move vars, text.clone())
+    }
+    let rest: str = text[4..text.len()].clone()
+    let end: u64 = try { rest.find("\n---")? } catch { _ => rest.len() }
+    if end >= rest.len() {
+        return (move vars, text.clone())
+    }
+    for line in rest[0..end].clone().split("\n") {
+        let trimmed: str = line.trim().clone()
+        let eq: u64 = try { trimmed.find(":")? } catch { _ => trimmed.len() }
+        if eq < trimmed.len() && eq > 0 {
+            let key: str = trimmed[0..eq].trim().clone()
+            let value: str = trimmed[eq + 1..trimmed.len()].trim().clone()
+            let unquoted: str = if value.len() >= 2
+                && ((value.starts_with("\"") && value.ends_with("\""))
+                    || (value.starts_with("'") && value.ends_with("'"))) {
+                value[1..value.len() - 1].clone()
+            } else {
+                value
+            }
+            vars.push((key, unquoted))
+        }
+    }
+    let body_start: u64 = end + 4
+    let body: str = if body_start < rest.len() {
+        let tail: str = rest[body_start..rest.len()].clone()
+        if tail.starts_with("\n") { tail[1..tail.len()].clone() } else { tail }
+    } else {
+        ""
+    }
+    (move vars, body)
+}
+
+pub fn fm_get(vars: Vec<(str, str)>, key: str) -> str {
+    for pair in vars {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+pub fn esc_html(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let rest: str = text[i..text.len()].clone()
+        let lead: u8 = std.bytes.of_str(rest)[0]
+        match lead {
+            38 => { out.push("&amp;"); i += 1 }
+            60 => { out.push("&lt;"); i += 1 }
+            62 => { out.push("&gt;"); i += 1 }
+            34 => { out.push("&quot;"); i += 1 }
+            39 => { out.push("&#39;"); i += 1 }
+            _ => {
+                let width: u64 = if lead < 128 { 1 } else if lead < 224 { 2 }
+                    else if lead < 240 { 3 } else { 4 }
+                let take: u64 = if i + width <= text.len() { width }
+                    else { text.len() - i }
+                out.push(text[i..i + take].clone())
+                i += take
+            }
+        }
+    }
+    out
+}
+
+// Byte offset of needle in hay at/after `from`, or hay.len().
+priv fn find_from(hay: str, needle: str, from: u64) -> u64 {
+    if from >= hay.len() { return hay.len() }
+    let tail: str = hay[from..hay.len()].clone()
+    let at: u64 = try { tail.find(needle)? } catch { _ => tail.len() }
+    from + at
+}
+
+// Allowlist for generated href/src URLs, same policy as the
+// Blood-app markdown renderer (astro.md_safe_url): browsers strip
+// leading/trailing C0 controls/spaces and remove tab/CR/LF
+// anywhere in a URL before scheme parsing, so do the same before
+// checking. Only http, https, mailto and tel schemes pass, plus
+// data: for raster images (SVG/HTML data URLs are scriptable).
+// Schemeless URLs (relative, fragment, query, protocol-relative)
+// cannot execute script and pass unchanged.
+priv fn md_safe_url_static(url: str) -> str {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < url.len() {
+        let b: u8 = url.byte(i)
+        if b != 9 && b != 10 && b != 13 { bytes.push_byte(b) }
+        i += 1
+    }
+    let cleaned: str = bytes.to_str() ?? ""
+    while !cleaned.is_empty() && cleaned.byte(0) <= 32 {
+        cleaned = cleaned[1..cleaned.len()].clone()
+    }
+    while !cleaned.is_empty() && cleaned.byte(cleaned.len() - 1) <= 32 {
+        cleaned = cleaned[0..cleaned.len() - 1].clone()
+    }
+    let j: u64 = 0
+    while j < cleaned.len() {
+        let b: u8 = cleaned.byte(j)
+        if b < 32 || b == 127 { return "#" }
+        j += 1
+    }
+    let lower: str = cleaned.lower()
+    if lower.starts_with("data:") {
+        for mime in ["data:image/png", "data:image/jpeg", "data:image/gif",
+            "data:image/webp", "data:image/avif", "data:image/bmp",
+            "data:image/x-icon"] {
+            if lower.starts_with("${mime};") || lower.starts_with("${mime},") {
+                return cleaned
+            }
+        }
+        return "#"
+    }
+    let k: u64 = 0
+    while k < lower.len() {
+        let b: u8 = lower.byte(k)
+        if b == 58 && k > 0 {
+            let scheme: str = lower[0..k].clone()
+            if scheme == "http" || scheme == "https"
+                || scheme == "mailto" || scheme == "tel" {
+                return cleaned
+            }
+            return "#"
+        }
+        let scheme_byte: bool = (b >= 97 && b <= 122)
+            || (k > 0 && ((b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46))
+        if !scheme_byte { return cleaned }
+        k += 1
+    }
+    cleaned
+}
+
+// Inline markdown: **bold**, *italic*, `code`, [text](url),
+// ![alt](src). Everything else is HTML-escaped.
+pub fn inline_md_static(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let rest: str = text[i..text.len()].clone()
+        if rest.starts_with("**") {
+            let close: u64 = find_from(text, "**", i + 2)
+            if close < text.len() && close > i + 2 {
+                out.push("<strong>${inline_md_static(text[i + 2..close].clone())}</strong>")
+                i = close + 2
+                continue
+            }
+        }
+        if rest.starts_with("*") || rest.starts_with("_") {
+            let mark: str = rest[0..1].clone()
+            let close: u64 = find_from(text, mark, i + 1)
+            if close < text.len() && close > i + 1 {
+                out.push("<em>${inline_md_static(text[i + 1..close].clone())}</em>")
+                i = close + 1
+                continue
+            }
+        }
+        if rest.starts_with("`") {
+            let close: u64 = find_from(text, "`", i + 1)
+            if close < text.len() {
+                out.push("<code>${esc_html(text[i + 1..close].clone())}</code>")
+                i = close + 1
+                continue
+            }
+        }
+        if rest.starts_with("![") || rest.starts_with("[") {
+            let image: bool = rest.starts_with("![")
+            let label_start: u64 = i + if image { 2 } else { 1 }
+            let mid: u64 = find_from(text, "](", label_start)
+            let close: u64 = find_from(text, ")", mid)
+            // Angle-bracket destinations may contain ')':
+            // "[x](<javascript:alert(1)>)" ends after '>'.
+            if mid < text.len()
+                && text[mid + 2..text.len()].trim().starts_with("<") {
+                let gt: u64 = find_from(text, ">", mid + 2)
+                if gt < text.len() {
+                    let paren: u64 = find_from(text, ")", gt)
+                    if paren < text.len() { close = paren }
+                }
+            }
+            if mid < text.len() && close < text.len() {
+                let label: str = text[label_start..mid].clone()
+                let url: str = text[mid + 2..close].trim().clone()
+                if url.starts_with("<") && url.ends_with(">") && url.len() > 1 {
+                    url = url[1..url.len() - 1].clone()
+                }
+                if image {
+                    out.push("<img src=\"${esc_html(md_safe_url_static(url))}\" alt=\"${esc_html(label)}\">")
+                } else {
+                    out.push("<a href=\"${esc_html(md_safe_url_static(url))}\">${inline_md_static(label)}</a>")
+                }
+                i = close + 1
+                continue
+            }
+        }
+        // One UTF-8 character, escaped.
+        let lead: u8 = std.bytes.of_str(rest)[0]
+        let width: u64 = if lead < 128 { 1 } else if lead < 224 { 2 }
+            else if lead < 240 { 3 } else { 4 }
+        let take: u64 = if i + width <= text.len() { width } else { text.len() - i }
+        out.push(esc_html(text[i..i + take].clone()))
+        i += take
+    }
+    out
+}
+
+priv fn md_slug_static(text: str) -> str {
+    let out: str = ""
+    for b in std.bytes.of_str(text.lower()) {
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
+            out.push(std.bytes.Bytes.from_vec([b]).into_str() ?? "")
+        } else if (b == 32 || b == 45) && !out.is_empty() && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    out
+}
+
+priv fn heading_level(line: str) -> u64 {
+    let level: u64 = 0
+    while level < line.len() && line[level..level + 1] == "#" {
+        level += 1
+    }
+    if level >= 1 && level <= 6 && level < line.len()
+        && line[level..level + 1] == " " {
+        level
+    } else {
+        0
+    }
+}
+
+priv fn list_item(line: str) -> (bool, bool, str) {
+    // (is_item, ordered, text)
+    let t: str = line.trim().clone()
+    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
+        return (true, false, t[2..t.len()].clone())
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let b: u8 = std.bytes.of_str(t)[i]
+        if b < 48 || b > 57 { break }
+        i += 1
+    }
+    if i > 0 && i + 1 < t.len() && t[i..i + 2] == ". " {
+        return (true, true, t[i + 2..t.len()].clone())
+    }
+    (false, false, "")
+}
+
+priv fn table_cells(line: str) -> Vec<str> {
+    let t: str = line.trim().clone()
+    let inner: str = if t.starts_with("|") && t.ends_with("|") && t.len() > 1 {
+        t[1..t.len() - 1].clone()
+    } else {
+        t
+    }
+    let cells: Vec<str> = []
+    for cell in inner.split("|") {
+        cells.push(cell.trim().clone())
+    }
+    move cells
+}
+
+priv fn is_table_sep(line: str) -> bool {
+    let t: str = line.trim().clone()
+    t.contains("-") && t.contains("|")
+        && !t.contains("a") && !t.contains("e") && !t.contains("i")
+}
+
+// Block markdown subset. Raw HTML is escaped, never passed
+// through: markup is generated, like the Blood-app renderer.
+// Pages that need authored markup use an .html template.
+pub fn markdown_static(md: str) -> str {
+    let lines: Vec<str> = md.split("\n")
+    let out: str = ""
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = line.trim().clone()
+        if trimmed.is_empty() {
+            i += 1
+            continue
+        }
+        if trimmed.starts_with("```") {
+            let lang: str = trimmed[3..trimmed.len()].trim().clone()
+            let code: str = ""
+            i += 1
+            while i < lines.len() && !lines[i].trim().starts_with("```") {
+                code.push("${lines[i]}\n")
+                i += 1
+            }
+            i += 1
+            if lang.is_empty() {
+                out.push("<pre><code>${esc_html(code)}</code></pre>\n")
+            } else {
+                out.push("<pre><code class=\"language-${esc_html(lang)}\">${esc_html(code)}</code></pre>\n")
+            }
+            continue
+        }
+        let level: u64 = heading_level(trimmed)
+        if level > 0 {
+            let text: str = trimmed[level + 1..trimmed.len()].trim().clone()
+            out.push("<h${level} id=\"${md_slug_static(text)}\">${inline_md_static(text)}</h${level}>\n")
+            i += 1
+            continue
+        }
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            out.push("<hr>\n")
+            i += 1
+            continue
+        }
+        if trimmed.starts_with(">") {
+            let quote: str = ""
+            while i < lines.len() && lines[i].trim().starts_with(">") {
+                let q: str = lines[i].trim().clone()
+                let body: str = if q.len() > 1 { q[1..q.len()].trim().clone() } else { "" }
+                if !quote.is_empty() && !body.is_empty() { quote.push(" ") }
+                quote.push(body)
+                i += 1
+            }
+            out.push("<blockquote><p>${inline_md_static(quote)}</p></blockquote>\n")
+            continue
+        }
+        if trimmed.starts_with("|") && i + 1 < lines.len()
+            && is_table_sep(lines[i + 1]) {
+            let head: Vec<str> = table_cells(line)
+            out.push("<table><thead><tr>")
+            for cell in head {
+                out.push("<th>${inline_md_static(cell)}</th>")
+            }
+            out.push("</tr></thead><tbody>")
+            i += 2
+            while i < lines.len() && lines[i].trim().starts_with("|") {
+                out.push("<tr>")
+                for cell in table_cells(lines[i]) {
+                    out.push("<td>${inline_md_static(cell)}</td>")
+                }
+                out.push("</tr>")
+                i += 1
+            }
+            out.push("</tbody></table>\n")
+            continue
+        }
+        let item = list_item(line)
+        if item.0 {
+            let ordered: bool = item.1
+            out.push(if ordered { "<ol>" } else { "<ul>" })
+            while i < lines.len() {
+                let next = list_item(lines[i])
+                if !next.0 || next.1 != ordered { break }
+                out.push("<li>${inline_md_static(next.2)}</li>")
+                i += 1
+            }
+            out.push(if ordered { "</ol>\n" } else { "</ul>\n" })
+            continue
+        }
+        let para: str = trimmed.clone()
+        i += 1
+        while i < lines.len() {
+            let next: str = lines[i].trim().clone()
+            if next.is_empty() || heading_level(next) > 0
+                || next.starts_with("```") || next.starts_with(">")
+                || list_item(lines[i]).0 {
+                break
+            }
+            para.push(" ${next}")
+            i += 1
+        }
+        out.push("<p>${inline_md_static(para)}</p>\n")
+    }
+    out
+}
+
+// Same markup astro.counter_island emits after minify_html
+// (id=c unquoted), so static and Blood-app pages ship identical
+// bytes for the counter.
+pub fn counter_markup(start: u64) -> str {
+    "<button id=c>Count: ${start}</button><script>let n=${start};c.onclick=e=>e.target.textContent='Count: '+ ++n</script>"
+}
+
+// {{key}} / {{ key }} placeholders from frontmatter vars, plus
+// {{content}} and {{counter}} / {{counter:N}}. Unknown keys are
+// left as-is so a typo is visible in the output, not silent.
+pub fn render_template(tpl: str, vars: Vec<(str, str)>, content: str) -> str {
+    let out: str = tpl.clone()
+    out = std.text.replace(out, "{{content}}", content)
+    out = std.text.replace(out, "{{ content }}", content)
+    for pair in vars {
+        out = std.text.replace(out, "{{${pair.0}}}", esc_html(pair.1))
+        out = std.text.replace(out, "{{ ${pair.0} }}", esc_html(pair.1))
+    }
+    out = std.text.replace(out, "{{counter}}", counter_markup(0))
+    // {{counter:N}} for N in 0..=99 (enough for a start value).
+    let n: u64 = 0
+    while n <= 99 {
+        out = std.text.replace(out, "{{counter:${n}}}", counter_markup(n))
+        n += 1
+    }
+    out
+}
+
+// Whitespace minification for static output: collapse runs,
+// drop space between tags, keep <pre>/<textarea>/<script>/<style>
+// bodies verbatim. Deliberately narrower than astro.minify_html
+// (no attribute rewriting) — authored templates stay predictable.
+pub fn minify_static(html: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let pending_space: bool = false
+    while i < html.len() {
+        let rest: str = html[i..html.len()].clone()
+        let verbatim: str = ""
+        for tag in ["pre", "textarea", "script", "style"] {
+            if rest.lower().starts_with("<${tag}") {
+                verbatim = tag.clone()
+            }
+        }
+        if !verbatim.is_empty() {
+            let close: u64 = find_from(html.lower(), "</${verbatim}>", i)
+            let stop: u64 = if close < html.len() {
+                close + verbatim.len() + 3
+            } else {
+                html.len()
+            }
+            out.push(html[i..stop].clone())
+            i = stop
+            pending_space = false
+            continue
+        }
+        // First UTF-8 character (slicing one byte traps on
+        // multibyte text like "Loading…").
+        let lead0: u8 = std.bytes.of_str(rest)[0]
+        let width0: u64 = if lead0 < 128 { 1 } else if lead0 < 224 { 2 }
+            else if lead0 < 240 { 3 } else { 4 }
+        let ch: str = rest[0..width0].clone()
+        if ch == " " || ch == "\n" || ch == "\r" || ch == "\t" {
+            pending_space = true
+            i += 1
+            continue
+        }
+        // Keep a space where it separates words: text->tag,
+        // tag->text after an inline element, text->text. Drop it
+        // around block tags (<p> a </p> -> <p>a</p>).
+        let inline_close: bool = out.ends_with("</code>")
+            || out.ends_with("</em>") || out.ends_with("</strong>")
+            || out.ends_with("</a>") || out.ends_with("</span>")
+            || out.ends_with("</button>")
+        if pending_space && !out.is_empty()
+            && ((!out.ends_with(">") && !rest.starts_with("</"))
+                || (ch != "<" && inline_close)) {
+            out.push(" ")
+        }
+        pending_space = false
+        // Copy one UTF-8 character.
+        let lead: u8 = std.bytes.of_str(rest)[0]
+        let width: u64 = if lead < 128 { 1 } else if lead < 224 { 2 }
+            else if lead < 240 { 3 } else { 4 }
+        let take: u64 = if i + width <= html.len() { width } else { html.len() - i }
+        out.push(html[i..i + take].clone())
+        i += take
+    }
+    out.trim().clone()
+}
+
+// "blog/hello.md" -> ("/blog/hello", "blog/hello/index.html");
+// "index.html" -> ("/", "index.html"); "404.html" -> ("/404",
+// "404.html").
+pub fn static_route(rel: str) -> (str, str) {
+    let stem: str = if rel.ends_with(".html") {
+        rel[0..rel.len() - 5].clone()
+    } else if rel.ends_with(".md") {
+        rel[0..rel.len() - 3].clone()
+    } else {
+        rel.clone()
+    }
+    if stem == "404" {
+        return ("/404", "404.html")
+    }
+    if stem == "index" {
+        return ("/", "index.html")
+    }
+    if stem.ends_with("/index") {
+        let dir: str = stem[0..stem.len() - 6].clone()
+        return ("/${dir}", "${dir}/index.html")
+    }
+    ("/${stem}", "${stem}/index.html")
+}
+
+priv fn ensure_parent_dir(file: str) needs { std.sys.Fs } {
+    let slash: u64 = try { file.find("/")? } catch { _ => file.len() }
+    let last: u64 = slash
+    let i: u64 = 0
+    while i < file.len() {
+        if file[i..i + 1] == "/" { last = i }
+        i += 1
+    }
+    if last > 0 && last < file.len() {
+        let _ = try { std.sys.Fs.make_dir_all(file[0..last].clone())? }
+            catch { _ => () }
+    }
+}
+
+// Write only when bytes differ (incremental static build: an
+// unchanged page keeps its mtime, so downstream rsync/CDN sees
+// no change). Returns true when written.
+priv fn write_if_changed(path: str, bytes: Vec<u8>) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let existing: Vec<u8> = try { std.sys.Fs.read(path)? } catch { _ => [] }
+    if existing.len() == bytes.len() && existing.len() > 0 {
+        let same: bool = true
+        let i: u64 = 0
+        while i < bytes.len() {
+            if existing[i] != bytes[i] { same = false; break }
+            i += 1
+        }
+        if same { return false }
+    }
+    ensure_parent_dir(path)
+    std.sys.Fs.write_atomic(path, bytes)?
+    true
+}
+
+priv fn switch_on(value: str) -> bool {
+    value != "false" && value != "0"
+}
+
+// Public assets + adapter files, shared by static and dynamic
+// template builds. Returns files written.
+pub fn write_public_and_adapter(cfg: Config, dist: str, routes: Vec<str>,
+    mut rss_items: Vec<(str, str, str, str)>, authored_404: bool,
+    compress: bool) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let written: u64 = 0
+    // Public assets, verbatim.
+    let public_dir: str = join(cfg.dir, cfg.public_dir)
+    let assets: Vec<str> = []
+    scan_files(public_dir, "", "", "", mut assets)
+    assets.sort()
+    for rel in assets {
+        let bytes: Vec<u8> = try { std.sys.Fs.read("${public_dir}/${rel}")? }
+            catch { _ => [] }
+        if bytes.len() > 0
+            && write_if_changed("${dist}/${rel}", bytes)? {
+            written += 1
+        }
+    }
+    // Adapter files, same switches as Blood-app mode.
+    if switch_on(cfg.adapter_files) {
+        let site: str = if cfg.site_url.ends_with("/") {
+            cfg.site_url[0..cfg.site_url.len() - 1].clone()
+        } else {
+            cfg.site_url.clone()
+        }
+        if switch_on(cfg.emit_404) && !authored_404 {
+            let body: str = "<!DOCTYPE html><html><head><title>404</title></head><body><h1>404</h1><p>Not found.</p></body></html>"
+            if write_if_changed("${dist}/404.html",
+                std.bytes.of_str(if compress { minify_static(body) } else { body }))? {
+                written += 1
+            }
+        }
+        if switch_on(cfg.emit_headers) {
+            let headers: str = "/*\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: strict-origin-when-cross-origin\n"
+            if write_if_changed("${dist}/_headers", std.bytes.of_str(headers))? {
+                written += 1
+            }
+        }
+        if switch_on(cfg.emit_sitemap) {
+            let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+            for route in routes {
+                if route != "/404" {
+                    xml.push("<url><loc>${esc_html(site)}${esc_html(route)}</loc></url>")
+                }
+            }
+            xml.push("</urlset>")
+            if write_if_changed("${dist}/sitemap.xml", std.bytes.of_str(xml))? {
+                written += 1
+            }
+        }
+        if switch_on(cfg.emit_robots) {
+            let robots: str = "User-agent: *\nAllow: /\n"
+            if !site.is_empty() {
+                robots.push("Sitemap: ${site}/sitemap.xml\n")
+            }
+            if write_if_changed("${dist}/robots.txt", std.bytes.of_str(robots))? {
+                written += 1
+            }
+        }
+        if switch_on(cfg.emit_rss) && rss_items.len() > 0 {
+            rss_items.sort()
+            let xml: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel><title>${esc_html(cfg.rss_title())}</title>"
+            let idx: u64 = rss_items.len()
+            while idx > 0 {
+                idx -= 1
+                let item = rss_items[idx].clone()
+                xml.push("<item><title>${esc_html(item.1)}</title><link>${esc_html(site)}${esc_html(item.3)}</link><description>${esc_html(item.2)}</description><pubDate>${esc_html(item.0)}</pubDate></item>")
+            }
+            xml.push("</channel></rss>")
+            if write_if_changed("${dist}/rss.xml", std.bytes.of_str(xml))? {
+                written += 1
+            }
+        }
+    }
+    written
+}
+
+pub fn cmd_build_static(cfg: Config) -> bool
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let pages_dir: str = join(cfg.dir, cfg.pages)
+    let dist: str = join(cfg.dir, if cfg.preview_dist.is_empty() {
+        cfg.dist.clone()
+    } else {
+        cfg.preview_dist.clone()
+    })
+    let layout_path: str = if !cfg.layout.is_empty() {
+        join(cfg.dir, cfg.layout)
+    } else {
+        join(cfg.dir, "src/layouts/main.html")
+    }
+    let layout: str = read_file(layout_path)
+    let files: Vec<str> = []
+    scan_files(pages_dir, "", ".html", ".md", mut files)
+    files.sort()
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("astro-blood build: no .html/.md pages under ${pages_dir} (mode=static)")
+        return false
+    }
+    let compress: bool = switch_on(cfg.compress_html)
+    let written: u64 = 0
+    let skipped: u64 = 0
+    let routes: Vec<str> = []
+    let rss_items: Vec<(str, str, str, str)> = []
+    let authored_404: bool = false
+    for rel in files {
+        let text: str = read_file("${pages_dir}/${rel}")
+        let parsed = parse_frontmatter(text)
+        let vars: Vec<(str, str)> = parsed.0
+        if fm_get(vars, "draft") == "true" { continue }
+        let route = static_route(rel)
+        if route.1 == "404.html" { authored_404 = true }
+        routes.push(route.0.clone())
+        let content: str = if rel.ends_with(".md") {
+            markdown_static(parsed.1)
+        } else {
+            parsed.1.clone()
+        }
+        let full_doc: bool = content.lower().contains("<html")
+        let page: str = if full_doc || layout.is_empty() {
+            render_template(content, vars, "")
+        } else {
+            render_template(layout, vars, render_template(content, vars, ""))
+        }
+        let output: str = if compress { minify_static(page) } else { page }
+        if write_if_changed("${dist}/${route.1}", std.bytes.of_str(output))? {
+            written += 1
+        } else {
+            skipped += 1
+        }
+        let date: str = fm_get(vars, "date")
+        if !date.is_empty() {
+            rss_items.push((date, fm_get(vars, "title"),
+                fm_get(vars, "description"), route.0.clone()))
+        }
+    }
+    written += write_public_and_adapter(cfg, dist, routes.clone(), mut rss_items, authored_404, compress)?
+    std.sys.Stdio.eprintln("astro-blood build: static site in ${dist}/ (${routes.len()} pages, ${written} written, ${skipped} skipped, no native compile)")
+    true
+}
+
+priv fn Config.rss_title(cfg: Config) -> str {
+    if cfg.site_url.is_empty() { "astro-blood" } else { cfg.site_url.clone() }
+}
+
+priv fn cmd_check_static(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
+    let pages_dir: str = join(cfg.dir, cfg.pages)
+    let files: Vec<str> = []
+    scan_files(pages_dir, "", ".html", ".md", mut files)
+    let errors: u64 = 0
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("check: no .html/.md pages under ${pages_dir} (mode=static)")
+        errors += 1
+    }
+    for rel in files {
+        let parsed = parse_frontmatter(read_file("${pages_dir}/${rel}"))
+        if rel.ends_with(".md") && fm_get(parsed.0, "title").is_empty()
+            && !parsed.1.contains("# ") {
+            std.sys.Stdio.eprintln("check: ${rel} has no frontmatter title and no # heading")
+            errors += 1
+        }
+    }
+    std.sys.Stdio.eprintln("check: static pages ok (${files.len()} pages)")
+    errors
+}
+
+// Fingerprint of everything a static build reads, for dev
+// rebuild-on-change (mtime+len per file, like fingerprint()).
+pub fn static_fingerprint(cfg: Config) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let pages_dir: str = join(cfg.dir, cfg.pages)
+    let files: Vec<str> = []
+    scan_files(pages_dir, "", ".html", ".md", mut files)
+    files.sort()
+    for rel in files {
+        let stat = try { std.sys.Fs.lstat("${pages_dir}/${rel}")? }
+            catch { _ => continue }
+        out.push("${rel}:${stat.modified.ns}:${stat.len};")
+    }
+    let layout_path: str = if !cfg.layout.is_empty() {
+        join(cfg.dir, cfg.layout)
+    } else {
+        join(cfg.dir, "src/layouts/main.html")
+    }
+    let lstat = try { std.sys.Fs.lstat(layout_path)? } catch { _ => return out }
+    out.push("layout:${lstat.modified.ns}:${lstat.len}")
+    out
+}
+
+priv fn cmd_new_static(name: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${name}/src/pages/blog")?
+    std.sys.Fs.make_dir_all("${name}/src/layouts")?
+    std.sys.Fs.make_dir_all("${name}/public")?
+    write_file("${name}/astro-blood.config",
+        "mode=static\npages=src/pages\nlayout=src/layouts/main.html\npublic=public\ndist=dist\nport=4321\n")?
+    write_file("${name}/src/layouts/main.html",
+        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>{{title}}</title><link rel=\"stylesheet\" href=\"/style.css\"></head>\n<body><main>{{content}}</main><footer>Built with astro-blood (static mode).</footer></body>\n</html>\n")?
+    write_file("${name}/src/pages/index.md",
+        "---\ntitle: ${name}\ndescription: Home\n---\n# ${name}\n\nZero-JS by default. {{counter}}\n\nEdit `src/pages/index.md`, add pages under `src/pages/`.\n")?
+    write_file("${name}/src/pages/about.md",
+        "---\ntitle: About\n---\n# About\n\nThis page ships zero JavaScript.\n")?
+    write_file("${name}/src/pages/blog/hello.md",
+        "---\ntitle: Hello\ndescription: Your first post\ndate: 2026-12-31\n---\n# Hello\n\nFirst post.\n")?
+    write_file("${name}/public/style.css",
+        "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1rem; line-height: 1.6; }\n")?
+    write_file("${name}/.gitignore", "dist/\n.astro-cache/\n")?
+    write_file("${name}/README.md",
+        "# ${name}\n\nStatic template site (astro-blood mode=static): pages are .md/.html templates rendered by the CLI itself, no native compile.\n\n```sh\nastro-blood build .     # render dist/\nastro-blood preview .   # serve dist/\nastro-blood dev .       # rebuild on change + serve\nastro-blood check .     # validate pages\n```\n")?
+    std.sys.Stdio.eprintln("created ${name}/ (static) — next: astro-blood build ${name}")
+}

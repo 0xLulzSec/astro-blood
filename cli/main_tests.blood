@@ -35,3 +35,281 @@ test "codegen hybrid prerender markers" {
     assert gen.contains("app.page_file_mode(\"src/pages/now.blood\", example.pages.now.page, \"ssr\")")
     assert gen.contains("app.page_file_mode(\"src/pages/changelog.blood\", example.pages.changelog.page, \"prerender\")")
 }
+
+test "cli build switches, entry slug, codegen opt-out" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir: str = ".astro-cli-test"
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${dir}/astro-blood.config",
+            std.bytes.of_str("entry=bench.main\ncodegen=false\nadapter_files=false\ncompress_html=true\nemit_rss=false\n"))?
+        let cfg: Config = load_config(dir)
+        assert !cfg.codegen
+        assert cfg.adapter_files == "false"
+        assert cfg.compress_html == "true"
+        let pairs: Vec<(str, str)> = build_env_pairs(cfg)
+        assert pairs.len() == 3
+        assert pairs.contains(("ASTRO_ADAPTER_FILES", "false"))
+        assert pairs.contains(("ASTRO_COMPRESS_HTML", "true"))
+        assert pairs.contains(("ASTRO_EMIT_RSS", "false"))
+        assert entry_slug("bench.main") == "bench-main"
+        assert entry_slug("example.main") == "example-main"
+    }
+}
+
+test "static frontmatter, routes and template placeholders" {
+    let parsed = parse_frontmatter("---\ntitle: Hello\ndraft: false\n---\n# Hi\n")
+    assert fm_get(parsed.0, "title") == "Hello"
+    assert fm_get(parsed.0, "draft") == "false"
+    assert parsed.1 == "# Hi\n"
+    let bare = parse_frontmatter("# No frontmatter\n")
+    assert bare.0.len() == 0
+    assert static_route("index.html") == ("/", "index.html")
+    assert static_route("about.md") == ("/about", "about/index.html")
+    assert static_route("blog/index.md") == ("/blog", "blog/index.html")
+    assert static_route("blog/hello.md") == ("/blog/hello", "blog/hello/index.html")
+    assert static_route("404.html") == ("/404", "404.html")
+    let page: str = render_template("<title>{{title}}</title>{{content}}{{counter}}",
+        [("title", "A & B")], "<h1>Hi</h1>")
+    assert page.contains("<title>A &amp; B</title><h1>Hi</h1>")
+    assert page.contains("<button id=c>Count: 0</button>")
+    assert render_template("{{counter:5}}", [], "").contains("Count: 5")
+    assert render_template("{{unknown}}", [], "") == "{{unknown}}"
+}
+
+test "static markdown subset and minify" {
+    let html: str = markdown_static("# Title\n\nHello **bold** and *em* and `code` and [link](/about).\n\n- one\n- two\n\n> quoted\n\n```blood\nlet x = 1 < 2\n```\n")
+    assert html.contains("<h1 id=\"title\">Title</h1>")
+    assert html.contains("<strong>bold</strong>")
+    assert html.contains("<em>em</em>")
+    assert html.contains("<code>code</code>")
+    assert html.contains("<a href=\"/about\">link</a>")
+    assert html.contains("<ul><li>one</li><li>two</li></ul>")
+    assert html.contains("<blockquote><p>quoted</p></blockquote>")
+    assert html.contains("let x = 1 &lt; 2")
+    let table: str = markdown_static("| A | B |\n| --- | --- |\n| 1 | 2 |\n")
+    assert table.contains("<th>A</th>")
+    assert table.contains("<td>2</td>")
+    assert minify_static("<p>  a\n   b </p>\n<p>c</p>") == "<p>a b</p><p>c</p>"
+    assert minify_static("<pre>  keep\n  this </pre> <p>x</p>")
+        == "<pre>  keep\n  this </pre><p>x</p>"
+    assert esc_html("a<&>\"b") == "a&lt;&amp;&gt;&quot;b"
+    assert minify_static("<p>Edit <code>x</code>, add <a href=\"/y\">y</a> now</p>")
+        == "<p>Edit <code>x</code>, add <a href=\"/y\">y</a> now</p>"
+}
+
+test "static and dynamic markdown xss payloads" {
+    // Raw HTML blocks are escaped, not passed through.
+    let raw: str = markdown_static("<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n<div onclick=\"alert(1)\">hi</div>\n\n# <svg onload=alert(1)>\n\n- <iframe src=\"https://evil.example\"></iframe>")
+    assert !raw.contains("<script")
+    assert !raw.contains("<img")
+    assert !raw.contains("<div")
+    assert !raw.contains("<svg")
+    assert !raw.contains("<iframe")
+    assert raw.contains("&lt;script&gt;alert(1)&lt;/script&gt;")
+    // Unlisted schemes, incl. tab/control obfuscation, become "#".
+    let ctrl: str = std.bytes.Bytes.from_vec([1]).into_str() ?? ""
+    for payload in [
+        "[x](javascript:alert(1))",
+        "[x](JaVaScRiPt:alert(1))",
+        "[x](java\tscript:alert(1))",
+        "[x](<javascript:alert(1)>)",
+        "[x](< java\tscript:alert(1) >)",
+        "[x](${ctrl}javascript:alert(1))",
+        "[x](vbscript:msgbox(1))",
+        "[x](data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==)",
+        "[x](data:image/svg+xml,<svg onload=alert(1)>)",
+        "![x](javascript:alert(1))",
+        "![x](data:image/svg+xml;base64,PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+)",
+    ] {
+        let html: str = markdown_static(payload)
+        assert html.contains("href=\"#\"") || html.contains("src=\"#\"")
+        assert !html.lower().contains("javascript")
+        assert !html.lower().contains("vbscript")
+        assert !html.lower().contains("data:text")
+        assert !html.lower().contains("data:image/svg")
+        assert !html.contains("<script")
+        assert !html.contains("<svg")
+    }
+    // Attribute breakouts stay quoted and escaped; single quotes
+    // are escaped too (values land in JS strings in dynamic mode).
+    let breakout: str = markdown_static("[x](/a\" onclick=\"alert(1)) ![a' onerror='alert(1)](/x.png)")
+    assert !breakout.contains("onclick=\"")
+    assert !breakout.contains("onerror='")
+    assert breakout.contains("&#39;")
+    assert esc_html("a'b") == "a&#39;b"
+    // Allowlisted and schemeless URLs keep working.
+    let ok: str = markdown_static("[a](https://example.com) [b](mailto:a@example.com) [c](/path) [d](#frag) ![p](data:image/png;base64,iVBORw0KGgo=)")
+    assert ok.contains("href=\"https://example.com\"")
+    assert ok.contains("href=\"mailto:a@example.com\"")
+    assert ok.contains("href=\"/path\"")
+    assert ok.contains("href=\"#frag\"")
+    assert ok.contains("src=\"data:image/png;base64,iVBORw0KGgo=\"")
+    // Dynamic island placeholders: a name with a quote must not
+    // break out of the loader's JS string; it stays unrendered.
+    let state = DynState { sessions: [], counter: 0, stores: [] }
+    let ctx = DynContext { vars: [], session: [], query: [], params: [],
+        content: "", now: 0, request_id: 0 }
+    let evil: str = render_dynamic("{{server:x');alert(1);//}}", ctx, state)
+    assert !evil.contains("fetch(")
+    assert !evil.contains("<script")
+    let evil_island: str = render_dynamic("{{island:../../evil}}", ctx, state)
+    assert !evil_island.contains("<script")
+    assert render_dynamic("{{server:stats}}", ctx, state)
+        .contains("fetch('/_server-island/stats')")
+    assert render_dynamic("{{island:chart}}", ctx, state)
+        .contains("src=\"/islands/chart.js\"")
+}
+
+test "primed release cache paths and precedence" {
+    assert primed_db_path("/home/u") == "/home/u/.cache/astro-blood/primed/db"
+    assert primed_cache_path("/home/u") == "/home/u/.cache/astro-blood/primed/cache"
+    // env override wins, primed dir next, Blood defaults last
+    assert resolve_primed_path("/env/db", "/primed/db", true) == "/env/db"
+    assert resolve_primed_path("", "/primed/db", true) == "/primed/db"
+    assert resolve_primed_path("", "/primed/db", false) == ""
+}
+
+test "shell command quoting and fnv stamp" {
+    assert shell_command(["blood", "build", "bench.main", "-o", "/tmp/a b/bin"],
+        "bench", [("PRERENDER", "1")])
+        == "cd 'bench' && PRERENDER='1' 'blood' 'build' 'bench.main' '-o' '/tmp/a b/bin'"
+    assert shell_command(["true"], ".", []) == "'true'"
+    assert fnv1a_hex("abc") == fnv1a_hex("abc")
+    assert fnv1a_hex("abc") != fnv1a_hex("abd")
+    assert fnv1a_hex("abc").len() == 16
+}
+
+test "dynamic config parse, pattern match, page patterns" {
+    let site: DynSite = parse_dynamic_site(
+        "api GET /api/health json={\"ok\":true}\napi GET /api/me session=user\naction guestbook kind=append store=guestbook fields=name,message required=name,message redirect=/guestbook\naction login kind=login users=demo:salt:abc123 redirect=/account\nguard /account redirect=/login\n")
+    assert site.errors.len() == 0
+    assert site.apis.len() == 2
+    assert site.apis[0].kind == "json"
+    assert site.actions.len() == 2
+    assert site.actions[0].required.len() == 2
+    assert site.actions[1].users[0].0 == "demo"
+    assert site.guards[0].pattern == "/account"
+    let bad: DynSite = parse_dynamic_site("bogus thing\naction x kind=nope\napi GET /api/x\n")
+    assert bad.errors.len() == 3
+    match dyn_match("/blog/{slug}", "/blog/hello") {
+        .Some(params) => assert dyn_get(params, "slug") == "hello",
+        .None => assert false,
+    }
+    assert dyn_match("/blog/{slug}", "/blog").is_none()
+    assert dyn_match("/blog/{slug}", "/about/hello").is_none()
+    match dyn_match("/docs/{rest...}", "/docs/a/b") {
+        .Some(params) => assert dyn_get(params, "rest") == "a/b",
+        .None => assert false,
+    }
+    assert dyn_page_pattern("index.html") == "/"
+    assert dyn_page_pattern("blog/[slug].md") == "/blog/{slug}"
+    assert dyn_page_pattern("blog/index.html") == "/blog"
+    assert dyn_page_pattern("[...rest].html") == "/{rest...}"
+}
+
+test "dynamic template if/each/session/count/islands" {
+    let state = DynState { sessions: [], counter: 0, stores: [
+        ("guestbook", [[("name", "Ada <b>"), ("message", "hi & bye")]]),
+    ] }
+    let ctx = DynContext { vars: [("title", "T & C")],
+        session: [("user", "demo")], query: [("ok", "1")], params: [],
+        content: "", now: 123, request_id: 7 }
+    let html: str = render_dynamic(
+        "<title>{{title}}</title>{{#if session:user}}hi {{session:user}}{{else}}anon{{/if}} {{count:guestbook}} {{now}}<ul>{{#each store:guestbook}}<li>{{@index}} {{name}}: {{message}}</li>{{/each}}</ul>{{counter:3}}",
+        ctx, state)
+    assert html.contains("<title>T &amp; C</title>hi demo 1 123")
+    assert html.contains("<li>0 Ada &lt;b&gt;: hi &amp; bye</li>")
+    assert html.contains("Count: 3")
+    let anon = DynContext { vars: [], session: [], query: [], params: [],
+        content: "", now: 0, request_id: 0 }
+    assert render_dynamic("{{#if session:user}}hi{{else}}anon{{/if}}",
+        anon, state) == "anon"
+    assert render_dynamic("{{#each store:missing}}x{{else}}empty{{/each}}",
+        anon, state) == "empty"
+    assert render_dynamic("{{server:stats}}", anon, state)
+        .contains("data-server-island=\"stats\"")
+    assert render_dynamic("{{island:chart}}", anon, state)
+        .contains("data-island=\"chart\"")
+    assert minify_static("<p>Loading… now</p>") == "<p>Loading… now</p>"
+}
+
+test "dynamic handle: guard, login session, action, api, island" {
+    let site: DynSite = parse_dynamic_site(
+        "api GET /api/me session=user\napi GET /api/guestbook store=guestbook\napi POST /api/echo echo\naction guestbook kind=append store=guestbook fields=name,message required=name,message redirect=/guestbook\naction login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\naction logout kind=logout redirect=/\nguard /account redirect=/login\n")
+    site.islands.push(("stats", "<p>{{count:guestbook}} entries for {{session:user}}</p>"))
+    let pages: Vec<DynPage> = [
+        DynPage { pattern: "/account", template: "<h1>{{session:user}}</h1>",
+            vars: [("title", "Account")] },
+        DynPage { pattern: "/guestbook",
+            template: "<ul>{{#each store:guestbook}}<li>{{name}}</li>{{/each}}</ul>",
+            vars: [("title", "Guestbook")] },
+    ]
+    let loaded = DynLoaded { site, pages, layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let token: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    // Guard redirects when logged out.
+    let guarded: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/account", [], "", 1000, token, 86400, true)
+    assert guarded.status == 303
+    assert dyn_get(guarded.headers, "location") == "/login"
+    // Wrong password: 422, no session created.
+    let wrong: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login", [("content-type", "application/json")],
+        "{\"username\":\"demo\",\"password\":\"salah\"}", 1000, token, 86400, true)
+    assert wrong.status == 422
+    assert state.sessions.len() == 0
+    // Login sets the session cookie; account + api see the user.
+    let login: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "username=demo&password=astro-blood", 1000, token, 86400, true)
+    assert login.status == 303
+    assert dyn_get(login.headers, "set-cookie").contains("astro_session=${token}")
+    assert dyn_get(login.headers, "set-cookie").contains("HttpOnly")
+    let cookie: Vec<(str, str)> = [("cookie", "astro_session=${token}")]
+    let account: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/account", cookie, "", 1001, token, 86400, true)
+    assert account.status == 200
+    assert account.body.contains("demo")
+    let me: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/api/me", cookie, "", 1001, token, 86400, true)
+    assert me.body == "{\"user\":\"demo\"}"
+    // Guestbook action appends (persist flagged), page + api list it.
+    let sign: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/guestbook",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "name=Ada&message=halo", 1002, token, 86400, true)
+    assert sign.status == 303
+    assert sign.persist
+    let api_list: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/api/guestbook", [], "", 1003, token, 86400, true)
+    assert api_list.body == "[{\"name\":\"Ada\",\"message\":\"halo\"}]"
+    let island: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/_server-island/stats", cookie, "", 1003, token, 86400, true)
+    assert island.body.contains("1 entries for demo")
+    // Validation, 405 + Allow, echo.
+    let invalid: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/guestbook", [("content-type", "application/json")],
+        "{\"name\":\"\",\"message\":\"x\"}", 1004, token, 86400, true)
+    assert invalid.status == 422
+    let wrong_method: DynResponse = dyn_handle(loaded, mut state, "GET",
+        "/api/echo", [], "", 1004, token, 86400, true)
+    assert wrong_method.status == 405
+    assert dyn_get(wrong_method.headers, "allow") == "POST"
+    let echo: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/api/echo", [("content-type", "application/json")],
+        "{\"a\":\"b c\"}", 1004, token, 86400, true)
+    assert echo.body == "{\"a\":\"b c\"}"
+    // Logout clears the session; guard bites again. Expired
+    // sessions are purged on the next request.
+    let logout: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/logout", cookie, "", 1005, token, 86400, true)
+    assert logout.status == 303
+    assert state.sessions.len() == 0
+    // Store persistence round-trip.
+    let encoded: str = dyn_encode_stores(state)
+    let restored = DynState { sessions: [], stores: [], counter: 0 }
+    dyn_decode_stores(encoded, mut restored)
+    assert dyn_store_entries(restored, "guestbook").len() == 1
+    assert dyn_get(dyn_store_entries(restored, "guestbook")[0], "name") == "Ada"
+}

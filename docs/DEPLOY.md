@@ -7,11 +7,16 @@ scripts/gen.sh        # regenerate routes from src/pages/**
 scripts/build.sh      # prerender dist/ + compile the native binary
 ```
 
-`dist/` is a complete static site: every route as `index.html`,
-public assets, the island loader, plus adapter files — `404.html`,
-`_headers` (security + immutable asset caching; honored by
-Cloudflare Pages and Netlify), `sitemap.xml`, and `robots.txt`
-(set `app.site_url` for absolute sitemap URLs).
+`dist/` is a complete static site: every route as `index.html`
+(HTML minified by default; `compress_html=false` in
+`astro-blood.config` opts out), public assets, referenced
+loaders, plus adapter files — `404.html`, `_headers` (security +
+immutable asset caching; honored by Cloudflare Pages and
+Netlify), `sitemap.xml`, `robots.txt`, and `rss.xml` (set
+`app.site_url` for absolute sitemap URLs). Adapter files are
+optional: `adapter_files=false` writes none, `emit_rss=false`
+etc. drop individual files. The incremental manifest lives in a
+sibling `.astro-cache/` directory, not in `dist/`.
 
 - **Cloudflare Pages**: connect the repo, build command
   `scripts/build.sh`, output directory `dist` — or upload `dist/`
