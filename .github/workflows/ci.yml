@@ -1,0 +1,27 @@
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  blood:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Blood 0.0.28 (pinned, checksum-verified)
+        run: |
+          curl -fsSL -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz
+          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/blood && tar -xzf /tmp/blood.tar.gz -C /tmp/blood
+          echo "/tmp/blood" >> "$GITHUB_PATH"
+      - name: Fetch pinned SQLite amalgamation (astro-db vendor)
+        run: sh scripts/fetch-sqlite.sh
+      - name: blood check + test every workspace member
+        run: |
+          for d in astro astro-db astro-image astro-remote cli example; do
+            echo "== $d"
+            (cd "$d" && blood check . && blood test .)
+          done
+          echo "== bench (check only: no tests, blood test refuses empty scope)"
+          (cd bench && blood check .)
