@@ -9,7 +9,12 @@ namespace astro_cli
 //   astro-blood check [dir]    validate routes/content/env, no serve
 //   astro-blood help
 // Project config: astro-blood.config (key=value) in the project dir:
-//   entry, root, pages, routes_out, run_dir, dist, content, port
+//   entry, root, pages, routes_out, run_dir, dist, content, port,
+//   codegen (false = manual routing, skip gen), compress_html,
+//   adapter_files, emit_404, emit_headers, emit_sitemap,
+//   emit_robots, emit_rss, incremental, prerender_log
+// The build switches are passed to the prerender run as
+// ASTRO_* env (App.apply_build_env in the app's main).
 // Defaults match the scaffold (entry app.main, root app).
 //
 // Page convention: file example/src/pages/blog/[slug].blood declares
@@ -22,15 +27,30 @@ priv fn arg_or(args: Vec<str>, index: u64, fallback: str) -> str {
 
 priv fn scan(dir: str, prefix: str, mut out: Vec<str>) needs { std.sys.Fs } {
     let listing = try { std.sys.Fs.list(dir)? } catch { _ => return }
-    let names: Vec<str> = []
-    for item in listing { names.push(item.name.clone()) }
-    names.sort()
-    for name in names {
+    // Deterministic order without sorting the whole listing
+    // twice: collect (name, is_dir), sort by name, then walk.
+    let entries: Vec<(str, bool)> = []
+    for item in listing {
+        let is_dir: bool = match item.kind { .File => false, _ => true }
+        entries.push((item.name.clone(), is_dir))
+    }
+    entries.sort()
+    for entry in entries {
+        let name: str = entry.0.clone()
+        // Build output / dependency trees never contain pages or
+        // binary sources; *_tests.blood files do not change the
+        // compiled binary, so they stay out of codegen, the dev
+        // fingerprint and the build stamp alike.
+        match name {
+            "dist" | ".astro-cache" | "node_modules" | ".git"
+            | "_site" | ".next" | ".nuxt" | ".output" => continue,
+            _ => (),
+        }
         let rel: str = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
-        if name.ends_with(".blood") {
-            out.push(rel)
-        } else {
+        if entry.1 {
             scan("${dir}/${name}", rel, mut out)
+        } else if name.ends_with(".blood") && !name.ends_with("_tests.blood") {
+            out.push(rel)
         }
     }
 }
@@ -106,6 +126,20 @@ pub struct Config {
     pub preview_dist: str = "",
     pub content: str = "src/content/blog",
     pub port: str = "4321",
+    // codegen=false: manual routing (app.page in code), gen is
+    // skipped in dev/build/check.
+    pub codegen: bool = true,
+    // Build switches, "" = leave the app's own setting; passed
+    // to the prerender run as ASTRO_* env (see apply_build_env).
+    pub compress_html: str = "",
+    pub adapter_files: str = "",
+    pub emit_404: str = "",
+    pub emit_headers: str = "",
+    pub emit_sitemap: str = "",
+    pub emit_robots: str = "",
+    pub emit_rss: str = "",
+    pub incremental: str = "",
+    pub prerender_log: str = "",
 }
 
 priv fn read_file(path: str) -> str needs { std.sys.Fs } {
@@ -132,6 +166,16 @@ pub fn load_config(dir: str) -> Config needs { std.sys.Fs } {
         else if key == "preview_dist" { cfg.preview_dist = value }
         else if key == "content" { cfg.content = value }
         else if key == "port" { cfg.port = value }
+        else if key == "codegen" { cfg.codegen = value != "false" && value != "0" }
+        else if key == "compress_html" { cfg.compress_html = value }
+        else if key == "adapter_files" { cfg.adapter_files = value }
+        else if key == "emit_404" { cfg.emit_404 = value }
+        else if key == "emit_headers" { cfg.emit_headers = value }
+        else if key == "emit_sitemap" { cfg.emit_sitemap = value }
+        else if key == "emit_robots" { cfg.emit_robots = value }
+        else if key == "emit_rss" { cfg.emit_rss = value }
+        else if key == "incremental" { cfg.incremental = value }
+        else if key == "prerender_log" { cfg.prerender_log = value }
     }
     cfg.run_dir = join(dir, cfg.run_dir)
     cfg
@@ -144,6 +188,7 @@ priv fn join(dir: str, path: str) -> str {
 }
 
 priv fn run_gen(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !cfg.codegen { return 0 }
     let files: Vec<str> = []
     scan(join(cfg.dir, cfg.pages), "", mut files)
     files.sort()
@@ -249,21 +294,97 @@ priv fn cmd_dev(cfg: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio,
 }
 
 // Content stamp of everything that can change the compiled
-// binary: project .blood sources plus sibling framework packages
-// when building inside the astro-blood repo. Content-based (not
-// mtime) so `touch` and regenerated-identical files stay cached.
-priv fn source_stamp(cfg: Config) -> str needs { std.sys.Fs } {
+// binary: project .blood sources plus the sibling framework
+// packages the project actually depends on (read from its
+// package.blood; astro-db/-image/-remote are skipped when the
+// project does not reference them). Per-file blake3 hashes are
+// cached in .astro-cache keyed by (path, mtime-ns, len), so a
+// repeat build stats files instead of reading+hashing the whole
+// framework; a file whose mtime and length both survive an edit
+// would fool the cache — ASTRO_FORCE_BUILD=1 rehashes and
+// recompiles unconditionally.
+priv fn stamp_dirs(cfg: Config) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = [cfg.dir.clone()]
+    let package_text: str = read_file("${cfg.dir}/package.blood")
+    for sibling in ["astro", "astro-db", "astro-image", "astro-remote"] {
+        let referenced: bool = package_text.is_empty()
+            || sibling == "astro"
+            || package_text.contains(std.text.replace(sibling, "-", "_"))
+        if referenced { dirs.push(sibling.clone()) }
+    }
+    move dirs
+}
+
+priv fn source_stamp(cfg: Config, cache_file: str, force: bool) -> str needs { std.sys.Fs } {
+    // Cached (path, mtime-ns, len, hash) rows from the last build.
+    let cached_rows: Vec<(str, str, str, str)> = []
+    if !force {
+        for line in read_file(cache_file).split("\n") {
+            let fields: Vec<str> = line.split(" ")
+            if fields.len() == 4 {
+                cached_rows.push((fields[0].clone(), fields[1].clone(),
+                    fields[2].clone(), fields[3].clone()))
+            }
+        }
+    }
     let material: str = cfg.entry.clone()
-    for dir in [cfg.dir.clone(), "astro", "astro-db", "astro-image", "astro-remote"] {
+    let cache_text: str = ""
+    for dir in stamp_dirs(cfg) {
         let files: Vec<str> = []
         scan(dir, "", mut files)
         files.sort()
         for file in files {
-            material.push("${dir}/${file}:")
-            material.push(read_file("${dir}/${file}"))
+            let path: str = "${dir}/${file}"
+            let stat = try { std.sys.Fs.lstat(path)? } catch { _ => continue }
+            let mtime: str = "${stat.modified.ns}"
+            let len: str = "${stat.len}"
+            let hash: str = ""
+            for row in cached_rows {
+                if row.0 == path && row.1 == mtime && row.2 == len {
+                    hash = row.3.clone()
+                }
+            }
+            if hash.is_empty() {
+                hash = std.enc.hex_str(std.hash.blake3(
+                    std.bytes.of_str(read_file(path))))[0..16].clone()
+            }
+            material.push("${path}:${hash};")
+            cache_text.push("${path} ${mtime} ${len} ${hash}\n")
         }
     }
+    if cache_text != read_file(cache_file) {
+        let _ = try { std.sys.Fs.write_atomic(cache_file, std.bytes.of_str(cache_text))? }
+            catch { _ => () }
+    }
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(material)))
+}
+
+// "bench.main" -> "bench-main" for per-entry cache file names,
+// so building one site never clobbers another site's binary.
+pub fn entry_slug(entry: str) -> str {
+    std.text.replace(std.text.replace(entry, ".", "-"), "/", "-")
+}
+
+// astro-blood.config build switches -> ASTRO_* env pairs for
+// the prerender run (App.apply_build_env). Unset keys are
+// omitted so the app's own code setting wins.
+pub fn build_env_pairs(cfg: Config) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    let switches: Vec<(str, str)> = [
+        ("ASTRO_COMPRESS_HTML", cfg.compress_html.clone()),
+        ("ASTRO_ADAPTER_FILES", cfg.adapter_files.clone()),
+        ("ASTRO_EMIT_404", cfg.emit_404.clone()),
+        ("ASTRO_EMIT_HEADERS", cfg.emit_headers.clone()),
+        ("ASTRO_EMIT_SITEMAP", cfg.emit_sitemap.clone()),
+        ("ASTRO_EMIT_ROBOTS", cfg.emit_robots.clone()),
+        ("ASTRO_EMIT_RSS", cfg.emit_rss.clone()),
+        ("ASTRO_INCREMENTAL", cfg.incremental.clone()),
+        ("ASTRO_PRERENDER_LOG", cfg.prerender_log.clone()),
+    ]
+    for pair in switches {
+        if !pair.1.is_empty() { pairs.push(pair.clone()) }
+    }
+    move pairs
 }
 
 priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -272,15 +393,17 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.
     let cache_dir: str = if cfg.run_dir.starts_with("/") { "${cfg.run_dir}/.astro-cache" }
         else { "${pwd}/${cfg.run_dir}/.astro-cache" }
     let _ = try { std.sys.Fs.make_dir_all(cache_dir)? } catch { _ => () }
-    let binary: str = "${cache_dir}/astro-blood-server"
-    // Compile cache: the native compile dominates build time
-    // (~5-10 s of ~13 s); skip it when sources are unchanged.
-    // ASTRO_FORCE_BUILD=1 bypasses. Prerender always runs (it is
+    let slug: str = entry_slug(cfg.entry)
+    let binary: str = "${cache_dir}/astro-blood-server-${slug}"
+    // Compile cache: the native compile dominates build time;
+    // skip it when sources are unchanged. ASTRO_FORCE_BUILD=1
+    // bypasses (and rehashes). Prerender always runs (it is
     // incremental itself and picks up content/public changes).
-    let stamp: str = source_stamp(cfg.clone())
-    let stamp_file: str = "${cache_dir}/build.stamp"
+    let force: bool = (std.sys.Env.var("ASTRO_FORCE_BUILD") ?? "") == "1"
+    let stamp: str = source_stamp(cfg.clone(), "${cache_dir}/stamp-${slug}.cache", force)
+    let stamp_file: str = "${cache_dir}/build-${slug}.stamp"
     let binary_len: u64 = try { std.sys.Fs.lstat(binary)?.len } catch { _ => 0 }
-    let cached: bool = (std.sys.Env.var("ASTRO_FORCE_BUILD") ?? "") != "1"
+    let cached: bool = !force
         && read_file(stamp_file) == stamp
         && binary_len > 0
     if cached {
@@ -293,8 +416,9 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, std.sys.Process, std.
     }
     // DIST_DIR is relative to run_dir (write_atomic rejects absolute
     // paths in this Blood version); preview_dist is project-relative.
-    let ok: bool = run_cmd([binary.clone()], cfg.run_dir,
-        [("PRERENDER", "1"), ("DIST_DIR", cfg.dist.clone())])
+    let env_pairs: Vec<(str, str)> = [("PRERENDER", "1"), ("DIST_DIR", cfg.dist.clone())]
+    for pair in build_env_pairs(cfg) { env_pairs.push(pair.clone()) }
+    let ok: bool = run_cmd([binary.clone()], cfg.run_dir, env_pairs)
     if ok {
         std.sys.Stdio.eprintln("astro-blood build: static site in ${join(cfg.dir, if cfg.preview_dist.is_empty() { cfg.dist } else { cfg.preview_dist })}/")
     }
@@ -361,20 +485,25 @@ priv fn cmd_preview(cfg: Config, port_text: str)
 priv fn cmd_check(cfg: Config) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let errors: u64 = 0
     // routes: generated file must match a fresh scan
+    if !cfg.codegen {
+        std.sys.Stdio.eprintln("check: routes ok (codegen=false, manual routing)")
+    }
     let files: Vec<str> = []
     scan(join(cfg.dir, cfg.pages), "", mut files)
     files.sort()
-    if files.len() == 0 {
+    if cfg.codegen && files.len() == 0 {
         std.sys.Stdio.eprintln("check: no pages under ${join(cfg.dir, cfg.pages)}")
         errors += 1
     }
-    let expected: str = generate_with_modes(cfg.root, files.clone(), scan_modes(cfg, files.clone()))
-    let actual: str = read_file(join(cfg.dir, cfg.routes_out))
-    if actual != expected {
-        std.sys.Stdio.eprintln("check: ${cfg.routes_out} is stale — run astro-blood gen")
-        errors += 1
-    } else {
-        std.sys.Stdio.eprintln("check: routes ok (${files.len()} pages)")
+    if cfg.codegen {
+        let expected: str = generate_with_modes(cfg.root, files.clone(), scan_modes(cfg, files.clone()))
+        let actual: str = read_file(join(cfg.dir, cfg.routes_out))
+        if actual != expected {
+            std.sys.Stdio.eprintln("check: ${cfg.routes_out} is stale — run astro-blood gen")
+            errors += 1
+        } else {
+            std.sys.Stdio.eprintln("check: routes ok (${files.len()} pages)")
+        }
     }
     // content: frontmatter title/description/date on md/mdx entries
     let content_dir: str = join(cfg.dir, cfg.content)
@@ -455,7 +584,7 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
 }
 
 priv fn scaffold_main(name: str) -> str {
-    "namespace site\n\npub fn blog_schema() -> astro.Schema {\n    astro.Schema { required: [\"title\", \"description\", \"date\"], booleans: [\"draft\"], dates: [\"date\"] }\n}\n\npub fn build_app(entries: Vec<astro.Entry>) -> astro.App {\n    let app = astro.App.new()\n    app.static_dir = \"app/public\"\n    app.site_url = \"https://${name}.example.com\"\n    app.with_layout(root_layout)\n    app.with_entries(entries)\n    register_pages(mut app)\n    move app\n}\n\n// Worker-pool factory: each server worker builds its own App\n// (stored handler fns cannot cross threads); sessions/state are\n// shared across workers by astro.serve.\npub layer SiteApp(move entries: Vec<astro.Entry>, move dev: bool): astro.AppFactory {\n    fn build() -> astro.App {\n        let app = build_app(entries.clone())\n        app.dev = dev\n        move app\n    }\n}\n\npub fn main() fails { std.sys.IoError, std.os.Errno } {\n    provide { std.sys.Host, std.os.Libc, astro.DbHook.None, astro.ImageHook.None } {\n        let loaded = astro.load_collection(\"app/src/content/blog\", blog_schema())\n        for problem in loaded.1 {\n            std.sys.Stdio.eprintln(\"content error: $${problem}\")\n        }\n        let published: Vec<astro.Entry> = []\n        for entry in loaded.0 {\n            if entry.field(\"draft\") != \"true\" { published.push(entry.clone()) }\n        }\n        let dev: bool = (std.sys.Env.var(\"ASTRO_DEV\") ?? \"\") == \"1\"\n        if (std.sys.Env.var(\"PRERENDER\") ?? \"\") == \"1\" {\n            let app = build_app(published)\n            app.dev = dev\n            let dist: str = std.sys.Env.var(\"DIST_DIR\") ?? \"dist\"\n            let report = app.prerender_report(dist)?\n            std.sys.Stdio.eprintln(\"prerendered $${report.pages} pages ($${report.written} written, $${report.skipped} skipped)\")\n        } else {\n            let port: u16 = (std.num.parse_u64(std.sys.Env.var(\"PORT\") ?? \"4321\") ?? 4321).to_u16()\n            let workers: u64 = std.num.parse_u64(std.sys.Env.var(\"WORKERS\") ?? \"8\") ?? 8\n            provide { SiteApp(move published, move dev), std.tasks.PoolTasks } {\n                astro.serve(astro.ServeConfig { port, workers })?\n            }\n        }\n    }\n}\n"
+    "namespace site\n\npub fn blog_schema() -> astro.Schema {\n    astro.Schema { required: [\"title\", \"description\", \"date\"], booleans: [\"draft\"], dates: [\"date\"] }\n}\n\npub fn build_app(entries: Vec<astro.Entry>) -> astro.App {\n    let app = astro.App.new()\n    app.static_dir = \"app/public\"\n    app.site_url = \"https://${name}.example.com\"\n    app.with_layout(root_layout)\n    app.with_entries(entries)\n    register_pages(mut app)\n    move app\n}\n\n// Worker-pool factory: each server worker builds its own App\n// (stored handler fns cannot cross threads); sessions/state are\n// shared across workers by astro.serve.\npub layer SiteApp(move entries: Vec<astro.Entry>, move dev: bool): astro.AppFactory {\n    fn build() -> astro.App {\n        let app = build_app(entries.clone())\n        app.dev = dev\n        move app\n    }\n}\n\npub fn main() fails { std.sys.IoError, std.os.Errno } {\n    provide { std.sys.Host, std.os.Libc, astro.DbHook.None, astro.ImageHook.None } {\n        let loaded = astro.load_collection(\"app/src/content/blog\", blog_schema())\n        for problem in loaded.1 {\n            std.sys.Stdio.eprintln(\"content error: $${problem}\")\n        }\n        let published: Vec<astro.Entry> = []\n        for entry in loaded.0 {\n            if entry.field(\"draft\") != \"true\" { published.push(entry.clone()) }\n        }\n        let dev: bool = (std.sys.Env.var(\"ASTRO_DEV\") ?? \"\") == \"1\"\n        if (std.sys.Env.var(\"PRERENDER\") ?? \"\") == \"1\" {\n            let app = build_app(published)\n            app.apply_build_env()\n            app.dev = dev\n            let dist: str = std.sys.Env.var(\"DIST_DIR\") ?? \"dist\"\n            let report = app.prerender_report(dist)?\n            std.sys.Stdio.eprintln(\"prerendered $${report.pages} pages ($${report.written} written, $${report.skipped} skipped)\")\n        } else {\n            let port: u16 = (std.num.parse_u64(std.sys.Env.var(\"PORT\") ?? \"4321\") ?? 4321).to_u16()\n            let workers: u64 = std.num.parse_u64(std.sys.Env.var(\"WORKERS\") ?? \"8\") ?? 8\n            provide { SiteApp(move published, move dev), std.tasks.PoolTasks } {\n                astro.serve(astro.ServeConfig { port, workers })?\n            }\n        }\n    }\n}\n"
 }
 
 priv fn scaffold_pages(name: str) -> str {

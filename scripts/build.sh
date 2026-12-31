@@ -5,5 +5,5 @@ set -e
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
 scripts/astro-blood.sh build example
-cp .astro-cache/astro-blood-server dist/astro-blood-example
+cp .astro-cache/astro-blood-server-example-main dist/astro-blood-example
 echo "built dist/ (static site + native binary)"

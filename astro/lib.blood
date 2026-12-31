@@ -166,6 +166,364 @@ pub fn counter_island(start: u64) -> Html {
         "let n=${start};c.onclick=e=>e.target.textContent='Count: '+ ++n")
 }
 
+
+// ------------------------------------------------------------------
+// HTML minification (Astro `compressHTML`, on by default here):
+// collapse whitespace, drop comments, unquote safe attribute
+// values, drop redundant type/method attributes and boolean
+// attribute values. Conservative by design: <pre>, <textarea>
+// content is verbatim, <script>/<style>/<title> content is only
+// end-trimmed, attribute values are never rewritten, and a
+// whitespace-only text node is dropped only between block-level
+// tags (inline spacing like `<span>a</span> <span>b</span>` is
+// kept). Applied to prerendered pages/404 and to page-cache
+// entries; App.compress_html = false opts out.
+// ------------------------------------------------------------------
+
+priv fn min_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn min_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn min_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+// Case-insensitive prefix test: pat must already be lowercase.
+priv fn min_starts_ci(html: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > html.len() { return false }
+    let i: u64 = 0
+    while i < pat.len() {
+        if min_lower_byte(html.byte(at + i)) != pat.byte(i) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn min_block_tag(name: str) -> bool {
+    match name {
+        "html" | "head" | "body" | "title" | "meta" | "link" | "base"
+        | "script" | "style" | "div" | "p" | "section" | "article"
+        | "aside" | "header" | "footer" | "nav" | "main" | "h1" | "h2"
+        | "h3" | "h4" | "h5" | "h6" | "ul" | "ol" | "li" | "dl" | "dt"
+        | "dd" | "table" | "thead" | "tbody" | "tfoot" | "tr" | "td"
+        | "th" | "caption" | "form" | "fieldset" | "legend" | "figure"
+        | "figcaption" | "blockquote" | "pre" | "hr" | "br" | "address"
+        | "details" | "summary" | "dialog" | "menu" | "hgroup"
+        | "search" => true,
+        _ => false,
+    }
+}
+
+priv fn min_boolean_attr(name: str) -> bool {
+    match name {
+        "allowfullscreen" | "async" | "autofocus" | "autoplay"
+        | "checked" | "controls" | "default" | "defer" | "disabled"
+        | "formnovalidate" | "hidden" | "inert" | "ismap" | "itemscope"
+        | "loop" | "multiple" | "muted" | "nomodule" | "novalidate"
+        | "open" | "playsinline" | "readonly" | "required" | "reversed"
+        | "selected" => true,
+        _ => false,
+    }
+}
+
+// Value safe to emit unquoted: no whitespace, quotes, backtick,
+// <, >, = or & (entity ambiguity). Empty values stay quoted.
+priv fn min_unquotable(value: str) -> bool {
+    if value.is_empty() { return false }
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        let ok: bool = min_alpha(b) || (b >= 48 && b <= 57)
+            || b == 45 || b == 95 || b == 46 || b == 126 || b == 58
+            || b == 47 || b == 63 || b == 35 || b == 64 || b == 33
+            || b == 36 || b == 40 || b == 41 || b == 42 || b == 43
+            || b == 44 || b == 59 || b == 37
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+// Tag name at html[at] == '<': (lowercase name, is_close, index
+// just past the name). ("", false, at) when not a tag open.
+priv fn min_tag_name(html: str, at: u64) -> (str, bool, u64) {
+    let i: u64 = at + 1
+    let is_close: bool = false
+    if i < html.len() && html.byte(i) == 47 {
+        is_close = true
+        i += 1
+    }
+    if i >= html.len() || !min_alpha(html.byte(i)) {
+        return ("", false, at)
+    }
+    let start: u64 = i
+    while i < html.len() {
+        let b: u8 = html.byte(i)
+        if min_alpha(b) || (b >= 48 && b <= 57) || b == 45 || b == 58 {
+            i += 1
+        } else { break }
+    }
+    (html[start..i].lower(), is_close, i)
+}
+
+// Index of the '>' ending the tag that starts at html[at] == '<',
+// respecting quoted attribute values; html.len() when unterminated.
+priv fn min_tag_end(html: str, at: u64) -> u64 {
+    let i: u64 = at + 1
+    let quote: u8 = 0
+    while i < html.len() {
+        let b: u8 = html.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == 34 || b == 39 {
+            quote = b
+        } else if b == 62 {
+            return i
+        }
+        i += 1
+    }
+    html.len()
+}
+
+// Rebuild the attribute list in html[start..end] (between the tag
+// name and '>'), minified. A trailing '/' (self-closing marker)
+// is reported, not emitted.
+priv fn min_attrs(html: str, start: u64, end: u64, tag: str) -> (str, bool) {
+    let out: str = ""
+    let i: u64 = start
+    let self_closing: bool = false
+    while i < end {
+        while i < end && min_ws(html.byte(i)) { i += 1 }
+        if i >= end { break }
+        if html.byte(i) == 47 {
+            // '/' is the self-closing marker only when nothing but
+            // whitespace follows it inside the tag.
+            let j: u64 = i + 1
+            while j < end && min_ws(html.byte(j)) { j += 1 }
+            if j >= end { self_closing = true; break }
+            i += 1
+            continue
+        }
+        let name_start: u64 = i
+        while i < end && !min_ws(html.byte(i)) && html.byte(i) != 61
+            && html.byte(i) != 47 {
+            i += 1
+        }
+        let name: str = html[name_start..i].clone()
+        while i < end && min_ws(html.byte(i)) { i += 1 }
+        let value: str = ""
+        let has_value: bool = false
+        if i < end && html.byte(i) == 61 {
+            has_value = true
+            i += 1
+            while i < end && min_ws(html.byte(i)) { i += 1 }
+            if i < end && (html.byte(i) == 34 || html.byte(i) == 39) {
+                let quote: u8 = html.byte(i)
+                i += 1
+                let value_start: u64 = i
+                while i < end && html.byte(i) != quote { i += 1 }
+                value = html[value_start..i].clone()
+                if i < end { i += 1 }
+            } else {
+                let value_start: u64 = i
+                while i < end && !min_ws(html.byte(i)) { i += 1 }
+                value = html[value_start..i].clone()
+                // `<br class=x/>`: the '/' belongs to the tag.
+                if value.ends_with("/") && i >= end {
+                    value = value[0..value.len() - 1].clone()
+                    self_closing = true
+                }
+            }
+        }
+        if name.is_empty() { continue }
+        let lower: str = name.lower()
+        // Redundant defaults (Astro/html-minifier style).
+        if lower == "type" && (tag == "script" || tag == "style" || tag == "link")
+            && (value.lower() == "text/javascript" || value.lower() == "text/css") {
+            continue
+        }
+        if lower == "method" && tag == "form" && value.lower() == "get" {
+            continue
+        }
+        if lower == "language" && tag == "script" { continue }
+        out.push(" ${name}")
+        if has_value {
+            if min_boolean_attr(lower)
+                && (value.is_empty() || value.lower() == lower) {
+                // boolean attribute: name alone
+            } else if min_unquotable(value) {
+                out.push("=${value}")
+            } else {
+                out.push("=\"${std.text.replace(value, "\"", "&quot;")}\"")
+            }
+        }
+    }
+    (out, self_closing)
+}
+
+pub fn minify_html(html: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let n: u64 = html.len()
+    let i: u64 = 0
+    // Last emitted construct: "" at start / after text, else the
+    // tag name. Decides whether boundary whitespace survives.
+    let prev_tag: str = ""
+    let foreign_depth: u64 = 0
+    while i < n {
+        if html.byte(i) != 60 {
+            // Text run up to the next real tag/comment/doctype.
+            let start: u64 = i
+            while i < n {
+                if html.byte(i) == 60 && i + 1 < n {
+                    let next: u8 = html.byte(i + 1)
+                    if min_alpha(next) || next == 47 || next == 33 || next == 63 {
+                        break
+                    }
+                }
+                i += 1
+            }
+// Collapse whitespace runs to one space. Bytes, not
+            // str: push_byte on str rejects non-ASCII bytes.
+            let text_bytes = std.bytes.Bytes.new()
+            let text_len: u64 = 0
+            let j: u64 = start
+            let pending_space: bool = false
+            while j < i {
+                if min_ws(html.byte(j)) {
+                    pending_space = true
+                } else {
+                    if pending_space && text_len > 0 {
+                        text_bytes.push_byte(32)
+                        text_len += 1
+                    }
+                    pending_space = false
+                    text_bytes.push_byte(html.byte(j))
+                    text_len += 1
+                }
+                j += 1
+            }
+            let text: str = text_bytes.to_str() ?? ""
+            let lead_space: bool = start < i && min_ws(html.byte(start))
+            let trail_space: bool = pending_space
+            let next_tag: str = if i < n { min_tag_name(html, i).0 } else { "" }
+            let prev_block: bool = prev_tag.is_empty() || min_block_tag(prev_tag)
+            let next_block: bool = next_tag.is_empty() || min_block_tag(next_tag)
+            if text.is_empty() {
+                if !prev_block && !next_block { out.push_str(" ") }
+            } else {
+                if lead_space && !prev_block { out.push_str(" ") }
+                out.push_str(text)
+                if trail_space && !next_block { out.push_str(" ") }
+                prev_tag = ""
+            }
+            continue
+        }
+        // Comments: dropped, except preserved (<!--!) and legacy
+        // conditional comments.
+        if min_starts_ci(html, i, "<!--") {
+            let close: u64 = try { html[i..n].find("-->")? } catch { _ => n }
+            let stop: u64 = if close >= n { n } else { i + close + 3 }
+            let comment: str = html[i..stop].clone()
+            if comment.starts_with("<!--!") || comment.contains("[if ") {
+                out.push_str(comment)
+                prev_tag = ""
+            }
+            i = stop
+            continue
+        }
+        // Doctype: normalized; legacy PUBLIC/SYSTEM doctypes (which
+        // select quirks mode) are kept, whitespace-collapsed.
+        if min_starts_ci(html, i, "<!doctype") {
+            let end: u64 = min_tag_end(html, i)
+            let raw: str = html[i..if end < n { end + 1 } else { n }].clone()
+            let lower: str = raw.lower()
+            if lower.contains("public") || lower.contains("system") {
+                out.push_str(raw)
+            } else {
+                out.push_str("<!doctype html>")
+            }
+            prev_tag = "html"
+            i = if end < n { end + 1 } else { n }
+            continue
+        }
+        let parsed = min_tag_name(html, i)
+        let name: str = parsed.0.clone()
+        if name.is_empty() {
+            // '<' that opens nothing (e.g. "a < b", <?pi): verbatim
+            // up to '>' for declarations, else the lone byte.
+            if i + 1 < n && (html.byte(i + 1) == 33 || html.byte(i + 1) == 63) {
+                let end: u64 = min_tag_end(html, i)
+                let stop: u64 = if end < n { end + 1 } else { n }
+                out.push_str(html[i..stop])
+                prev_tag = ""
+                i = stop
+            } else {
+                out.push_byte(60)
+                prev_tag = ""
+                i += 1
+            }
+            continue
+        }
+        let is_close: bool = parsed.1
+        let name_end: u64 = parsed.2
+        let end: u64 = min_tag_end(html, i)
+        if end >= n {
+            // Unterminated tag: emit the rest verbatim.
+            out.push_str(html[i..n])
+            break
+        }
+        if is_close {
+            out.push_str("</${name}>")
+            if (name == "svg" || name == "math") && foreign_depth > 0 {
+                foreign_depth -= 1
+            }
+            prev_tag = name.clone()
+            i = end + 1
+            continue
+        }
+        let rebuilt = min_attrs(html, name_end, end, name.clone())
+        let self_closing: bool = rebuilt.1
+        out.push_str("<${name}${rebuilt.0}")
+        if self_closing && foreign_depth > 0 {
+            out.push_str("/>")
+        } else {
+            out.push_str(">")
+        }
+        prev_tag = name.clone()
+        i = end + 1
+        if name == "svg" || name == "math" {
+            if !self_closing { foreign_depth += 1 }
+            continue
+        }
+        // Raw-text / RCDATA elements: content verbatim (pre,
+        // textarea) or end-trimmed (script, style, title).
+        if !self_closing && (name == "pre" || name == "textarea"
+            || name == "script" || name == "style" || name == "title") {
+            let close_pat: str = "</${name}"
+            let scan: u64 = i
+            let content_end: u64 = n
+            while scan < n {
+                if html.byte(scan) == 60 && min_starts_ci(html, scan, close_pat) {
+                    content_end = scan
+                    break
+                }
+                scan += 1
+            }
+            if name == "pre" || name == "textarea" {
+                out.push_str(html[i..content_end])
+            } else {
+                out.push_str(html[i..content_end].trim())
+            }
+            i = content_end
+        }
+    }
+    out.to_str() ?? html.clone()
+}
+
 // Script tags for a page body: the loader plus the island component
 // scripts, emitted only when the page actually contains an island.
 // Pages without islands ship zero JavaScript.
@@ -1576,6 +1934,29 @@ pub struct App {
     // Static file cache, per worker App: path -> response (bytes,
     // ETag, gzip variant). Files are read from disk once.
     pub static_cache: Vec<(str, Response)> = [],
+    // Astro `compressHTML` (default true there and here): minify
+    // prerendered HTML and page-cache entries with minify_html.
+    pub compress_html: bool = true,
+    // Static-adapter files written into dist/ by prerender:
+    // 404.html, _headers, sitemap.xml, robots.txt, rss.xml.
+    // adapter_files=false writes none of them (Hugo
+    // `disableKinds` style; the live /rss.xml and /sitemap.xml
+    // routes still answer on the server adapter). The emit_*
+    // switches drop individual files while keeping the rest.
+    pub adapter_files: bool = true,
+    pub emit_404: bool = true,
+    pub emit_headers: bool = true,
+    pub emit_sitemap: bool = true,
+    pub emit_robots: bool = true,
+    pub emit_rss: bool = true,
+    // Incremental prerender manifest: kept OUTSIDE dist/ (build
+    // cache, not deploy output) in a sibling .astro-cache dir.
+    // incremental=false always rewrites every output and keeps
+    // no manifest at all.
+    pub incremental: bool = true,
+    // Per-file prerender log lines (batched into one write);
+    // false keeps only the summary line.
+    pub prerender_log: bool = true,
 }
 
 pub fn App.new() -> App {
@@ -1585,7 +1966,10 @@ pub fn App.new() -> App {
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
         env_values: [], db_path: "", db_tables: [], db_rows: [],
         middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid",
-        mdx_components: [], image_variant_hook: .None, page_cache: [], static_cache: [] }
+        mdx_components: [], image_variant_hook: .None, page_cache: [], static_cache: [],
+        compress_html: true, adapter_files: true, emit_404: true, emit_headers: true,
+        emit_sitemap: true, emit_robots: true, emit_rss: true, incremental: true,
+        prerender_log: true }
 }
 
 // App factory service (vena pattern): stored handler fns are not
@@ -1724,6 +2108,72 @@ pub fn App.cache_page(mut app: App, pattern: str) -> bool {
 
 pub fn App.with_output(mut app: App, output: str) {
     app.output = output.clone()
+}
+
+// Astro `compressHTML`: minify prerendered HTML + page-cache
+// entries (default true). Set false to ship pages byte-for-byte
+// as rendered.
+pub fn App.with_compress_html(mut app: App, compress: bool) {
+    app.compress_html = compress
+}
+
+// Static-adapter files in dist/ (404/_headers/sitemap/robots/
+// rss): all on by default, all off with with_adapter_files(false),
+// or individually via app.emit_rss = false etc.
+pub fn App.with_adapter_files(mut app: App, emit: bool) {
+    app.adapter_files = emit
+}
+
+// Build-time switches from the environment, set by the CLI from
+// astro-blood.config (compress_html / adapter_files / emit_* /
+// incremental / prerender_log keys) for the prerender run:
+// ASTRO_COMPRESS_HTML, ASTRO_ADAPTER_FILES, ASTRO_EMIT_404,
+// ASTRO_EMIT_HEADERS, ASTRO_EMIT_SITEMAP, ASTRO_EMIT_ROBOTS,
+// ASTRO_EMIT_RSS, ASTRO_INCREMENTAL, ASTRO_PRERENDER_LOG.
+// Values "1"/"true" and "0"/"false"; unset leaves the app as
+// configured in code. Call in main() before prerender_report.
+pub fn App.apply_build_env(mut app: App) needs { std.sys.Env } {
+    let pairs: Vec<(str, str)> = [
+        ("ASTRO_COMPRESS_HTML", "compress_html"),
+        ("ASTRO_ADAPTER_FILES", "adapter_files"),
+        ("ASTRO_EMIT_404", "emit_404"),
+        ("ASTRO_EMIT_HEADERS", "emit_headers"),
+        ("ASTRO_EMIT_SITEMAP", "emit_sitemap"),
+        ("ASTRO_EMIT_ROBOTS", "emit_robots"),
+        ("ASTRO_EMIT_RSS", "emit_rss"),
+        ("ASTRO_INCREMENTAL", "incremental"),
+        ("ASTRO_PRERENDER_LOG", "prerender_log"),
+    ]
+    for pair in pairs {
+        let value: str = std.sys.Env.var(pair.0) ?? ""
+        if value.is_empty() { continue }
+        let flag: bool = value == "1" || value == "true"
+        if value != "0" && value != "false" && !flag { continue }
+        match pair.1 {
+            "compress_html" => app.compress_html = flag,
+            "adapter_files" => app.adapter_files = flag,
+            "emit_404" => app.emit_404 = flag,
+            "emit_headers" => app.emit_headers = flag,
+            "emit_sitemap" => app.emit_sitemap = flag,
+            "emit_robots" => app.emit_robots = flag,
+            "emit_rss" => app.emit_rss = flag,
+            "incremental" => app.incremental = flag,
+            _ => app.prerender_log = flag,
+        }
+    }
+}
+
+// Effective adapter-file switch: master switch AND per-file.
+pub fn App.emits(app: App, file: str) -> bool {
+    if !app.adapter_files { return false }
+    match file {
+        "404" => app.emit_404,
+        "headers" => app.emit_headers,
+        "sitemap" => app.emit_sitemap,
+        "robots" => app.emit_robots,
+        "rss" => app.emit_rss,
+        _ => false,
+    }
 }
 
 // Effective render mode of a route under the app output setting.
@@ -2396,9 +2846,12 @@ priv fn ensure_parent(file: str) needs { std.sys.Fs } {
 }
 
 // SSG: prerender every static path to dist/, copy public assets and
-// write the islands loader. Incremental: a content-hash manifest
-// (dist/.astro-manifest) records blake3 of every output; unchanged
-// outputs are skipped, not rewritten. Returns pages written.
+// write referenced loaders. Incremental: a content-hash manifest
+// outside dist/ (manifest_path) records blake3 of every output;
+// unchanged outputs are skipped, not rewritten. HTML outputs are
+// minified unless app.compress_html is false; adapter files
+// (404/_headers/sitemap/robots/rss) follow app.adapter_files /
+// app.emit_*. Returns pages written.
 pub struct PrerenderReport {
     pub written: u64 = 0,
     pub skipped: u64 = 0,
@@ -2441,17 +2894,50 @@ pub fn content_hash(text: str) -> str {
     std.enc.hex_str(std.hash.blake3(std.bytes.of_str(text)))
 }
 
-priv fn manifest_read(dist: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+// Incremental manifest location: a sibling .astro-cache dir next
+// to dist/ ("bench/dist" -> "bench/.astro-cache/dist.manifest",
+// "dist" -> ".astro-cache/dist.manifest"). It is build cache,
+// not deploy output, so it no longer ships inside dist/.
+pub fn manifest_path(dist: str) -> str {
+    let clean: str = dist.clone()
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    let parts: Vec<str> = clean.split("/")
+    let name: str = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "dist" }
+    let parent: str = ""
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        if i > 0 { parent.push("/") }
+        parent.push(parts[i])
+        i += 1
+    }
+    if parent.is_empty() {
+        ".astro-cache/${name}.manifest"
+    } else {
+        "${parent}/.astro-cache/${name}.manifest"
+    }
+}
+
+// (entries, raw text). Entries are (dist-relative path, hash);
+// a legacy in-dist manifest (full paths) is still read once for
+// migration, with its keys relativized, but never written again.
+priv fn manifest_read(dist: str) -> (Vec<(str, str)>, str) needs { std.sys.Fs } {
     let out: Vec<(str, str)> = []
-    let bytes = try { std.sys.Fs.read("${dist}/.astro-manifest")? } catch { _ => return out }
-    let text: str = try { str.from_utf8(bytes)? } catch { _ => return out }
+    let bytes = try { std.sys.Fs.read(manifest_path(dist))? }
+        catch { _ => try { std.sys.Fs.read("${dist}/.astro-manifest")? } catch { _ => return (out, "") } }
+    let text: str = try { str.from_utf8(bytes)? } catch { _ => return (out, "") }
     for line in text.split("\n") {
         let space: u64 = try { line.find(" ")? } catch { _ => line.len() }
         if space < line.len() {
-            out.push((line[space + 1..line.len()].clone(), line[0..space].clone()))
+            let key: str = line[space + 1..line.len()].clone()
+            if key.starts_with("${dist}/") {
+                key = key[dist.len() + 1..key.len()].clone()
+            }
+            out.push((key, line[0..space].clone()))
         }
     }
-    move out
+    (move out, text)
 }
 
 priv fn manifest_hash(manifest: Vec<(str, str)>, file: str) -> str {
@@ -2487,9 +2973,14 @@ pub fn App.prerender(app: App, dist: str) -> u64 needs { std.sys.Fs, std.sys.Std
 
 pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.sys.Fs, std.sys.Stdio, ImageHook } fails { std.sys.IoError } {
     ensure_dir(dist)
-    let old_manifest: Vec<(str, str)> = manifest_read(dist)
+    let old: (Vec<(str, str)>, str) = if app.incremental { manifest_read(dist) } else { ([], "") }
+    let old_manifest: Vec<(str, str)> = old.0
     let new_manifest: Vec<(str, str)> = []
     let report = PrerenderReport { written: 0, skipped: 0, pages: 0 }
+    // Per-file log lines are batched into one write at the end
+    // (and dropped entirely when app.prerender_log is false).
+    let log: str = ""
+    let ensured: Vec<str> = [dist.clone()]
     // Render pages first, then collect the image() variant
     // requests they emitted, pre-generate dist/_image/<name>-<w>
     // .<fmt> files (hook bytes when available, copied original
@@ -2500,10 +2991,24 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
         rendered.push(("${dist}/${static_file_name(path)}", resp.body, true))
         report.pages += 1
     }
-    rendered.push(("${dist}/404.html", app.handle("/__astro_404__").body, false))
-    let bodies: Vec<str> = []
-    for output in rendered { bodies.push(output.1.clone()) }
-    let variant_requests: Vec<ImageVariantRequest> = collect_image_variants(bodies)
+    if app.emits("404") {
+        rendered.push(("${dist}/404.html", app.handle("/__astro_404__").body, false))
+    }
+    // Fast paths: most sites reference no image variants and no
+    // external loaders; one substring scan per body decides
+    // whether the collectors below run at all.
+    let any_image: bool = false
+    let any_loader: bool = false
+    for output in rendered {
+        if output.1.contains("/_image?") { any_image = true }
+        if output.1.contains("/_astro/") { any_loader = true }
+    }
+    let variant_requests: Vec<ImageVariantRequest> = []
+    if any_image {
+        let bodies: Vec<str> = []
+        for output in rendered { bodies.push(output.1.clone()) }
+        variant_requests = collect_image_variants(bodies)
+    }
     let variant_files: Vec<(str, Vec<u8>)> = []
     let variant_results: Vec<ImageVariantResult> = []
     let rewrite_requests: Vec<ImageVariantRequest> = []
@@ -2530,30 +3035,75 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
     }
     let outputs: Vec<(str, str, bool)> = []
     for output in rendered {
-        outputs.push((output.0.clone(),
-            rewrite_image_variant_urls(output.1, rewrite_requests.clone()), output.2))
+        let body: str = output.1.clone()
+        if rewrite_requests.len() > 0 {
+            body = rewrite_image_variant_urls(body, rewrite_requests.clone())
+        }
+        if app.compress_html && output.0.ends_with(".html") {
+            body = minify_html(body)
+        }
+        outputs.push((output.0.clone(), body, output.2))
     }
-    ensure_dir("${dist}/_astro")
-    outputs.push(("${dist}/_astro/islands.js", islands_loader_js(), false))
-    outputs.push(("${dist}/_astro/prefetch.js", prefetch_js(), false))
-    outputs.push(("${dist}/_astro/server-islands.js", server_islands_js(), false))
-    outputs.push(("${dist}/_headers", headers_file(), false))
-    outputs.push(("${dist}/sitemap.xml", sitemap_xml(app), false))
-    outputs.push(("${dist}/robots.txt", robots_txt(app), false))
-    outputs.push(("${dist}/rss.xml", rss_xml(app), false))
+    // Loader files only when a rendered page actually references
+    // them (runtime_scripts inlines them; island_scripts links
+    // them). A site with no islands ships no loader files at all,
+    // and unreferenced loader bodies are never even generated.
+    if any_loader {
+        for loader_name in ["islands.js", "prefetch.js", "server-islands.js"] {
+            let referenced: bool = false
+            for output in rendered {
+                if output.1.contains("/_astro/${loader_name}") { referenced = true }
+            }
+            if referenced {
+                let body: str = match loader_name {
+                    "islands.js" => islands_loader_js(),
+                    "prefetch.js" => prefetch_js(),
+                    _ => server_islands_js(),
+                }
+                outputs.push(("${dist}/_astro/${loader_name}", body, false))
+            }
+        }
+    }
+    // Static-adapter files: each individually switchable, all
+    // off with app.adapter_files = false. Unemitted files are
+    // not generated at all (no sitemap/RSS rendering cost).
+    if app.emits("headers") {
+        outputs.push(("${dist}/_headers", headers_file(), false))
+    }
+    if app.emits("sitemap") {
+        outputs.push(("${dist}/sitemap.xml", sitemap_xml(app), false))
+    }
+    if app.emits("robots") {
+        outputs.push(("${dist}/robots.txt", robots_txt(app), false))
+    }
+    if app.emits("rss") {
+        outputs.push(("${dist}/rss.xml", rss_xml(app), false))
+    }
     for output in outputs {
         let file: str = output.0.clone()
-        let hash: str = content_hash(output.1)
-        new_manifest.push((file.clone(), hash.clone()))
+        let key: str = file[dist.len() + 1..file.len()].clone()
+        let hash: str = content_hash(output.1)[0..16].clone()
+        new_manifest.push((key.clone(), hash.clone()))
         let exists: bool = try { let _ = std.sys.Fs.lstat(file)?; true } catch { _ => false }
-        if exists && manifest_hash(old_manifest, file) == hash {
+        if app.incremental && exists && manifest_hash(old_manifest, key) == hash {
             report.skipped += 1
-            std.sys.Stdio.write_out("skipped (unchanged) ${file}\n")?
+            if app.prerender_log { log.push("skipped (unchanged) ${file}\n") }
         } else {
-            ensure_parent(file)
+            let parent: str = dist.clone()
+            let slash: u64 = 0
+            let pi: u64 = 0
+            while pi < file.len() {
+                if file.byte(pi) == 47 { slash = pi }
+                pi += 1
+            }
+            if slash > 0 { parent = file[0..slash].clone() }
+            if !ensured.contains(parent) {
+                ensure_parent(file)
+                ensured.push(parent)
+            }
             std.sys.Fs.write_atomic(file, std.bytes.of_str(output.1))?
             report.written += 1
-            std.sys.Stdio.write_out("prerendered ${file}\n")?
+            if app.prerender_log { log.push("prerendered ${file}\n") }
         }
     }
     let listing = try { std.sys.Fs.list(app.static_dir)? } catch { _ => [] }
@@ -2563,15 +3113,15 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
                 let from: str = "${app.static_dir}/${item.name}"
                 let to: str = "${dist}/${item.name}"
                 let src = try { std.sys.Fs.read(from)? } catch { _ => [] }
-                let hash: str = std.enc.hex_str(std.hash.blake3(src))
-                new_manifest.push((to.clone(), hash.clone()))
+                let hash: str = std.enc.hex_str(std.hash.blake3(src))[0..16].clone()
+                new_manifest.push((item.name.clone(), hash.clone()))
                 let exists: bool = try { let _ = std.sys.Fs.lstat(to)?; true } catch { _ => false }
-                if exists && manifest_hash(old_manifest, to) == hash {
+                if app.incremental && exists && manifest_hash(old_manifest, item.name) == hash {
                     report.skipped += 1
                 } else {
                     std.sys.Fs.write_atomic(to, src)?
                     report.written += 1
-                    std.sys.Stdio.write_out("copied ${item.name} -> ${to}\n")?
+                    if app.prerender_log { log.push("copied ${item.name} -> ${to}\n") }
                 }
             }
             _ => (),
@@ -2583,35 +3133,47 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
         ensure_dir("${dist}/_image")
         for variant in variant_files {
             let file: str = variant.0.clone()
-            let hash: str = std.enc.hex_str(std.hash.blake3(variant.1))
-            new_manifest.push((file.clone(), hash.clone()))
+            let key: str = file[dist.len() + 1..file.len()].clone()
+            let hash: str = std.enc.hex_str(std.hash.blake3(variant.1))[0..16].clone()
+            new_manifest.push((key.clone(), hash.clone()))
             let exists: bool = try { let _ = std.sys.Fs.lstat(file)?; true } catch { _ => false }
-            if exists && manifest_hash(old_manifest, file) == hash {
+            if app.incremental && exists && manifest_hash(old_manifest, key) == hash {
                 report.skipped += 1
             } else {
                 std.sys.Fs.write_atomic(file, variant.1)?
                 report.written += 1
-                std.sys.Stdio.write_out("image variant ${file}\n")?
+                if app.prerender_log { log.push("image variant ${file}\n") }
             }
         }
         let manifest_file: str = "${dist}/_image/manifest.json"
         let manifest_json: str = image_variant_manifest_json(variant_results)
-        let manifest_hash_value: str = content_hash(manifest_json)
-        new_manifest.push((manifest_file.clone(), manifest_hash_value.clone()))
+        let manifest_hash_value: str = content_hash(manifest_json)[0..16].clone()
+        new_manifest.push(("_image/manifest.json", manifest_hash_value.clone()))
         let manifest_exists: bool = try { let _ = std.sys.Fs.lstat(manifest_file)?; true } catch { _ => false }
-        if manifest_exists && manifest_hash(old_manifest, manifest_file) == manifest_hash_value {
+        if app.incremental && manifest_exists
+            && manifest_hash(old_manifest, "_image/manifest.json") == manifest_hash_value {
             report.skipped += 1
         } else {
             std.sys.Fs.write_atomic(manifest_file, std.bytes.of_str(manifest_json))?
             report.written += 1
-            std.sys.Stdio.write_out("image variants manifest ${manifest_file}\n")?
+            if app.prerender_log { log.push("image variants manifest ${manifest_file}\n") }
         }
     }
-    let manifest_text: str = ""
-    for pair in new_manifest {
-        manifest_text.push("${pair.1} ${pair.0}\n")
+    if app.incremental {
+        let manifest_text: str = ""
+        for pair in new_manifest {
+            manifest_text.push("${pair.1} ${pair.0}\n")
+        }
+        // Skip the manifest write itself when nothing changed.
+        if manifest_text != old.1 {
+            let path: str = manifest_path(dist)
+            ensure_parent(path)
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(manifest_text))?
+        }
     }
-    std.sys.Fs.write_atomic("${dist}/.astro-manifest", std.bytes.of_str(manifest_text))?
+    if app.prerender_log && !log.is_empty() {
+        std.sys.Stdio.write_out(log)?
+    }
     std.sys.Stdio.write_out("prerender: ${report.written} written, ${report.skipped} skipped (unchanged), ${report.pages} pages, ${report.image_variants} image variants (${report.image_generated} generated)\n")?
     report
 }
@@ -2762,61 +3324,61 @@ priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.L
     ready > 0
 }
 
-// Serve one request on a connection, then hand it back to the
-// queue (keep-alive) or close it. Recursion depth is bounded by
-// the 100-request keep-alive cap.
+// Serve requests on one connection in a loop (no recursion, so
+// the keep-alive cap can be generous): after each response the
+// connection goes back to the queue when other connections are
+// waiting, so no worker is monopolised; when the queue is empty
+// the same worker keeps serving it with zero hand-off cost.
 priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState) needs { std.tasks.Tasks, std.sys.Net, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
     let conn = move state.fd
     let buffer: str = move state.buffer
     let served: u64 = state.served
-    if served >= 10000 {
-        std.os.close_quiet(move conn)
-        return
-    }
-    // Never block in recv on an idle keep-alive connection: poll
-    // briefly, and if nothing arrives hand the connection back to
-    // the queue so this worker can serve a waiting connection.
-    // Poll returns immediately when data is ready, so loaded
-    // connections pay one syscall, not the timeout. A fresh
-    // connection (served == 0) skips the poll and blocks in recv
-    // as usual — its first request is already on its way.
-    if served > 0 && split_request(buffer) is .None && !wait_readable(conn, 10) {
-        let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
-        match move requeue(queue, move back) {
-            .Some(again) => handle_conn(mut app, config, queue, shared, move again),
-            .None => (),
+    while served < 100000 {
+        // Never block in recv on an idle keep-alive connection:
+        // poll briefly, and if nothing arrives hand the connection
+        // back to the queue so this worker can serve a waiting
+        // connection. Poll returns immediately when data is ready,
+        // so loaded connections pay one syscall, not the timeout.
+        // A fresh connection (served == 0) skips the poll and
+        // blocks in recv as usual — its first request is coming.
+        if served > 0 && split_request(buffer) is .None && !wait_readable(conn, 10) {
+            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+            match move requeue(queue, move back) {
+                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+                .None => (),
+            }
+            return
         }
-        return
-    }
-    let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
-    if extracted is .None {
-        std.os.close_quiet(move conn)
-        return
-    }
-    let req = extracted ?? {
-        std.os.close_quiet(move conn)
-        return
-    }
-    let close_after: bool = wants_close(req)
-    let resp: Response = dispatch(mut app, shared, req.method.clone(), req.path.clone(), req.headers.clone(), req.body.clone())
-    if config.access_log {
-        std.sys.Stdio.eprintln("${resp.status} ${req.method} ${req.path}")
-    }
-    let ok: bool = write_response(conn, resp, !close_after && served + 1 < 10000)
-    served += 1
-    if !ok || close_after || served >= 10000 {
-        std.os.close_quiet(move conn)
-        return
-    }
-    let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
-    if queue.len() > 0 {
-        match move requeue(queue, move back) {
-            .Some(again) => handle_conn(mut app, config, queue, shared, move again),
-            .None => (),
+        let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
+        if extracted is .None {
+            std.os.close_quiet(move conn)
+            return
         }
-    } else {
-        handle_conn(mut app, config, queue, shared, move back)
+        let req = extracted ?? {
+            std.os.close_quiet(move conn)
+            return
+        }
+        let close_after: bool = wants_close(req)
+        let resp: Response = dispatch(mut app, shared, req.method.clone(), req.path.clone(), req.headers.clone(), req.body.clone())
+        if config.access_log {
+            std.sys.Stdio.eprintln("${resp.status} ${req.method} ${req.path}")
+        }
+        let ok: bool = write_response(conn, resp, !close_after && served + 1 < 100000)
+        served += 1
+        if !ok || close_after || served >= 100000 {
+            std.os.close_quiet(move conn)
+            return
+        }
+        if queue.len() > 0 {
+            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+            match move requeue(queue, move back) {
+                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+                .None => (),
+            }
+            return
+        }
     }
+    std.os.close_quiet(move conn)
 }
 
 pub struct ParsedRequest {
@@ -3059,6 +3621,9 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
         if fresh.status == 200 && fresh.content_type.contains("text/html")
             && fresh.header("set-cookie").is_none() {
             let stored: Response = fresh.clone()
+            if app.compress_html {
+                stored.body = minify_html(stored.body)
+            }
             stored.headers = []
             for pair in fresh.headers {
                 if pair.0 != "x-request-id" && pair.0 != "x-response-time-ms" {
@@ -3499,11 +4064,11 @@ pub fn render_entry(entry: Entry) -> str {
 // ------------------------------------------------------------------
 
 pub fn sitemap_xml(app: App) -> str {
-    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
     for path in app.static_paths() {
-        out.push("<url><loc>${esc(app.site_url)}${esc(path)}</loc></url>\n")
+        out.push("<url><loc>${esc(app.site_url)}${esc(path)}</loc></url>")
     }
-    out.push("</urlset>\n")
+    out.push("</urlset>")
     out
 }
 
@@ -3520,13 +4085,34 @@ pub fn headers_file() -> str {
 }
 
 priv fn write_adapter_files(app: App, dist: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
-    let not_found: Response = app.handle("/__astro_404__")
-    std.sys.Fs.write_atomic("${dist}/404.html", std.bytes.of_str(not_found.body))?
-    std.sys.Fs.write_atomic("${dist}/_headers", std.bytes.of_str(headers_file()))?
-    std.sys.Fs.write_atomic("${dist}/sitemap.xml", std.bytes.of_str(sitemap_xml(app)))?
-    std.sys.Fs.write_atomic("${dist}/robots.txt", std.bytes.of_str(robots_txt(app)))?
-    std.sys.Fs.write_atomic("${dist}/rss.xml", std.bytes.of_str(rss_xml(app)))?
-    std.sys.Stdio.write_out("adapter: 404.html _headers sitemap.xml robots.txt rss.xml\n")?
+    let written: Vec<str> = []
+    if app.emits("404") {
+        let not_found: Response = app.handle("/__astro_404__")
+        let body: str = if app.compress_html { minify_html(not_found.body) } else { not_found.body.clone() }
+        std.sys.Fs.write_atomic("${dist}/404.html", std.bytes.of_str(body))?
+        written.push("404.html")
+    }
+    if app.emits("headers") {
+        std.sys.Fs.write_atomic("${dist}/_headers", std.bytes.of_str(headers_file()))?
+        written.push("_headers")
+    }
+    if app.emits("sitemap") {
+        std.sys.Fs.write_atomic("${dist}/sitemap.xml", std.bytes.of_str(sitemap_xml(app)))?
+        written.push("sitemap.xml")
+    }
+    if app.emits("robots") {
+        std.sys.Fs.write_atomic("${dist}/robots.txt", std.bytes.of_str(robots_txt(app)))?
+        written.push("robots.txt")
+    }
+    if app.emits("rss") {
+        std.sys.Fs.write_atomic("${dist}/rss.xml", std.bytes.of_str(rss_xml(app)))?
+        written.push("rss.xml")
+    }
+    if written.len() > 0 {
+        let line: str = "adapter:"
+        for name in written { line.push(" ${name}") }
+        std.sys.Stdio.write_out("${line}\n")?
+    }
 }
 
 // ------------------------------------------------------------------
@@ -3574,7 +4160,7 @@ pub fn rss_xml(app: App) -> str {
         }
         i += 1
     }
-    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\"><channel>"
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><rss version=\"2.0\"><channel>"
     out.push("<title>${esc(app.rss_title)}</title>")
     out.push("<link>${esc(app.site_url)}/</link>")
     out.push("<description>${esc(app.rss_description)}</description>")
@@ -3587,7 +4173,7 @@ pub fn rss_xml(app: App) -> str {
         if !pub_date.is_empty() { out.push("<pubDate>${pub_date}</pubDate>") }
         out.push("</item>")
     }
-    out.push("</channel></rss>\n")
+    out.push("</channel></rss>")
     out
 }
 

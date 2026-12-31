@@ -2,6 +2,53 @@
 
 ## Unreleased — page cache, inline islands, build cache, connection-drop fix
 
+- **Build/dist tuning round** (final six-framework benchmark,
+  instabox `render`): build 0.22 s -> **0.003 s** warm median
+  via the CLI compile cache (forced recompile 0.034 s, raw
+  `blood build` + prerender 0.041 s, first-ever build 9.6 s;
+  Hugo 0.022 s remains fastest uncached), dist 1,309 B ->
+  **382 B** (Eleventy 387 B, Hugo 436 B). Serving: astro-blood
+  76,917 rps on `/`, Hugo took `/about` (71,054 vs 61,900,
+  overlapping variance). See BENCHMARK.md.
+- **HTML minification on by default** (Astro `compressHTML`):
+  `astro.minify_html`, applied to prerendered pages/404 and
+  page-cache entries; `app.with_compress_html(false)` opts
+  out. `<pre>`/`<textarea>` verbatim, inline spacing kept.
+- **Adapter files optional**: `app.with_adapter_files(false)`
+  or per-file `app.emit_rss = false` etc. (config keys
+  `adapter_files` / `emit_*`); unemitted files are not
+  generated. Live `/rss.xml` + `/sitemap.xml` routes unchanged.
+- **Incremental manifest moved out of dist/** into a sibling
+  `.astro-cache/`; `app.incremental = false` disables it.
+  Legacy in-dist manifests are read once for migration, never
+  rewritten (delete the stale file manually).
+- **CLI overhead**: cached native CLI binary in the wrapper,
+  per-entry compile-cache binary/stamp (sites no longer
+  clobber each other), per-file hash cache keyed by
+  mtime+len (stat instead of read+hash; `ASTRO_FORCE_BUILD=1`
+  rehashes), unreferenced sibling packages skipped,
+  `codegen=false` for manual routing, build switches in
+  `astro-blood.config` passed as `ASTRO_*` env
+  (`app.apply_build_env()`), prerender log batched
+  (`prerender_log=false` for summary only), image/loader
+  scans skipped when unreferenced.
+
+- **Six-framework benchmark** (Astro/Next/Nuxt/Hugo/Eleventy,
+  equivalent sites, clean instabox machine): astro-blood leads
+  serving (71,370 rps on `/`), cold start, RSS, and page weight;
+  Hugo builds faster, Hugo/Eleventy dists are smaller. See
+  BENCHMARK.md; harness in `bench/run_bench.py`, sites in
+  `bench-sites/`.
+- **Auto page cache**: pages declared `prerender` are cached in
+  memory per worker without an explicit `app.cache_page` call.
+  Gzip variants are precompressed once on cache entry; static
+  files are memory-cached with ETag/304 after one disk read.
+- **Keep-alive loop**: iterative instead of recursive, cap
+  10,000 -> 100,000 requests (the old cap dropped 32 connections
+  per run above ~50k rps; now 0 errors at 71k rps).
+- **Prerender output**: loader files written only when a page
+  references them; manifest hashes shortened to 16 hex chars.
+
 - **Page cache**: `app.cache_page(pattern)` renders a static page
   once per worker and serves it from memory with ETag/304 and a
   precompressed gzip variant; session/query requests render fresh,

@@ -228,6 +228,7 @@ pub fn main() fails { std.sys.IoError, std.os.Errno } {
         let dev: bool = astro.env_value(env_values, "ASTRO_DEV") == "true"
         if astro.env_value(env_values, "PRERENDER") == "true" {
             let app = build_app_with(published, env_values.clone(), db_path)
+            app.apply_build_env()
             app.set_db_rows(db_rows)
             app.site_url = site_url
             app.dev = dev
