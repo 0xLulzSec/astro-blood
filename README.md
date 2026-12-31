@@ -6,7 +6,7 @@
 
 [![version](https://img.shields.io/badge/version-1.1.0-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.1.0)
 [![Blood](https://img.shields.io/badge/Blood-0.0.28-black)](https://blood-lang.org)
-[![tests](https://img.shields.io/badge/tests-46%2F46-brightgreen)](#testing)
+[![tests](https://img.shields.io/badge/tests-48%2F48-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-0xLulzSec-ea4aaa)](https://github.com/sponsors/0xLulzSec)
 
@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.1.0**, built and tested on Blood 0.0.28 (46/46 tests).
+> **Status: v1.1.0**, built and tested on Blood 0.0.28 (48/48 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -628,7 +628,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 46/46 on Blood 0.0.28
+blood test   # 48/48 on Blood 0.0.28
 ```
 
 Tests cover routing/codegen, islands, collections + schema,
@@ -642,28 +642,31 @@ site end to end.
 
 ## Benchmark
 
-Measured against real Astro 7.5.5 (Node adapter) on **equivalent
-sites** (`bench/` vs `bench-sites/astro/`: home counter, about, blog
-post, all static), same load generator (32 keep-alive, 10 s,
-median of 3, interleaved). Full method and caveats in
-[BENCHMARK.md](BENCHMARK.md).
+Six-framework head-to-head on **equivalent sites** (home counter,
+about, blog post, all prerendered; `bench/` + `bench-sites/`),
+clean 4 vCPU / 8 GiB machine, same load generator (32 keep-alive,
+5 s, median of 3 interleaved rounds). Full method, raw data, and
+caveats in [BENCHMARK.md](BENCHMARK.md).
 
-| | astro-blood | Astro |
-| --- | ---: | ---: |
-| GET / | **13,314 rps**, p50 1.3 ms | 1,822 rps, p50 7.2 ms |
-| GET /about | **14,866 rps** | 5,014 rps |
-| GET /blog/hello-astro-blood | **18,138 rps** | 4,515 rps |
-| Connection drops | 0 | 0 |
-| Home HTML / JS | **191 B / 56 B** | 233 B / 84 B |
-| Build (warm) | **0.10 s** | 1.70 s |
-| Cold start | **0.007-0.037 s** | 0.21-0.39 s |
-| Server RSS | **3.1 MB** | 88 MB |
+| | astro-blood | Hugo | Astro | Nuxt SSG | Eleventy | Next SSG |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| GET / | **71,370 rps** | 48,977 | 28,338 | 18,379 | 10,676 | 10,431 |
+| GET /about | **56,541 rps** | 45,301 | 15,077 | 16,516 | 11,703 | 8,525 |
+| GET /blog/… | **77,167 rps** | 41,819 | 13,925 | 7,448 | 11,575 | 7,556 |
+| Build (warm) | 0.22 s | **0.03 s** | 0.61 s | 3.88 s | 0.20 s | 1.47 s |
+| Cold start | **0.02 s** | 0.03 s | 0.13 s | 0.11 s | 0.23 s | 0.25 s |
+| Server RSS | **3.1 MB** | 64.5 MB | 112.6 MB | 108.1 MB | 132.2 MB | 123.0 MB |
+| Home HTML / JS | **191 B / 56 B** | 240 B / 56 B | 233 B / 84 B | 1,129 B / 193,779 B | 192 B / 56 B | 1,462 B / 368,141 B |
+| dist size | 1,309 B | 436 B | 494,113 B | 1,530,714 B | **387 B** | 9,966,162 B |
 
-Static pages are served from an in-memory page cache with
-ETag/304 and precompressed gzip (`app.cache_page`); the counter
-is a self-contained inline island (`astro.counter_island`, no
-generic loader). The VM was shared during measurement, so
-absolute numbers are a floor; see BENCHMARK.md for caveats.
+astro-blood leads serving, latency, cold start, memory, and page
+weight; Hugo builds faster and Hugo/Eleventy emit smaller dists
+(just the HTML files — astro-blood also writes RSS/sitemap/
+robots/404/headers/manifest). Prerender-mode pages are served
+from an in-memory per-worker cache with ETag/304 and
+precompressed gzip; static files likewise after one disk read;
+the counter is a self-contained inline island
+(`astro.counter_island`, no generic loader).
 
 ## Honest limits vs real Astro
 

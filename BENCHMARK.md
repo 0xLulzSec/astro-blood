@@ -1,4 +1,97 @@
-# Benchmark: astro-blood vs Astro
+# Benchmark: astro-blood vs Astro, Next, Nuxt, Hugo, Eleventy
+
+## 2026-12-31: six-framework head-to-head (instabox `render`, clean machine)
+
+Equivalent content on every framework (`bench/` for astro-blood,
+`bench-sites/<name>/` for the rest): home with a counter starting
+at 0, `/about`, `/blog/hello-astro-blood`, all prerendered/static.
+Versions: astro-blood (Blood 0.0.28, 8 workers), Astro 7.5.5 +
+@astrojs/node 11.2.3 standalone, Next 16.5.3 (pages router, SSG,
+`next start`), Nuxt 4.7.1 (routeRules prerender, Nitro server),
+Hugo 0.173.2 (`hugo server --disableLiveReload`), Eleventy 3.2.0
+(`eleventy --serve`). Hugo/Eleventy have no production server —
+their dev servers are what was measured, at their canonical
+trailing-slash URLs. Harness: `bench/run_bench.py` (same Python
+asyncio load generator for all: 32 keep-alive connections, 5 s
+per run, 3 rounds interleaved with rotating order, median
+reported; build = median of 3 clean-output builds with
+dependencies already installed; cold start = spawn to first 200,
+median of 3; RSS = process tree after load). Machine: instabox
+`render`, 4 vCPU / 8 GiB, load average ~0.2 before the run.
+Raw data: `bench/results-instabox.json`.
+
+### Serving (rps, median of 3 x 5 s; p50/p99 in ms)
+
+| Framework | GET / | p50 | p99 | GET /about | GET /blog/hello-astro-blood | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **astro-blood** | **71,370** | **0.4** | **1.5** | **56,541** | **77,167** | 0 |
+| Hugo | 48,977 | 0.5 | 2.6 | 45,301 | 41,819 | 0 |
+| Astro | 28,338 | 1.0 | 1.9 | 15,077 | 13,925 | 0 |
+| Nuxt SSG | 18,379 | 1.5 | 5.2 | 16,516 | 7,448 | 0 |
+| Eleventy | 10,676 | 2.4 | 9.6 | 11,703 | 11,575 | 0 |
+| Next SSG | 10,431 | 2.6 | 9.2 | 8,525 | 7,556 | 0 |
+
+### Build, cold start, memory, output weight
+
+| | astro-blood | Astro | Next SSG | Nuxt SSG | Hugo | Eleventy |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Build (median of 3) | 0.22 s | 0.61 s | 1.47 s | 3.88 s | **0.03 s** | 0.20 s |
+| Cold start | **0.02 s** | 0.13 s | 0.25 s | 0.11 s | 0.03 s | 0.23 s |
+| Server RSS | **3.1 MB** | 112.6 MB | 123.0 MB | 108.1 MB | 64.5 MB | 132.2 MB |
+| dist size | 1,309 B | 494,113 B | 9,966,162 B | 1,530,714 B | 436 B | **387 B** |
+| Home HTML | **191 B** | 233 B | 1,462 B | 1,129 B | 240 B | 192 B |
+| Home JS | **56 B** | 84 B | 368,141 B | 193,779 B | **56 B** | **56 B** |
+
+Honest read, per metric:
+
+- **Serving throughput/latency: astro-blood wins every endpoint**
+  (1.5-1.8x Hugo, the runner-up; 2.5x Astro on `/`), 0 errors.
+  Prerender-mode pages are auto-cached in memory per worker and
+  answered with ETag/304 + a precompressed gzip variant; static
+  files get the same treatment after one disk read.
+- **Cold start and RSS: astro-blood wins** (0.02 s, 3.1 MB; Hugo
+  is closest at 0.03 s / 64.5 MB).
+- **Home HTML/JS: astro-blood wins/ties** (191 B HTML; 56 B
+  inline counter JS, tied with Hugo/Eleventy hand-written inline
+  script, ahead of Astro's 84 B compiled script; Next/Nuxt ship
+  their runtimes).
+- **Build time: Hugo wins outright** (0.03 s — it is a Go binary
+  rendering 3 templates; astro-blood's 0.22 s is a warm Blood
+  compiler cache + prerender, first build in the series was
+  3.77 s, and a cold-cache native compile is ~12 s on this box).
+  Eleventy (0.20 s) also edges astro-blood.
+- **dist size: Eleventy/Hugo win** (387/436 B — just the 3 HTML
+  files). astro-blood's 1,309 B also carries 404.html, RSS,
+  sitemap, robots, `_headers`, and the incremental manifest.
+  Astro/Next/Nuxt dists include their server bundles (astro-blood's
+  ~1 MB native binary is separate, like Hugo's 64 MB binary).
+- Caveats: one tiny site; Hugo/Eleventy numbers are dev servers;
+  build medians are warm (dependencies installed, compiler
+  caches warm — first runs are in the raw JSON); the load
+  generator shares the 4 vCPUs with the server, so absolute rps
+  is a floor for the fastest servers.
+
+The same harness on the shared local VM (load average 2-4, other
+agent work; `bench/results.json`) gave the same ordering at
+much lower absolute numbers (astro-blood 20,697 rps on `/`,
+Hugo 8,165, Astro 3,351) with large run variance — the instabox
+numbers above are the ones to quote.
+
+What changed in astro-blood for this round: prerender-mode pages
+are page-cached automatically (no `cache_page` call needed);
+gzip variants are precompressed once when a response enters the
+page/static cache (`std.compress.gzip`, identity below 512 B);
+static files are cached in memory with ETag/304 after one disk
+read; the keep-alive loop is iterative with a 100,000-request cap
+(the old 10,000 cap churned connections at >50k rps: exactly 32
+dropped connections per run, now 0); prerender only writes
+loader files a page actually references; manifest hashes are
+16 hex chars. Verified on the example site: home 5,023 B ->
+2,037 B gzip, `If-None-Match` -> 304 (per-worker cache: a page
+embedding per-request data, like the example's request-id
+footer, has one variant per worker, so revalidation can land on
+a different variant and return 200 — correct, just less
+effective; deterministic pages are unaffected).
 
 ## Update 2026-12-31: equivalent sites, page cache, inline counter
 
