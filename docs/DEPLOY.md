@@ -48,7 +48,7 @@ curl -s http://127.0.0.1:4321/ | head
 ```
 
 The built-in server is a concurrent worker pool (`WORKERS` env,
-default 8) with HTTP/1.1 keep-alive; sessions/state are in-memory
+default 8) with HTTP/1.1 keep-alive; sessions persist via the session file (hashed tokens; see README Sessions), action state is in-memory
 and shared across workers but reset on restart. It does not
 terminate TLS — nginx in front (as above) handles that. For
 mostly-static sites the static adapter + any static host is still

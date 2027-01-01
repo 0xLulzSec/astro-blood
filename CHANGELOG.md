@@ -6,6 +6,29 @@ Test scratch is gitignored and removed from the repo.
 
 ## Unreleased — hardening/qc-pass (honest-limit fixes)
 
+- **CommonMark core + GFM markdown** in every mode (Blood-app,
+  static, dynamic): ATX closing sequences and empty headings,
+  spaced thematic breaks, tilde/longer fences, indented code,
+  loose/tight and ordered-start lists, lazy blockquotes,
+  reference titles on the next line, backslash escapes, entity
+  references, multi-backtick code spans, `_` intraword rules,
+  hard breaks, balanced link labels/destinations, escaped
+  table pipes, footnote continuations, CRLF. Raw HTML stays
+  escaped and URLs allowlisted (deliberate divergence).
+- **MDX imports, exports and safe expressions**: imports alias
+  registered/built-in components (no code is loaded),
+  `export const` defines variables, `{expressions}` in text,
+  children and props evaluate literals/variables/arithmetic/
+  logic/ternary/template literals; function calls and unknown
+  identifiers are rejected, never executed. Frontmatter fields
+  are expression variables.
+- **Persistent sessions**: Blood-app opt-in
+  `app.with_session_file(path)` and dynamic-mode default
+  (`.astro-cache/dynamic-sessions.tsv`, `persist_sessions` /
+  `session_file` config). Only SHA-256 token hashes are stored,
+  decoding is strict fail-closed, writes are atomic, and a new
+  login rotates the token and destroys the previous session.
+
 - **public/ symlink escape closed**: static serving, `/_image`,
   prerender copy/variant reads resolve root + candidate and
   require a regular file under the resolved root; dynamic

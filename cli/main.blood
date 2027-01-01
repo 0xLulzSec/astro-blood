@@ -18,7 +18,8 @@ namespace astro_cli
 //   mode (static = template site, dynamic = config-driven
 //   server site; both compile no site code), dynamic (site
 //   definition file, default site.dynamic), session_ttl,
-//   persist, store_file, layout, public, site_url,
+//   persist, store_file, persist_sessions, session_file,
+//   layout, public, site_url,
 //   codegen (false = manual routing,
 //   skip gen), compress_html,
 //   adapter_files, emit_404, emit_headers, emit_sitemap,
@@ -161,6 +162,10 @@ pub struct Config {
     pub session_ttl: str = "86400",
     pub persist: bool = true,
     pub store_file: str = ".astro-cache/dynamic-store.tsv",
+    // Sessions persist alongside stores (hashed tokens) unless
+    // persist_sessions=false; session_file overrides the path.
+    pub persist_sessions: bool = true,
+    pub session_file: str = ".astro-cache/dynamic-sessions.tsv",
     pub layout: str = "",
     pub public_dir: str = "public",
     pub site_url: str = "",
@@ -205,6 +210,8 @@ pub fn load_config(dir: str) -> Config needs { std.sys.Fs } {
         else if key == "session_ttl" { cfg.session_ttl = value }
         else if key == "persist" { cfg.persist = value != "false" && value != "0" }
         else if key == "store_file" { cfg.store_file = value }
+        else if key == "persist_sessions" { cfg.persist_sessions = value != "false" && value != "0" }
+        else if key == "session_file" { cfg.session_file = value }
         else if key == "layout" { cfg.layout = value }
         else if key == "public" { cfg.public_dir = value }
         else if key == "site_url" { cfg.site_url = value }

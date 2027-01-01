@@ -43,11 +43,14 @@ namespace astro_cli
 // {ok,message,errors} with 422 on validation failure — the
 // same contract as Blood-app actions. Sessions are the same
 // shape too: astro_session cookie (httpOnly, SameSite=Lax,
-// TTL), 32 CSPRNG bytes hex, in-memory store shared across
-// the worker pool, guards redirect when logged out.
+// TTL), 32 CSPRNG bytes hex, store shared across the worker
+// pool and persisted across restarts, guards redirect when
+// logged out.
 // Stores (action append targets) persist to a small TSV file
-// (.astro-cache/dynamic-store.tsv) so entries survive restarts;
-// sessions do not (same as Blood-app mode). This mode is a
+// (.astro-cache/dynamic-store.tsv) and sessions persist to
+// .astro-cache/dynamic-sessions.tsv (SHA-256 hashed tokens,
+// strict fail-closed decode; persist_sessions=false or
+// persist=false disables), so both survive restarts. This mode is a
 // declarative subset, not arbitrary server code: no custom
 // handlers/middleware/DB queries/i18n — sites that need those
 // use Blood-app mode and pay its compile. See README.
@@ -129,6 +132,8 @@ pub struct DynResponse {
     pub headers: Vec<(str, str)> = [],
     // store changed: caller rewrites the persistence file
     pub persist: bool = false,
+    // sessions changed: caller rewrites the session file
+    pub persist_sessions: bool = false,
 }
 
 pub struct DynContext {
@@ -994,7 +999,7 @@ pub fn dyn_handle(loaded: DynLoaded, mut state: DynState, method: str,
     let cookie_token: str = dyn_cookie(headers, "astro_session")
     let session_data: Vec<(str, str)> = []
     for session in state.sessions {
-        if !cookie_token.is_empty() && session.token == cookie_token {
+        if dyn_session_matches(session.token, cookie_token) {
             session_data = session.data.clone()
         }
     }
@@ -1176,7 +1181,7 @@ priv fn dyn_set_session(mut state: DynState, cookie_token: str,
     }
     let data: Vec<(str, str)> = []
     for session in state.sessions {
-        if !cookie_token.is_empty() && session.token == cookie_token {
+        if dyn_session_matches(session.token, cookie_token) {
             for pair in session.data {
                 if pair.0 != key { data.push(pair.clone()) }
             }
@@ -1185,7 +1190,8 @@ priv fn dyn_set_session(mut state: DynState, cookie_token: str,
     data.push((key.clone(), value.clone()))
     let kept: Vec<DynSession> = []
     for session in state.sessions {
-        if session.token != cookie_token && session.token != new_token {
+        if !dyn_session_matches(session.token, cookie_token)
+            && !dyn_session_matches(session.token, new_token) {
             kept.push(session.clone())
         }
     }
@@ -1257,10 +1263,13 @@ priv fn dyn_run_action(action: DynAction, mut state: DynState,
     if action.kind == "logout" {
         let kept: Vec<DynSession> = []
         for session in state.sessions {
-            if session.token != cookie_token { kept.push(session.clone()) }
+            if !dyn_session_matches(session.token, cookie_token) {
+                kept.push(session.clone())
+            }
         }
         state.sessions = kept
         let resp = dyn_action_result(true, "logged out", [], is_json, target)
+        resp.persist_sessions = true
         resp.headers.push(("set-cookie",
             "astro_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0"))
         return resp
@@ -1276,6 +1285,7 @@ priv fn dyn_run_action(action: DynAction, mut state: DynState,
             action.session_key, value, now, session_ttl) {
             .Some(cookie) => {
                 let resp = dyn_action_result(true, "saved", [], is_json, target)
+                resp.persist_sessions = true
                 if !cookie.is_empty() { resp.headers.push(("set-cookie", cookie)) }
                 return resp
             }
@@ -1307,6 +1317,7 @@ priv fn dyn_run_action(action: DynAction, mut state: DynState,
         action.session_key, username, now, session_ttl) {
         .Some(cookie) => {
             let resp = dyn_action_result(true, "logged in", [], is_json, target)
+            resp.persist_sessions = true
             if !cookie.is_empty() { resp.headers.push(("set-cookie", cookie)) }
             resp
         }
@@ -1357,6 +1368,156 @@ pub fn dyn_decode_stores(text: str, mut state: DynState) {
             state.stores.push((store_name, [entry]))
         }
     }
+}
+
+// ---- session persistence (hashed tokens, strict decode) ----
+// Same format and policy as astro.session_store_*: only the
+// SHA-256 hash of each token is written, a restored session's
+// token field is "sha256:<hash>", and any malformed content
+// rejects the whole file (no partial trust).
+
+pub fn dyn_session_hash(token: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    let bytes: Vec<u8> = []
+    for b in digest { bytes.push(b) }
+    std.enc.hex_str(bytes)
+}
+
+pub fn dyn_session_matches(stored: str, cookie_token: str) -> bool {
+    if stored.is_empty() || cookie_token.is_empty() { return false }
+    if stored.starts_with("sha256:") {
+        let want: str = stored[7..stored.len()].clone()
+        let actual: str = dyn_session_hash(cookie_token)
+        if actual.len() != want.len() { return false }
+        let diff: u64 = 0
+        let i: u64 = 0
+        while i < actual.len() {
+            if actual.byte(i) != want.byte(i) { diff += 1 }
+            i += 1
+        }
+        return diff == 0
+    }
+    stored == cookie_token
+}
+
+pub fn dyn_encode_sessions(state: DynState, now: u64) -> str {
+    let live: Vec<DynSession> = []
+    for session in state.sessions {
+        if session.token.is_empty() { continue }
+        if now > 0 && session.expires > 0 && session.expires <= now {
+            continue
+        }
+        live.push(session.clone())
+    }
+    let skip: u64 = if live.len() > DYN_MAX_SESSIONS {
+        live.len() - DYN_MAX_SESSIONS
+    } else { 0 }
+    let out: str = "astro-session-v1\n"
+    let index: u64 = 0
+    for session in live {
+        if index < skip { index += 1; continue }
+        index += 1
+        let hash: str = if session.token.starts_with("sha256:") {
+            session.token[7..session.token.len()].clone()
+        } else {
+            dyn_session_hash(session.token)
+        }
+        out.push("${hash}\t${session.expires}")
+        let pairs: u64 = 0
+        for pair in session.data {
+            if pairs >= 64 { break }
+            out.push("\t${dyn_url_encode(pair.0)}=${dyn_url_encode(pair.1)}")
+            pairs += 1
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// Replace state.sessions from a session file. Strict: a bad
+// header or any malformed line leaves state with NO sessions
+// (fail closed), never a partially trusted subset.
+pub fn dyn_decode_sessions(text: str, mut state: DynState, now: u64) {
+    let sessions: Vec<DynSession> = []
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() == 0 || lines[0].trim() != "astro-session-v1" {
+        state.sessions = []
+        return
+    }
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        i += 1
+        if line.trim().is_empty() { continue }
+        if sessions.len() >= DYN_MAX_SESSIONS {
+            state.sessions = []
+            return
+        }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 2 || parts.len() > 66 {
+            state.sessions = []
+            return
+        }
+        let hash: str = parts[0].clone()
+        if hash.len() != 64 {
+            state.sessions = []
+            return
+        }
+        let h: u64 = 0
+        while h < hash.len() {
+            let b: u8 = hash.byte(h)
+            let hex: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            if !hex {
+                state.sessions = []
+                return
+            }
+            h += 1
+        }
+        for existing in sessions {
+            if existing.token == "sha256:${hash}" {
+                state.sessions = []
+                return
+            }
+        }
+        let expires_text: str = parts[1].clone()
+        if expires_text.is_empty() || expires_text.len() > 12 {
+            state.sessions = []
+            return
+        }
+        let e: u64 = 0
+        while e < expires_text.len() {
+            let b: u8 = expires_text.byte(e)
+            if b < 48 || b > 57 {
+                state.sessions = []
+                return
+            }
+            e += 1
+        }
+        let expires: u64 = std.num.parse_u64(expires_text) ?? 0
+        let data: Vec<(str, str)> = []
+        let p: u64 = 2
+        while p < parts.len() {
+            let eq: u64 = try { parts[p].find("=")? }
+                catch { _ => parts[p].len() }
+            if eq >= parts[p].len() || eq == 0 {
+                state.sessions = []
+                return
+            }
+            let key: str = dyn_url_decode(parts[p][0..eq].clone())
+            let value: str = dyn_url_decode(
+                parts[p][eq + 1..parts[p].len()].clone())
+            if key.is_empty() || key.len() > 256 || value.len() > 8192 {
+                state.sessions = []
+                return
+            }
+            data.push((key, value))
+            p += 1
+        }
+        if now > 0 && expires > 0 && expires <= now { continue }
+        sessions.push(DynSession {
+            token: "sha256:${hash}", data, expires })
+    }
+    state.sessions = sessions
 }
 
 // ---- loading a site from disk ----
@@ -1708,6 +1869,14 @@ pub fn cmd_serve_dynamic(cfg: Config, port_text: str)
     let state = DynState { sessions: [], stores: [], counter: 0 }
     if cfg.persist {
         dyn_decode_stores(read_file(join(cfg.dir, cfg.store_file)), mut state)
+        if cfg.persist_sessions {
+            dyn_decode_sessions(
+                read_file(join(cfg.dir, cfg.session_file)),
+                mut state, dyn_unix_now())
+            if state.sessions.len() > 0 {
+                std.sys.Stdio.eprintln("astro-blood serve: restored ${state.sessions.len()} persistent session(s)")
+            }
+        }
     }
     let shared = std.sync.Shared.new_mutex(state)
     defer std.sync.Shared.release_mutex(move shared)
@@ -1904,6 +2073,16 @@ priv fn dyn_handle_conn(cfg: Config,
                     let _ = try {
                         std.sys.Fs.write_atomic(store_path,
                             std.bytes.of_str(dyn_encode_stores(store)))?
+                    } catch { _ => () }
+                }
+                if handled.persist_sessions && cfg.persist
+                    && cfg.persist_sessions {
+                    let session_path: str = join(cfg.dir, cfg.session_file)
+                    ensure_parent_dir(session_path)
+                    let _ = try {
+                        std.sys.Fs.write_atomic(session_path,
+                            std.bytes.of_str(
+                                dyn_encode_sessions(store, now)))?
                     } catch { _ => () }
                 }
                 handled

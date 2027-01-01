@@ -1067,15 +1067,17 @@ pub fn load_collection(dir: str, schema: Schema) -> (Vec<Entry>, Vec<str>) needs
 }
 
 // ------------------------------------------------------------------
-// Markdown renderer (GFM-flavoured): headings with anchor ids,
-// paragraphs, bold/italic/strikethrough, inline code, links, images,
-// ordered/unordered/nested/task lists, nested blockquotes, fenced
-// code with server-side syntax highlighting, GFM tables with
-// alignment, footnotes, hr, setext headings (=== / ---),
-// reference-style links ([text][id] + [id]: url definitions),
-// autolinks (<https://...>) and bare URLs. Input is escaped;
-// markup is generated, never passed through. Not a full
-// CommonMark implementation: no raw HTML blocks.
+// Markdown renderer: CommonMark core + GFM extensions (tables,
+// task lists, strikethrough, footnotes, bare-URL autolinks).
+// Headings with anchor ids, paragraphs, emphasis, code spans,
+// links/images (inline, reference, shortcut, autolink), lists
+// (nested, loose/tight, ordered start, task), blockquotes (lazy
+// continuation), fenced (``` / ~~~) and indented code with
+// server-side syntax highlighting, thematic breaks, setext
+// headings, backslash escapes, entity references, hard/soft
+// breaks. One deliberate divergence from CommonMark for safety:
+// raw HTML (block and inline) is escaped, never passed through,
+// and link/image URLs are allowlisted (md_safe_url).
 // ------------------------------------------------------------------
 
 priv fn md_slug(text: str) -> str {
@@ -1269,6 +1271,184 @@ priv fn md_bare_url(rest: str) -> (str, u64) {
     (url.clone(), url.len())
 }
 
+
+priv fn md_is_punct(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64)
+        || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn md_utf8_of(code: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    if code < 128 {
+        out.push_byte(code.to_u8())
+    } else if code < 2048 {
+        out.push_byte((192 + code / 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    } else if code < 65536 {
+        out.push_byte((224 + code / 4096).to_u8())
+        out.push_byte((128 + (code / 64) % 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    } else {
+        out.push_byte((240 + code / 262144).to_u8())
+        out.push_byte((128 + (code / 4096) % 64).to_u8())
+        out.push_byte((128 + (code / 64) % 64).to_u8())
+        out.push_byte((128 + code % 64).to_u8())
+    }
+    out.to_str() ?? "�".clone()
+}
+
+// Entity reference at the start of rest ("&copy;", "&#169;",
+// "&#xA9;"): (decoded text, consumed bytes), ("", 0) when not a
+// valid entity. Invalid code points become U+FFFD (CommonMark).
+// The decoded text is escaped by the caller like any text, so
+// &lt;script&gt; can never become markup.
+priv fn md_entity(rest: str) -> (str, u64) {
+    if !rest.starts_with("&") { return ("", 0) }
+    let semi: u64 = try { rest.find(";")? } catch { _ => rest.len() }
+    if semi >= rest.len() || semi < 2 || semi > 32 { return ("", 0) }
+    let body: str = rest[1..semi].clone()
+    if body.starts_with("#") {
+        let digits: str = body[1..body.len()].clone()
+        let hex: bool = digits.starts_with("x") || digits.starts_with("X")
+        let num_text: str = if hex { digits[1..digits.len()].clone() } else { digits }
+        if num_text.is_empty() || num_text.len() > 8 { return ("", 0) }
+        let value: u64 = 0
+        let i: u64 = 0
+        while i < num_text.len() {
+            let b: u8 = num_text.byte(i)
+            let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+                else if hex && b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if hex && b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { return ("", 0) }
+            value = value * (if hex { 16 } else { 10 }) + digit
+            if value > 1114111 { value = 1114112 }
+            i += 1
+        }
+        if value == 0 || value > 1114111
+            || (value >= 55296 && value <= 57343) {
+            return ("�", semi + 1)
+        }
+        return (md_utf8_of(value), semi + 1)
+    }
+    let named: Vec<(str, str)> = [
+        ("amp", "&"), ("lt", "<"), ("gt", ">"), ("quot", "\""),
+        ("apos", "'"), ("nbsp", " "), ("copy", "©"), ("reg", "®"),
+        ("trade", "™"), ("hellip", "…"), ("mdash", "—"), ("ndash", "–"),
+        ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“"), ("rdquo", "”"),
+        ("laquo", "«"), ("raquo", "»"), ("times", "×"), ("divide", "÷"),
+        ("plusmn", "±"), ("deg", "°"), ("micro", "µ"), ("para", "¶"),
+        ("sect", "§"), ("middot", "·"), ("bull", "•"), ("dagger", "†"),
+        ("permil", "‰"), ("prime", "′"), ("Prime", "″"), ("larr", "←"),
+        ("uarr", "↑"), ("rarr", "→"), ("darr", "↓"), ("harr", "↔"),
+        ("alpha", "α"), ("beta", "β"), ("gamma", "γ"), ("pi", "π"),
+        ("omega", "ω"), ("infin", "∞"), ("ne", "≠"), ("le", "≤"),
+        ("ge", "≥"), ("minus", "−"), ("lowast", "∗"), ("radic", "√"),
+        ("prop", "∝"), ("part", "∂"), ("exist", "∃"), ("empty", "∅"),
+        ("nabla", "∇"), ("isin", "∈"), ("notin", "∉"), ("prod", "∏"),
+        ("sum", "∑"), ("euro", "€"), ("pound", "£"), ("yen", "¥"),
+        ("cent", "¢"), ("curren", "¤"), ("brvbar", "¦"), ("uml", "¨"),
+        ("ordf", "ª"), ("ordm", "º"), ("iexcl", "¡"), ("iquest", "¿"),
+        ("szlig", "ß"), ("agrave", "à"), ("aacute", "á"), ("eacute", "é"),
+        ("egrave", "è"), ("ccedil", "ç"), ("ntilde", "ñ"), ("ouml", "ö"),
+        ("uuml", "ü"), ("auml", "ä"), ("aring", "å"), ("oslash", "ø"),
+        ("ae", "æ"), ("oe", "œ"), ("OElig", "Œ"), ("AElig", "Æ"),
+        ("check", "✓"), ("cross", "✗"), ("star", "★"), ("heart", "♥"),
+    ]
+    for pair in named {
+        if pair.0 == body { return (pair.1.clone(), semi + 1) }
+    }
+    ("", 0)
+}
+
+// Code span at the start of rest: a run of N backticks closed by
+// a run of exactly N. (content, consumed), ("", 0) when unclosed.
+// Line endings become spaces; one leading+trailing space is
+// stripped when both are present and content is not all spaces.
+priv fn md_code_span(rest: str) -> (str, u64) {
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == 96 { n += 1 }
+    if n == 0 { return ("", 0) }
+    let i: u64 = n
+    while i < rest.len() {
+        if rest.byte(i) == 96 {
+            let run: u64 = 0
+            while i + run < rest.len() && rest.byte(i + run) == 96 {
+                run += 1
+            }
+            if run == n {
+                let content: str = rest[n..i].clone()
+                content = std.text.replace(content, "\n", " ")
+                if content.len() >= 2 && content.starts_with(" ")
+                    && content.ends_with(" ")
+                    && !content.trim().is_empty() {
+                    content = content[1..content.len() - 1].clone()
+                }
+                return (content, i + run)
+            }
+            i += run
+        } else {
+            i += 1
+        }
+    }
+    ("", 0)
+}
+
+// Plain-text form of a link label for image alt text: markup
+// characters removed, text kept.
+priv fn md_plain_text(label: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < label.len() {
+        let b: u8 = label.byte(i)
+        if b == 92 && i + 1 < label.len() && md_is_punct(label.byte(i + 1)) {
+            out.push(label[i + 1..i + 2].clone())
+            i += 2
+            continue
+        }
+        if b == 42 || b == 95 || b == 96 || b == 126 {
+            i += 1
+            continue
+        }
+        let step: u64 = md_char_len(b)
+        out.push(label[i..i + step].clone())
+        i += step
+    }
+    out
+}
+
+// Find a closing emphasis marker in tail: the first occurrence
+// whose preceding byte is not whitespace (right-flanking) and,
+// for "_", that is not intraword (alnum on both sides).
+// Returns tail.len() when there is no valid closer.
+priv fn md_em_close(tail: str, marker: str) -> u64 {
+    let from: u64 = 0
+    while from < tail.len() {
+        let at: u64 = try { tail[from..tail.len()].find(marker)? }
+            catch { _ => tail.len() }
+        if at >= tail.len() - from { return tail.len() }
+        let pos: u64 = from + at
+        if pos == 0 { from = pos + 1; continue }
+        let prev: u8 = tail.byte(pos - 1)
+        if prev == 32 || prev == 9 || prev == 10 {
+            from = pos + 1
+            continue
+        }
+        if marker.starts_with("_") {
+            let after: u64 = pos + marker.len()
+            if after < tail.len() && md_is_word_byte(tail.byte(after))
+                && md_is_word_byte(prev) {
+                from = pos + 1
+                continue
+            }
+        }
+        // A longer run than the marker (e.g. "***" closing "**")
+        // still closes; the leftover marker is handled by the
+        // caller's outer scan only when it starts a new span.
+        return pos
+    }
+    tail.len()
+}
+
 // Inline renderer: single scan, code spans protected from markup.
 // allow_links is false inside a link label (no nested <a>).
 priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool) -> str {
@@ -1276,25 +1456,76 @@ priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool)
     let i: u64 = 0
     while i < text.len() {
         let rest: str = text[i..text.len()].clone()
-        if rest.starts_with("`") {
-            let tail: str = rest[1..rest.len()].clone()
-            let close: u64 = try { tail.find("`")? } catch { _ => tail.len() }
-            if close < tail.len() {
-                out.push("<code>${esc(tail[0..close].clone())}</code>")
-                i += close + 2
+        // Hard break: backslash before a line ending, or 2+
+        // spaces before a line ending. Soft break: the newline.
+        if rest.starts_with("\\\n") {
+            out.push("<br>")
+            i += 2
+            while i < text.len() && (text.byte(i) == 32 || text.byte(i) == 9) {
+                i += 1
+            }
+            continue
+        }
+        if rest.starts_with("\n") {
+            out.push("\n")
+            i += 1
+            continue
+        }
+        if rest.byte(0) == 32 {
+            let spaces: u64 = 0
+            while spaces < rest.len() && rest.byte(spaces) == 32 {
+                spaces += 1
+            }
+            if spaces >= 2 && spaces < rest.len() && rest.byte(spaces) == 10 {
+                out.push("<br>")
+                i += spaces + 1
+                while i < text.len()
+                    && (text.byte(i) == 32 || text.byte(i) == 9) {
+                    i += 1
+                }
                 continue
             }
+        }
+        // Backslash escape of ASCII punctuation.
+        if rest.starts_with("\\") && rest.len() > 1
+            && md_is_punct(rest.byte(1)) {
+            out.push(esc(rest[1..2].clone()))
+            i += 2
+            continue
+        }
+        // Entity reference (decoded, then escaped as text).
+        if rest.starts_with("&") {
+            let entity = md_entity(rest)
+            if entity.1 > 0 {
+                out.push(esc(entity.0))
+                i += entity.1
+                continue
+            }
+        }
+        if rest.starts_with("`") {
+            let span = md_code_span(rest)
+            if span.1 > 0 {
+                out.push("<code>${esc(span.0)}</code>")
+                i += span.1
+                continue
+            }
+            // Unclosed run is literal backticks.
+            let run: u64 = 0
+            while run < rest.len() && rest.byte(run) == 96 { run += 1 }
+            out.push(rest[0..run].clone())
+            i += run
+            continue
         }
         if allow_links && rest.starts_with("![") {
             let parsed = md_link_parts(rest[1..rest.len()].clone())
             if parsed.0 {
-                out.push("<img src=\"${esc(md_safe_url(parsed.2))}\" alt=\"${esc(parsed.1)}\"${md_title_attr(parsed.4)} loading=\"lazy\">")
+                out.push("<img src=\"${esc(md_safe_url(parsed.2))}\" alt=\"${esc(md_plain_text(parsed.1))}\"${md_title_attr(parsed.4)} loading=\"lazy\">")
                 i += parsed.3 + 1
                 continue
             }
             let ref = md_ref_link(rest[1..rest.len()].clone(), refs)
             if ref.0 {
-                out.push("<img src=\"${esc(md_safe_url(ref.2))}\" alt=\"${esc(ref.1)}\"${md_title_attr(ref.3)} loading=\"lazy\">")
+                out.push("<img src=\"${esc(md_safe_url(ref.2))}\" alt=\"${esc(md_plain_text(ref.1))}\"${md_title_attr(ref.3)} loading=\"lazy\">")
                 i += ref.4 + 1
                 continue
             }
@@ -1323,7 +1554,8 @@ priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool)
                 continue
             }
         }
-        // Autolink <https://...> / <mailto:...> / <user@example.com>.
+        // Autolink <scheme:...> / <user@example.com>. The scheme
+        // must still pass the URL allowlist to become a link.
         if allow_links && rest.starts_with("<") {
             let close: u64 = try { rest.find(">")? } catch { _ => rest.len() }
             if close < rest.len() && close > 1 {
@@ -1334,8 +1566,10 @@ priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool)
                 let at: u64 = try { inner.find("@")? } catch { _ => inner.len() }
                 let is_mail: bool = !is_url && at > 0 && at < inner.len()
                     && inner[at..inner.len()].contains(".")
-                    && !inner.contains(" ") && !inner.ends_with(".")
-                if (is_url || is_mail) && !inner.contains(" ") {
+                    && !inner.contains(" ") && !inner.contains("<")
+                    && !inner.ends_with(".")
+                if (is_url || is_mail) && !inner.contains(" ")
+                    && !inner.contains("\n") {
                     let href: str = if is_mail { "mailto:${inner}" } else { inner.clone() }
                     out.push("<a href=\"${esc(md_safe_url(href))}\">${esc(inner)}</a>")
                     i += close + 1
@@ -1360,25 +1594,49 @@ priv fn inline_md_refs(text: str, refs: Vec<(str, str, str)>, allow_links: bool)
                 }
             }
         }
-        if rest.starts_with("**") || rest.starts_with("~~") {
-            let marker: str = rest[0..2].clone()
-            let tail: str = rest[2..rest.len()].clone()
-            let close: u64 = try { tail.find(marker)? } catch { _ => tail.len() }
-            if close < tail.len() && close > 0 {
-                let tag: str = if marker == "**" { "strong" } else { "del" }
-                out.push("<${tag}>${inline_md_refs(tail[0..close].clone(), refs, allow_links)}</${tag}>")
-                i += close + 4
-                continue
+        // Emphasis: ***x*** / ___x___ (strong+em), **x** / __x__
+        // (strong), ~~x~~ (GFM del), *x* / _x_ (em). "_" never
+        // opens or closes intraword (foo_bar_baz stays literal);
+        // an opener followed by whitespace does not open.
+        let marker: str = ""
+        let tags: str = ""
+        for candidate in ["***", "___", "**", "__", "~~", "*", "_"] {
+            if rest.starts_with(candidate) {
+                marker = candidate.clone()
+                break
             }
         }
-        if rest.starts_with("*") && rest.len() > 2 {
-            let tail: str = rest[1..rest.len()].clone()
-            let close: u64 = try { tail.find("*")? } catch { _ => tail.len() }
-            if close < tail.len() && close > 0 {
-                out.push("<em>${inline_md_refs(tail[0..close].clone(), refs, allow_links)}</em>")
-                i += close + 2
-                continue
+        if !marker.is_empty() && rest.len() > marker.len() {
+            let after_b: u8 = rest.byte(marker.len())
+            let opens: bool = after_b != 32 && after_b != 9 && after_b != 10
+            if marker.starts_with("_") && i > 0
+                && md_is_word_byte(text.byte(i - 1))
+                && md_is_word_byte(after_b) {
+                opens = false
             }
+            if opens {
+                let tail: str = rest[marker.len()..rest.len()].clone()
+                let close: u64 = md_em_close(tail, marker)
+                if close < tail.len() && close > 0 {
+                    let inner: str = inline_md_refs(
+                        tail[0..close].clone(), refs, allow_links)
+                    if marker == "***" || marker == "___" {
+                        out.push("<strong><em>${inner}</em></strong>")
+                    } else if marker == "**" || marker == "__" {
+                        out.push("<strong>${inner}</strong>")
+                    } else if marker == "~~" {
+                        out.push("<del>${inner}</del>")
+                    } else {
+                        out.push("<em>${inner}</em>")
+                    }
+                    i += marker.len() + close + marker.len()
+                    continue
+                }
+            }
+            // Not emphasis: emit the marker literally.
+            out.push(esc(marker))
+            i += marker.len()
+            continue
         }
         let step: u64 = md_char_len(text.byte(i))
         out.push(esc(rest[0..step].clone()))
@@ -1392,31 +1650,103 @@ priv fn inline_md(text: str) -> str {
 }
 
 // Parse "[label](url)", "[label](<url> \"title\")" at the start of s.
+// The label may contain balanced nested brackets and escapes;
+// the destination may contain balanced parentheses (or be an
+// angle-bracket destination containing spaces/parens), and an
+// optional title in "...", '...' or (...).
 // Returns (ok, label, url, consumed_bytes, title).
 priv fn md_link_parts(s: str) -> (bool, str, str, u64, str) {
     if !s.starts_with("[") { return (false, "", "", 0, "") }
-    let after: str = s[1..s.len()].clone()
-    let mid: u64 = try { after.find("](")? } catch { _ => after.len() }
-    if mid >= after.len() { return (false, "", "", 0, "") }
-    let label: str = after[0..mid].clone()
-    let url_rest: str = after[mid + 2..after.len()].clone()
-    let close: u64 = try { url_rest.find(")")? } catch { _ => url_rest.len() }
-    if close >= url_rest.len() { return (false, "", "", 0, "") }
-    // Angle-bracket destinations may contain ')' (and spaces):
-    // "[x](<javascript:alert(1)>)" ends at the ')' after '>', not
-    // the one inside the brackets. Without this the destination
-    // is misparsed and never reaches the URL allowlist as a
-    // javascript: URL.
-    if url_rest.trim().starts_with("<") {
-        let gt: u64 = try { url_rest.find(">")? } catch { _ => url_rest.len() }
-        if gt < url_rest.len() {
-            let tail: str = url_rest[gt..url_rest.len()].clone()
-            let paren: u64 = try { tail.find(")")? } catch { _ => tail.len() }
-            if paren < tail.len() { close = gt + paren }
+    // Balanced label scan.
+    let depth: u64 = 0
+    let i: u64 = 0
+    let label_end: u64 = s.len()
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92 && i + 1 < s.len() { i += 2; continue }
+        if b == 96 {
+            // Code span inside the label: brackets there are text.
+            let span = md_code_span(s[i..s.len()].clone())
+            if span.1 > 0 { i += span.1; continue }
         }
+        if b == 91 { depth += 1 }
+        if b == 93 {
+            depth -= 1
+            if depth == 0 { label_end = i; break }
+        }
+        i += 1
     }
-    let dest = md_parse_dest(url_rest[0..close].trim().clone())
-    (true, label, dest.0, mid + close + 4, dest.1)
+    if label_end >= s.len() { return (false, "", "", 0, "") }
+    let label: str = s[1..label_end].clone()
+    let after: str = s[label_end + 1..s.len()].clone()
+    if !after.starts_with("(") { return (false, "", "", 0, "") }
+    let inner: str = after[1..after.len()].clone()
+    // Destination scan: angle form ends at ">", bare form is a
+    // run with balanced parens and no unescaped space/control.
+    let trimmed: str = inner.trim().clone()
+    let lead_ws: u64 = 0
+    while lead_ws < inner.len()
+        && (inner.byte(lead_ws) == 32 || inner.byte(lead_ws) == 9
+            || inner.byte(lead_ws) == 10) {
+        lead_ws += 1
+    }
+    let dest_end: u64 = inner.len()
+    if trimmed.starts_with("<") {
+        let gt: u64 = try { inner.find(">")? } catch { _ => inner.len() }
+        if gt >= inner.len() { return (false, "", "", 0, "") }
+        dest_end = gt + 1
+        // Optional title, then the closing paren.
+        let tail: str = inner[dest_end..inner.len()].clone()
+        let close: u64 = try { tail.find(")")? } catch { _ => tail.len() }
+        if close >= tail.len() { return (false, "", "", 0, "") }
+        let between: str = tail[0..close].trim().clone()
+        if !between.is_empty() && md_parse_title(between).is_empty()
+            && between != "\"\"" && between != "''" {
+            return (false, "", "", 0, "")
+        }
+        let url: str = inner[lead_ws + 1..gt].clone()
+        return (true, label, url, label_end + 2 + dest_end + close + 1,
+            md_parse_title(between))
+    }
+    let j: u64 = lead_ws
+    let parens: u64 = 0
+    while j < inner.len() {
+        let b: u8 = inner.byte(j)
+        if b == 92 && j + 1 < inner.len() { j += 2; continue }
+        if b == 40 { parens += 1 }
+        if b == 41 {
+            if parens == 0 { break }
+            parens -= 1
+        }
+        if (b == 32 || b == 9 || b == 10) && parens == 0 { break }
+        // Control bytes stay in the destination so the URL
+        // allowlist sees (and neutralizes) the obfuscated
+        // scheme instead of the text leaking literally.
+        j += 1
+    }
+    let url: str = inner[lead_ws..j].clone()
+    // Optional title then ")".
+    let tail: str = inner[j..inner.len()].clone()
+    let close: u64 = try { tail.find(")")? } catch { _ => tail.len() }
+    if close >= tail.len() { return (false, "", "", 0, "") }
+    let between: str = tail[0..close].trim().clone()
+    if !between.is_empty() && md_parse_title(between).is_empty()
+        && between != "\"\"" && between != "''" && between != "()" {
+        // Not a title. A dangerous-scheme destination with
+        // spaces (data:image/svg+xml,<svg onload=...>) must
+        // still reach the URL allowlist and become "#", never
+        // literal text carrying the payload; anything else is
+        // simply not a link (CommonMark).
+        if inner.contains(":")
+            && md_safe_url(std.text.replace(
+                std.text.replace(inner.trim(), "\t", ""), " ", "")) == "#" {
+            return (true, label, inner[lead_ws..j + close].clone(),
+                label_end + 2 + j + close + 1, "")
+        }
+        return (false, "", "", 0, "")
+    }
+    (true, label, url, label_end + 2 + j + close + 1,
+        md_parse_title(between))
 }
 
 // Split a link destination into (url, title): "url", "<url>",
@@ -1458,48 +1788,89 @@ priv fn md_parse_title(text: str) -> str {
 
 // Parse a reference link at the start of s: "[text][id]",
 // "[text][]" (collapsed) or "[id]" (shortcut, only when defined).
+// The label may contain balanced nested brackets.
 // Returns (ok, label, url, title, consumed_bytes). Unknown ids are
 // not links; the caller leaves the source text literal.
 priv fn md_ref_link(s: str, refs: Vec<(str, str, str)>) -> (bool, str, str, str, u64) {
     if !s.starts_with("[") { return (false, "", "", "", 0) }
-    let after: str = s[1..s.len()].clone()
-    let close: u64 = try { after.find("]")? } catch { _ => after.len() }
-    if close >= after.len() || close == 0 { return (false, "", "", "", 0) }
-    let label: str = after[0..close].clone()
-    let rest: str = after[close + 1..after.len()].clone()
+    let depth: u64 = 0
+    let i: u64 = 0
+    let close: u64 = s.len()
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92 && i + 1 < s.len() { i += 2; continue }
+        if b == 91 { depth += 1 }
+        if b == 93 {
+            depth -= 1
+            if depth == 0 { close = i; break }
+        }
+        i += 1
+    }
+    if close >= s.len() || close == 0 { return (false, "", "", "", 0) }
+    let label: str = s[1..close].clone()
+    let rest: str = s[close + 1..s.len()].clone()
     if rest.starts_with("[") {
         let id_close: u64 = try { rest.find("]")? } catch { _ => rest.len() }
         if id_close < rest.len() {
             let id: str = rest[1..id_close].clone()
             let want: str = if id.trim().is_empty() { label.clone() } else { id }
             match md_ref_lookup(refs, want) {
-                .Some(found) => return (true, label, found.0, found.1, close + id_close + 3),
+                .Some(found) => return (true, label, found.0, found.1, close + id_close + 2),
                 .None => return (false, "", "", "", 0),
             }
         }
     }
     match md_ref_lookup(refs, label) {
-        .Some(found) => (true, label, found.0, found.1, close + 2),
+        .Some(found) => (true, label, found.0, found.1, close + 1),
         .None => (false, "", "", "", 0),
     }
 }
 
 // Parse a reference definition line "[id]: url \"title\"".
-// Returns .Some((normalized id, url, title)).
+// Returns .Some((normalized id, url, title)). Strict: after the
+// destination only an optional title may follow, so prose like
+// "[note]: some words here" is a paragraph, not a definition.
+// Up to 3 leading spaces are allowed (4+ is indented code).
 priv fn md_ref_definition(line: str) -> Option<(str, str, str)> {
+    let indent: u64 = 0
+    while indent < line.len() && line.byte(indent) == 32 { indent += 1 }
+    if indent > 3 { return .None }
     let trimmed: str = line.trim().clone()
     if !trimmed.starts_with("[") || trimmed.starts_with("[^") { return .None }
     let close: u64 = try { trimmed.find("]:")? } catch { _ => trimmed.len() }
     if close >= trimmed.len() || close <= 1 { return .None }
     let id: str = trimmed[1..close].clone()
+    if id.contains("[") { return .None }
     let dest_text: str = trimmed[close + 2..trimmed.len()].trim().clone()
     if dest_text.is_empty() { return .None }
     let dest = md_parse_dest(dest_text)
     if dest.0.is_empty() { return .None }
-    // A leftover that is neither url nor title means this is not a
-    // definition (e.g. "[note]: some prose here" still parses as a
-    // definition with url "some" in CommonMark; keep that).
+    // Reconstruct what md_parse_dest consumed; anything else
+    // left over means this was not a definition.
+    if dest.1.is_empty() && dest_text != dest.0
+        && dest_text != "<${dest.0}>" {
+        return .None
+    }
+    // md_parse_dest returns the whole text when the remainder
+    // is not a title; a bare destination never contains spaces.
+    if !dest_text.starts_with("<") && dest.0.contains(" ") {
+        return .None
+    }
     .Some((md_ref_norm(id), dest.0, dest.1))
+}
+
+// A title alone on a line (reference definition continuation):
+// "\"title\"", "'title'" or "(title)", up to 3 leading spaces.
+priv fn md_ref_title_line(line: str) -> Option<str> {
+    let indent: u64 = 0
+    while indent < line.len() && line.byte(indent) == 32 { indent += 1 }
+    if indent > 3 { return .None }
+    let trimmed: str = line.trim().clone()
+    let title: str = md_parse_title(trimmed)
+    if title.is_empty() && trimmed != "\"\"" && trimmed != "''" {
+        return .None
+    }
+    .Some(title)
 }
 
 // --- syntax highlighting -------------------------------------------
@@ -1593,25 +1964,142 @@ pub fn highlight_code(code: str, lang: str) -> str {
 
 // --- block renderer --------------------------------------------------
 
-priv fn md_heading_level(line: str) -> u64 {
-    let n: u64 = 0
-    while n < line.len() && line.byte(n) == 35 && n < 6 {
-        n += 1
+// Leading indent in columns (tab counts as 4).
+priv fn md_indent(line: str) -> u64 {
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 32 { cols += 1; i += 1 }
+        else if line.byte(i) == 9 { cols += 4; i += 1 }
+        else { break }
     }
-    if n > 0 && n < line.len() && line.byte(n) == 32 { return n }
+    cols
+}
+
+// Strip up to `cols` columns of leading indent.
+priv fn md_dedent(line: str, cols: u64) -> str {
+    let removed: u64 = 0
+    let i: u64 = 0
+    while i < line.len() && removed < cols {
+        if line.byte(i) == 32 { removed += 1; i += 1 }
+        else if line.byte(i) == 9 { removed += 4; i += 1 }
+        else { break }
+    }
+    line[i..line.len()].clone()
+}
+
+// ATX heading level (1-6) or 0: up to 3 leading spaces, 1-6 '#',
+// then a space/tab or end of line ("#" alone is an empty h1).
+priv fn md_heading_level(line: str) -> u64 {
+    if md_indent(line) > 3 { return 0 }
+    let rest: str = md_dedent(line, 3)
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == 35 { n += 1 }
+    if n == 0 || n > 6 { return 0 }
+    if n == rest.len() { return n }
+    let b: u8 = rest.byte(n)
+    if b == 32 || b == 9 { return n }
     0
+}
+
+// Heading text: content after the opening #'s, closing sequence
+// (" ##") removed, trimmed.
+priv fn md_heading_text(line: str, level: u64) -> str {
+    let rest: str = md_dedent(line, 3)
+    let text: str = if level < rest.len() {
+        rest[level..rest.len()].trim().clone()
+    } else { "".clone() }
+    // Closing sequence: trailing #'s preceded by a space, or the
+    // whole text being #'s.
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == 35 { end -= 1 }
+    if end < text.len() && (end == 0 || text.byte(end - 1) == 32
+        || text.byte(end - 1) == 9) {
+        text = text[0..end].trim().clone()
+    }
+    text
+}
+
+// Fenced code opener: (fence_char, run_length, info) with
+// run_length 0 when not a fence. Up to 3 leading spaces; a
+// backtick fence's info string may not contain backticks.
+priv fn md_fence_open(line: str) -> (u8, u64, str) {
+    if md_indent(line) > 3 { return (0, 0, "") }
+    let rest: str = md_dedent(line, 3)
+    if rest.is_empty() { return (0, 0, "") }
+    let ch: u8 = rest.byte(0)
+    if ch != 96 && ch != 126 { return (0, 0, "") }
+    let run: u64 = 0
+    while run < rest.len() && rest.byte(run) == ch { run += 1 }
+    if run < 3 { return (0, 0, "") }
+    let info: str = rest[run..rest.len()].trim().clone()
+    if ch == 96 && info.contains("`") { return (0, 0, "") }
+    (ch, run, info)
+}
+
+priv fn md_fence_close(line: str, ch: u8, run: u64) -> bool {
+    if md_indent(line) > 3 { return false }
+    let rest: str = md_dedent(line, 3)
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == ch { n += 1 }
+    if n < run { return false }
+    rest[n..rest.len()].trim().is_empty()
+}
+
+// First word of a fence info string (the language), sanitized
+// to a class-safe token.
+priv fn md_fence_lang(info: str) -> str {
+    let first: str = info.split(" ")[0].clone()
+    let out: str = ""
+    let i: u64 = 0
+    while i < first.len() {
+        let b: u8 = first.byte(i)
+        if md_is_word_byte(b) || b == 45 || b == 43 || b == 46 || b == 35 {
+            out.push(first[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
 }
 
 priv fn md_table_cells(line: str) -> Vec<str> {
     let trimmed: str = line.trim().clone()
     if trimmed.starts_with("|") { trimmed = trimmed[1..trimmed.len()].clone() }
-    if trimmed.ends_with("|") && trimmed.len() > 0 {
+    if trimmed.ends_with("|") && !trimmed.ends_with("\\|")
+        && trimmed.len() > 0 {
         trimmed = trimmed[0..trimmed.len() - 1].clone()
     }
+    // Split on unescaped pipes outside code spans; \| is a
+    // literal pipe in the cell.
     let cells: Vec<str> = []
-    for cell in trimmed.split("|") {
-        cells.push(cell.trim().clone())
+    let cell: str = ""
+    let i: u64 = 0
+    while i < trimmed.len() {
+        let b: u8 = trimmed.byte(i)
+        if b == 92 && i + 1 < trimmed.len() && trimmed.byte(i + 1) == 124 {
+            cell.push("|")
+            i += 2
+            continue
+        }
+        if b == 96 {
+            let span = md_code_span(trimmed[i..trimmed.len()].clone())
+            if span.1 > 0 {
+                cell.push(trimmed[i..i + span.1].clone())
+                i += span.1
+                continue
+            }
+        }
+        if b == 124 {
+            cells.push(cell.trim().clone())
+            cell = ""
+            i += 1
+            continue
+        }
+        let step: u64 = md_char_len(b)
+        cell.push(trimmed[i..i + step].clone())
+        i += step
     }
+    cells.push(cell.trim().clone())
     move cells
 }
 
@@ -1621,7 +2109,7 @@ priv fn md_is_table_sep(line: str) -> bool {
         let c: str = cell.clone()
         if c.starts_with(":") { c = c[1..c.len()].clone() }
         if c.ends_with(":") && c.len() > 0 { c = c[0..c.len() - 1].clone() }
-        if c.len() < 3 { return false }
+        if c.is_empty() { return false }
         let i: u64 = 0
         while i < c.len() {
             if c.byte(i) != 45 { return false }
@@ -1640,82 +2128,182 @@ priv fn md_align(cell: str) -> str {
     ""
 }
 
-// List item: returns (indent_level, ordered, task_state, text)
-// task_state: "" none, "open", "done". indent -1 = not a list item
-// (encoded as level 99).
-priv fn md_list_item(line: str) -> (u64, bool, str, str) {
-    let indent: u64 = 0
-    while indent < line.len() && line.byte(indent) == 32 {
-        indent += 1
-    }
-    let rest: str = line[indent..line.len()].clone()
-    let level: u64 = indent / 2
-    if rest.starts_with("- ") || rest.starts_with("* ") {
-        let text: str = rest[2..rest.len()].clone()
-        if text.starts_with("[ ] ") {
-            return (level, false, "open", text[4..text.len()].clone())
+// List marker at the start of a line. Returns (indent, ordered,
+// start_number, content_indent, text, kind) where kind is the
+// bullet char ("-", "+", "*") or ordered delimiter ("." / ")").
+// indent 999 = not a list item. Marker must be followed by
+// 1-4 spaces (or end of line for an empty item); 5+ spaces or a
+// thematic break ("- - -") is not a list item.
+priv fn md_list_marker(line: str) -> (u64, bool, u64, u64, str, str) {
+    let indent: u64 = md_indent(line)
+    let rest: str = md_dedent(line, indent)
+    if rest.is_empty() { return (999, false, 0, 0, "", "") }
+    let first: u8 = rest.byte(0)
+    let ordered: bool = false
+    let start: u64 = 0
+    let marker_len: u64 = 0
+    let kind: str = ""
+    if first == 45 || first == 43 || first == 42 {
+        if md_is_hr(line) { return (999, false, 0, 0, "", "") }
+        marker_len = 1
+        kind = rest[0..1].clone()
+    } else if first >= 48 && first <= 57 {
+        let d: u64 = 0
+        while d < rest.len() && rest.byte(d) >= 48 && rest.byte(d) <= 57 {
+            d += 1
         }
-        if text.starts_with("[x] ") || text.starts_with("[X] ") {
-            return (level, false, "done", text[4..text.len()].clone())
+        if d == 0 || d > 9 || d >= rest.len() {
+            return (999, false, 0, 0, "", "")
         }
-        return (level, false, "", text)
+        let delim: u8 = rest.byte(d)
+        if delim != 46 && delim != 41 {
+            return (999, false, 0, 0, "", "")
+        }
+        ordered = true
+        start = std.num.parse_u64(rest[0..d].clone()) ?? 0
+        marker_len = d + 1
+        kind = rest[d..d + 1].clone()
+    } else {
+        return (999, false, 0, 0, "", "")
     }
-    // Ordered: digits then ". "
-    let d: u64 = 0
-    while d < rest.len() && rest.byte(d) >= 48 && rest.byte(d) <= 57 {
-        d += 1
+    let after: str = rest[marker_len..rest.len()].clone()
+    if after.trim().is_empty() {
+        return (indent, ordered, start, indent + marker_len + 1, "", kind)
     }
-    if d > 0 && d + 1 < rest.len() && rest.byte(d) == 46 && rest.byte(d + 1) == 32 {
-        return (level, true, "", rest[d + 2..rest.len()].clone())
+    let spaces: u64 = 0
+    let space_bytes: u64 = 0
+    while space_bytes < after.len()
+        && (after.byte(space_bytes) == 32 || after.byte(space_bytes) == 9) {
+        spaces += if after.byte(space_bytes) == 9 { 4 } else { 1 }
+        space_bytes += 1
     }
-    (99, false, "", "")
+    if spaces == 0 { return (999, false, 0, 0, "", "") }
+    // 5+ spaces: content indent is marker + 1 (rest is code).
+    let content_indent: u64 = if spaces > 4 {
+        indent + marker_len + 1
+    } else {
+        indent + marker_len + spaces
+    }
+    // 5+ spaces: the excess stays as indented-code content.
+    let text: str = if spaces > 4 {
+        after[1..after.len()].clone()
+    } else {
+        after[space_bytes..after.len()].clone()
+    }
+    (indent, ordered, start, content_indent, text, kind)
 }
 
 pub fn markdown_to_html(md: str) -> str {
+    // Normalize CRLF / CR line endings first.
+    let normalized: str = std.text.replace(md, "\r\n", "\n")
+    normalized = std.text.replace(normalized, "\r", "\n")
     // Collect footnote and reference-link definitions first;
     // footnotes render at the end, reference definitions vanish.
     // Definitions inside fenced code are literal code, not defs.
+    // A reference title may sit alone on the following line; a
+    // footnote body may continue on indented lines.
     let footnotes: Vec<(str, str)> = []
     let refs: Vec<(str, str, str)> = []
     let lines: Vec<str> = []
-    let in_fence: bool = false
-    for line in md.split("\n") {
+    let src: Vec<str> = normalized.split("\n")
+    let fence_ch: u8 = 0
+    let fence_run: u64 = 0
+    let idx: u64 = 0
+    while idx < src.len() {
+        let line: str = src[idx].clone()
         let trimmed: str = line.trim().clone()
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence
+        if fence_run > 0 {
             lines.push(line.clone())
+            if md_fence_close(line, fence_ch, fence_run) {
+                fence_run = 0
+            }
+            idx += 1
             continue
         }
-        if !in_fence && trimmed.starts_with("[^") && trimmed.contains("]:") {
+        let fence = md_fence_open(line)
+        if fence.1 > 0 {
+            fence_ch = fence.0
+            fence_run = fence.1
+            lines.push(line.clone())
+            idx += 1
+            continue
+        }
+        if trimmed.starts_with("[^") && trimmed.contains("]:")
+            && md_indent(line) <= 3 {
             let close: u64 = try { trimmed.find("]:")? } catch { _ => trimmed.len() }
-            if close < trimmed.len() {
+            if close < trimmed.len() && close > 2 {
                 let id: str = trimmed[2..close].clone()
                 let text: str = trimmed[close + 2..trimmed.len()].trim().clone()
+                idx += 1
+                // Indented continuation lines (4+ spaces), with
+                // blank lines allowed between them.
+                while idx < src.len() {
+                    let next: str = src[idx].clone()
+                    if next.trim().is_empty() {
+                        // Blank only continues the footnote when
+                        // an indented line follows it.
+                        if idx + 1 < src.len()
+                            && md_indent(src[idx + 1]) >= 4
+                            && !src[idx + 1].trim().is_empty() {
+                            text.push("\n\n")
+                            idx += 1
+                            continue
+                        }
+                        break
+                    }
+                    if md_indent(next) >= 4 {
+                        if !text.is_empty() && !text.ends_with("\n\n") {
+                            text.push("\n")
+                        }
+                        text.push(md_dedent(next, 4).trim())
+                        idx += 1
+                        continue
+                    }
+                    break
+                }
                 footnotes.push((id, text))
                 continue
             }
         }
-        if !in_fence {
-            match md_ref_definition(trimmed) {
-                .Some(def) => {
-                    // First definition of an id wins (CommonMark).
-                    let seen: bool = false
-                    for ref in refs {
-                        if ref.0 == def.0 { seen = true }
+        match md_ref_definition(line) {
+            .Some(def) => {
+                let title: str = def.2.clone()
+                // Title alone on the next line.
+                if title.is_empty() && idx + 1 < src.len() {
+                    match md_ref_title_line(src[idx + 1]) {
+                        .Some(next_title) => {
+                            title = next_title
+                            idx += 1
+                        }
+                        .None => (),
                     }
-                    if !seen { refs.push(def) }
-                    continue
                 }
-                .None => (),
+                // First definition of an id wins (CommonMark).
+                let seen: bool = false
+                for ref in refs {
+                    if ref.0 == def.0 { seen = true }
+                }
+                if !seen { refs.push((def.0, def.1, title)) }
+                idx += 1
+                continue
             }
+            .None => (),
         }
         lines.push(line.clone())
+        idx += 1
     }
     let out: str = md_blocks(lines, refs)
     if footnotes.len() > 0 {
         out.push("<section class=\"footnotes\"><hr><ol>")
         for note in footnotes {
-            out.push("<li id=\"fn-${esc(md_slug(note.0))}\">${inline_md_refs(note.1, refs, true)} <a href=\"#fnref-${esc(md_slug(note.0))}\">↩</a></li>")
+            // Multi-paragraph footnote bodies render as blocks;
+            // the backlink rides after the last paragraph.
+            let body: str = if note.1.contains("\n\n") {
+                md_blocks(note.1.split("\n"), refs)
+            } else {
+                inline_md_refs(note.1, refs, true)
+            }
+            out.push("<li id=\"fn-${esc(md_slug(note.0))}\">${body} <a href=\"#fnref-${esc(md_slug(note.0))}\">↩</a></li>")
         }
         out.push("</ol></section>")
     }
@@ -1723,7 +2311,9 @@ pub fn markdown_to_html(md: str) -> str {
 }
 
 // Setext heading underline: "===" -> h1, "---" -> h2, else 0.
+// Up to 3 leading spaces; only the underline character.
 priv fn md_setext_level(line: str) -> u64 {
+    if md_indent(line) > 3 { return 0 }
     let trimmed: str = line.trim().clone()
     if trimmed.is_empty() { return 0 }
     let first: u8 = trimmed.byte(0)
@@ -1736,27 +2326,55 @@ priv fn md_setext_level(line: str) -> u64 {
     if first == 61 { 1 } else { 2 }
 }
 
+// Thematic break: 3+ of the same -, _ or * with optional spaces
+// between, up to 3 leading spaces.
 priv fn md_is_hr(line: str) -> bool {
-    let trimmed: str = line.trim().clone()
-    if trimmed.len() < 3 { return false }
-    let first: u8 = trimmed.byte(0)
-    if first != 45 && first != 42 && first != 95 { return false }
+    if md_indent(line) > 3 { return false }
+    let rest: str = md_dedent(line, 3)
+    let ch: u8 = 0
+    let count: u64 = 0
     let i: u64 = 0
-    while i < trimmed.len() {
-        if trimmed.byte(i) != first { return false }
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 32 || b == 9 {
+            i += 1
+            continue
+        }
+        if b != 45 && b != 95 && b != 42 { return false }
+        if ch == 0 { ch = b }
+        if b != ch { return false }
+        count += 1
         i += 1
     }
-    true
+    count >= 3
 }
 
 priv fn md_heading_html(level: u64, text: str, refs: Vec<(str, str, str)>) -> str {
-    let slug: str = md_slug(text)
+    let slug: str = md_slug(md_plain_text(text))
     "<h${level} id=\"${slug}\"><a class=\"heading-anchor\" href=\"#${slug}\">#</a> ${inline_md_refs(text, refs, true)}</h${level}>"
+}
+
+// Does this line start a block that interrupts a paragraph?
+// (Indented code and ordered lists not starting at 1 do not.)
+priv fn md_interrupts_paragraph(line: str) -> bool {
+    if md_heading_level(line) > 0 { return true }
+    if md_fence_open(line).1 > 0 { return true }
+    if md_is_hr(line) { return true }
+    if md_indent(line) <= 3 && md_dedent(line, 3).starts_with(">") {
+        return true
+    }
+    let marker = md_list_marker(line)
+    if marker.0 != 999 && marker.0 <= 3 {
+        if !marker.1 { return true }
+        if marker.2 == 1 { return true }
+    }
+    false
 }
 
 priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
     let out: str = ""
     let i: u64 = 0
+    let local_refs: Vec<(str, str, str)> = refs.clone()
     while i < lines.len() {
         let line: str = lines[i].clone()
         let trimmed: str = line.trim().clone()
@@ -1764,13 +2382,39 @@ priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
             i += 1
             continue
         }
-        // Fenced code with language + highlighting.
-        if trimmed.starts_with("```") {
-            let lang: str = trimmed[3..trimmed.len()].trim().clone()
+        // Reference definition inside a blockquote/list item:
+        // register it locally and emit nothing.
+        match md_ref_definition(line) {
+            .Some(def) => {
+                let title: str = def.2.clone()
+                if title.is_empty() && i + 1 < lines.len() {
+                    match md_ref_title_line(lines[i + 1]) {
+                        .Some(next_title) => {
+                            title = next_title
+                            i += 1
+                        }
+                        .None => (),
+                    }
+                }
+                let seen: bool = false
+                for ref in local_refs {
+                    if ref.0 == def.0 { seen = true }
+                }
+                if !seen { local_refs.push((def.0, def.1, title)) }
+                i += 1
+                continue
+            }
+            .None => (),
+        }
+        // Fenced code (``` or ~~~) with language + highlighting.
+        let fence = md_fence_open(line)
+        if fence.1 > 0 {
+            let lang: str = md_fence_lang(fence.2)
             let code: str = ""
             i += 1
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                code.push("${lines[i]}\n")
+            while i < lines.len()
+                && !md_fence_close(lines[i], fence.0, fence.1) {
+                code.push("${md_dedent(lines[i], md_indent(line))}\n")
                 i += 1
             }
             i += 1
@@ -1778,25 +2422,57 @@ priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
             out.push("<pre class=\"${cls}\"><code>${highlight_code(code, lang)}</code></pre>")
             continue
         }
-        // ATX heading with anchor id + link (closing #'s trimmed).
-        let level: u64 = md_heading_level(trimmed)
-        if level > 0 {
-            let text: str = trimmed[level + 1..trimmed.len()].trim().clone()
-            while text.ends_with("#") && text.len() > 1
-                && text.byte(text.len() - 2) == 32 {
-                text = text[0..text.len() - 1].trim().clone()
+        // Indented code block (4+ spaces, cannot interrupt a
+        // paragraph — that case is handled in the paragraph loop).
+        if md_indent(line) >= 4 {
+            let code_lines: Vec<str> = []
+            while i < lines.len() {
+                if lines[i].trim().is_empty() {
+                    // Blank lines belong only when indented code
+                    // follows them.
+                    let j: u64 = i
+                    while j < lines.len() && lines[j].trim().is_empty() {
+                        j += 1
+                    }
+                    if j < lines.len() && md_indent(lines[j]) >= 4 {
+                        while i < j {
+                            code_lines.push("")
+                            i += 1
+                        }
+                        continue
+                    }
+                    break
+                }
+                if md_indent(lines[i]) < 4 { break }
+                code_lines.push(md_dedent(lines[i], 4))
+                i += 1
             }
-            out.push(md_heading_html(level, text, refs))
+            let code: str = ""
+            for code_line in code_lines {
+                code.push("${code_line}\n")
+            }
+            out.push("<pre class=\"code\"><code>${esc(code)}</code></pre>")
+            continue
+        }
+        // ATX heading with anchor id + link.
+        let level: u64 = md_heading_level(line)
+        if level > 0 {
+            out.push(md_heading_html(level, md_heading_text(line, level),
+                local_refs))
             i += 1
             continue
         }
-        if md_is_hr(trimmed) {
+        if md_is_hr(line) {
             out.push("<hr>")
             i += 1
             continue
         }
         // GFM table: header row + separator row + body rows.
-        if trimmed.contains("|") && i + 1 < lines.len() && md_is_table_sep(lines[i + 1]) {
+        // Header and separator must have the same cell count.
+        if trimmed.contains("|") && i + 1 < lines.len()
+            && md_is_table_sep(lines[i + 1])
+            && md_table_cells(trimmed).len()
+                == md_table_cells(lines[i + 1]).len() {
             let headers: Vec<str> = md_table_cells(trimmed)
             let seps: Vec<str> = md_table_cells(lines[i + 1])
             out.push("<table><thead><tr>")
@@ -1804,12 +2480,13 @@ priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
             while c < headers.len() {
                 let align: str = if c < seps.len() { md_align(seps[c]) } else { "" }
                 let style: str = if align.is_empty() { "" } else { " style=\"text-align:${align}\"" }
-                out.push("<th${style}>${inline_md_refs(headers[c], refs, true)}</th>")
+                out.push("<th${style}>${inline_md_refs(headers[c], local_refs, true)}</th>")
                 c += 1
             }
             out.push("</tr></thead><tbody>")
             i += 2
-            while i < lines.len() && lines[i].contains("|") && !lines[i].trim().is_empty() {
+            while i < lines.len() && lines[i].contains("|")
+                && !lines[i].trim().is_empty() {
                 let cells: Vec<str> = md_table_cells(lines[i])
                 out.push("<tr>")
                 let c2: u64 = 0
@@ -1817,7 +2494,7 @@ priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
                     let align2: str = if c2 < seps.len() { md_align(seps[c2]) } else { "" }
                     let style2: str = if align2.is_empty() { "" } else { " style=\"text-align:${align2}\"" }
                     let cell: str = if c2 < cells.len() { cells[c2].clone() } else { "" }
-                    out.push("<td${style2}>${inline_md_refs(cell, refs, true)}</td>")
+                    out.push("<td${style2}>${inline_md_refs(cell, local_refs, true)}</td>")
                     c2 += 1
                 }
                 out.push("</tr>")
@@ -1826,91 +2503,235 @@ priv fn md_blocks(lines: Vec<str>, refs: Vec<(str, str, str)>) -> str {
             out.push("</tbody></table>")
             continue
         }
-        // Blockquote: collect consecutive > lines, render recursively
-        // (nested >> works because inner lines keep one > level).
-        if trimmed.starts_with(">") {
+        // Blockquote: consecutive > lines plus lazy continuation
+        // lines (plain paragraph lines without the marker), blank
+        // > lines split paragraphs inside. Rendered recursively,
+        // so nested >> and blocks inside quotes work.
+        if md_indent(line) <= 3 && md_dedent(line, 3).starts_with(">") {
             let inner: Vec<str> = []
-            while i < lines.len() && lines[i].trim().starts_with(">") {
-                let t: str = lines[i].trim().clone()
-                let stripped: str = if t.starts_with("> ") {
-                    t[2..t.len()].clone()
-                } else {
-                    t[1..t.len()].clone()
+            while i < lines.len() {
+                let current: str = lines[i].clone()
+                if md_indent(current) <= 3
+                    && md_dedent(current, 3).starts_with(">") {
+                    let stripped: str = md_dedent(current, 3)
+                    let body: str = stripped[1..stripped.len()].clone()
+                    if body.starts_with(" ") || body.starts_with("\t") {
+                        body = body[1..body.len()].clone()
+                    }
+                    inner.push(body)
+                    i += 1
+                    continue
                 }
-                inner.push(stripped)
-                i += 1
+                // Lazy continuation: a non-blank line that does
+                // not start a new block, directly after quote
+                // text (not after a blank inner line).
+                if !current.trim().is_empty()
+                    && inner.len() > 0
+                    && !inner[inner.len() - 1].trim().is_empty()
+                    && !md_interrupts_paragraph(current)
+                    && md_setext_level(current) == 0 {
+                    inner.push(current.trim().clone())
+                    i += 1
+                    continue
+                }
+                break
             }
-            out.push("<blockquote>${md_blocks(inner, refs)}</blockquote>")
+            out.push("<blockquote>${md_blocks(inner, local_refs)}</blockquote>")
             continue
         }
-        // Lists with nesting + task items.
-        if md_list_item(line).0 != 99 {
-            let rendered = md_list(lines, i, refs)
+        // Lists with nesting, loose/tight, task items.
+        let marker = md_list_marker(line)
+        if marker.0 != 999 && marker.0 <= 3 {
+            let rendered = md_list(lines, i, local_refs)
             out.push(rendered.0)
             i = rendered.1
             continue
         }
-        // Paragraph: join consecutive plain lines. A setext
-        // underline (=== / ---) after the paragraph turns it into
-        // an h1 / h2 instead (--- only means <hr> on its own).
-        let para: str = trimmed.clone()
+        // Paragraph: join consecutive plain lines with soft
+        // breaks preserved. A setext underline after the
+        // paragraph turns it into an h1/h2 (--- only means <hr>
+        // on its own, or after a blank line).
+        let para: str = md_dedent(line, 3)
         let setext: u64 = 0
         i += 1
         while i < lines.len() {
-            let next: str = lines[i].trim().clone()
+            let next: str = lines[i].clone()
+            if next.trim().is_empty() { break }
             let underline: u64 = md_setext_level(next)
             if underline > 0 {
                 setext = underline
                 i += 1
                 break
             }
-            if next.is_empty() || md_heading_level(next) > 0 || next.starts_with("```")
-                || next.starts_with(">") || md_list_item(lines[i]).0 != 99
-                || md_is_hr(next) || (next.contains("|") && i + 1 < lines.len()
-                    && md_is_table_sep(lines[i + 1])) {
+            if md_interrupts_paragraph(next) { break }
+            if next.contains("|") && i + 1 < lines.len()
+                && md_is_table_sep(lines[i + 1])
+                && md_table_cells(next).len()
+                    == md_table_cells(lines[i + 1]).len() {
                 break
             }
-            para.push(" ${next}")
+            para.push("\n${md_dedent(next, 3)}")
             i += 1
         }
         if setext > 0 {
-            out.push(md_heading_html(setext, para, refs))
+            out.push(md_heading_html(setext,
+                std.text.replace(para.trim(), "\n", " "), local_refs))
         } else {
-            out.push("<p>${inline_md_refs(para, refs, true)}</p>")
+            out.push("<p>${inline_md_refs(para.trim(), local_refs, true)}</p>")
         }
     }
     out
 }
 
-// Render a list starting at lines[start]; returns (html, next_index).
+// Render one list item's collected lines. Tight items render a
+// leading paragraph without <p>; loose items (blank line between
+// items or blocks) wrap paragraphs in <p> (CommonMark).
+priv fn md_list_item_html(item_lines: Vec<str>, loose: bool,
+    refs: Vec<(str, str, str)>) -> str {
+    // Task list checkbox on the first line.
+    let task: str = ""
+    let first: str = if item_lines.len() > 0 {
+        item_lines[0].clone()
+    } else { "".clone() }
+    if first.starts_with("[ ] ") || first == "[ ]" {
+        task = "open"
+    } else if first.starts_with("[x] ") || first.starts_with("[X] ")
+        || first == "[x]" || first == "[X]" {
+        task = "done"
+    }
+    let body_lines: Vec<str> = item_lines.clone()
+    if !task.is_empty() && body_lines.len() > 0 {
+        body_lines[0] = if first.len() > 4 {
+            first[4..first.len()].clone()
+        } else { "".clone() }
+    }
+    let checkbox: str = if task == "open" {
+        "<input type=\"checkbox\" disabled> "
+    } else if task == "done" {
+        "<input type=\"checkbox\" checked disabled> "
+    } else { "".clone() }
+    let cls: str = if task.is_empty() { "" } else { " class=\"task-list-item\"" }
+    if body_lines.len() == 0
+        || (body_lines.len() == 1 && body_lines[0].trim().is_empty()) {
+        return "<li${cls}>${checkbox}</li>"
+    }
+    if loose {
+        let html: str = md_blocks(body_lines, refs)
+        if !checkbox.is_empty() && html.starts_with("<p>") {
+            html = "<p>${checkbox}${html[3..html.len()]}"
+        } else if !checkbox.is_empty() {
+            html = "${checkbox}${html}"
+        }
+        return "<li${cls}>${html}</li>"
+    }
+    // Tight: leading paragraph lines (until a nested block)
+    // render inline; the rest renders as blocks.
+    let split: u64 = 0
+    while split < body_lines.len() {
+        let current: str = body_lines[split].clone()
+        if split > 0 && (current.trim().is_empty()
+            || md_list_marker(current).0 != 999
+            || md_heading_level(current) > 0
+            || md_fence_open(current).1 > 0
+            || md_is_hr(current)
+            || (md_indent(current) <= 3
+                && md_dedent(current, 3).starts_with(">"))) {
+            break
+        }
+        split += 1
+    }
+    let para: str = ""
+    let k: u64 = 0
+    while k < split {
+        if k > 0 { para.push("\n") }
+        para.push(body_lines[k].clone())
+        k += 1
+    }
+    let rest: Vec<str> = []
+    while k < body_lines.len() {
+        rest.push(body_lines[k].clone())
+        k += 1
+    }
+    let html: str = "${checkbox}${inline_md_refs(para.trim(), refs, true)}"
+    if rest.len() > 0 {
+        html.push(md_blocks(rest, refs))
+    }
+    "<li${cls}>${html}</li>"
+}
+
+// Render a list starting at lines[start]; returns (html,
+// next_index). Items collect continuation lines indented to the
+// content indent plus lazy paragraph lines; a blank line between
+// items or inside an item makes the list loose. Changing the
+// bullet character or ordered delimiter starts a new list.
 priv fn md_list(lines: Vec<str>, start: u64, refs: Vec<(str, str, str)>) -> (str, u64) {
-    let first = md_list_item(lines[start])
-    let base_level: u64 = first.0
+    let first = md_list_marker(lines[start])
+    let base_indent: u64 = first.0
     let ordered: bool = first.1
-    let tag: str = if ordered { "ol" } else { "ul" }
-    let out: str = "<${tag}>"
+    let kind: str = first.5.clone()
+    let items: Vec<Vec<str>> = []
+    let loose: bool = false
     let i: u64 = start
     while i < lines.len() {
-        if lines[i].trim().is_empty() { break }
-        let item = md_list_item(lines[i])
-        if item.0 == 99 || item.0 < base_level { break }
-        if item.0 > base_level {
-            // Nested list belongs to the previous item: reopen it.
-            let nested = md_list(lines, i, refs)
-            // Insert before the closing </li> we just emitted.
-            out = "${out[0..out.len() - 5]}${nested.0}</li>"
-            i = nested.1
+        let current: str = lines[i].clone()
+        if current.trim().is_empty() {
+            // Blank: loose + continue only when a same-list item
+            // or an indented continuation follows.
+            let j: u64 = i
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1
+            }
+            if j >= lines.len() { i = j; break }
+            let next_marker = md_list_marker(lines[j])
+            let same_item: bool = next_marker.0 != 999
+                && next_marker.0 <= base_indent + 1
+                && next_marker.1 == ordered && next_marker.5 == kind
+            let continuation: bool = items.len() > 0
+                && md_indent(lines[j]) > base_indent + 1
+            if same_item || continuation {
+                loose = true
+                if continuation && !same_item && items.len() > 0 {
+                    items[items.len() - 1].push("")
+                }
+                i = j
+                continue
+            }
+            break
+        }
+        let marker = md_list_marker(current)
+        if marker.0 != 999 && marker.0 <= base_indent + 1
+            && marker.1 == ordered && marker.5 == kind {
+            items.push([marker.4.clone()])
+            i += 1
             continue
         }
-        if item.1 != ordered { break }
-        if item.2 == "open" {
-            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" disabled> ${inline_md_refs(item.3, refs, true)}</li>")
-        } else if item.2 == "done" {
-            out.push("<li class=\"task-list-item\"><input type=\"checkbox\" checked disabled> ${inline_md_refs(item.3, refs, true)}</li>")
-        } else {
-            out.push("<li>${inline_md_refs(item.3, refs, true)}</li>")
+        if marker.0 != 999 && marker.0 <= base_indent + 1 {
+            break
         }
-        i += 1
+        if items.len() == 0 { break }
+        // Continuation: indented past the marker, or a lazy
+        // paragraph line.
+        let content_indent: u64 = base_indent + 2
+        if md_indent(current) >= content_indent {
+            items[items.len() - 1].push(md_dedent(current, content_indent))
+            i += 1
+            continue
+        }
+        if !md_interrupts_paragraph(current)
+            && md_setext_level(current) == 0 {
+            items[items.len() - 1].push(current.trim().clone())
+            i += 1
+            continue
+        }
+        break
+    }
+    let tag: str = if ordered { "ol" } else { "ul" }
+    let start_attr: str = if ordered && first.2 != 1 {
+        " start=\"${first.2}\""
+    } else { "".clone() }
+    let out: str = "<${tag}${start_attr}>"
+    for item in items {
+        out.push(md_list_item_html(item, loose, refs))
     }
     out.push("</${tag}>")
     (out, i)
@@ -2132,6 +2953,11 @@ pub struct App {
     pub guards: Vec<Guard> = [],
     pub sessions: Vec<Session> = [],
     pub session_ttl: u64 = 86400,
+    // Persistent session file (App.with_session_file): "" keeps
+    // sessions in-memory only. session_loaded tracks the lazy
+    // one-time load in App.handle_request.
+    pub session_file: str = "",
+    pub session_loaded: bool = false,
     pub state: Vec<(str, str)> = [],
     pub dev: bool = false,
     pub rss_title: str = "astro-blood",
@@ -2194,7 +3020,7 @@ pub struct App {
 pub fn App.new() -> App {
     App { routes: [], layout: .None, entries: [], static_dir: "public", island_srcs: [], site_url: "",
         locales: [], default_locale: "en", translations: [], actions: [], guards: [],
-        sessions: [], session_ttl: 86400, state: [],
+        sessions: [], session_ttl: 86400, session_file: "", session_loaded: false, state: [],
         dev: false, rss_title: "astro-blood", rss_description: "Latest posts", rss_base: "/blog",
         env_values: [], db_path: "", db_tables: [], db_rows: [],
         middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid",
@@ -2221,7 +3047,8 @@ pub shareable service AppFactory {
 }
 
 // Mutable state shared by every worker, behind one mutex:
-// sessions (in-memory, TTL), action state, the db_rows snapshot and
+// sessions (TTL; persistent when a session file is set), action
+// state, the db_rows snapshot and
 // the request counter. A worker snapshots these into its own App
 // under the lock, runs the handler WITHOUT the lock (a slow handler
 // never blocks other workers), then merges the mediated Outcome
@@ -2233,10 +3060,13 @@ pub struct SharedState {
     pub state: Vec<(str, str)> = [],
     pub db_rows: Vec<(str, Row)> = [],
     pub request_counter: u64 = 0,
+    // Persistent session file for the worker pool ("" = memory
+    // only); set by serve() from the probe app.
+    pub session_file: str = "",
 }
 
 pub fn shared_state_open() -> std.sync.Shared<std.sync.Mutex<SharedState>> {
-    std.sync.Shared.new_mutex(SharedState { sessions: [], state: [], db_rows: [], request_counter: 0 })
+    std.sync.Shared.new_mutex(SharedState { sessions: [], state: [], db_rows: [], request_counter: 0, session_file: "" })
 }
 
 // Password hashing: argon2id (std.crypto), OWASP-ish parameters
@@ -2271,6 +3101,195 @@ pub fn new_session_token() -> str needs { std.sys.Random } {
     if bytes.len() != 32 { return "" }
     std.enc.hex_str(bytes)
 }
+
+// --- Persistent sessions -----------------------------------------
+// Opt in with app.with_session_file(path) (or app.session_file =
+// path): sessions then survive restarts. serve() loads the file
+// into the shared store at startup and rewrites it atomically on
+// every session mutation (login/logout/session write);
+// App.handle_request loads it once and saves after mutations.
+//
+// On disk only the SHA-256 hash of each token is stored, never
+// the token itself, so a leaked session file cannot be replayed
+// as a cookie. A restored session's token field is
+// "sha256:<hash>"; session_token_matches accepts the raw cookie
+// token against either form. Decoding is strict and fail-closed:
+// a bad header, malformed line, duplicate hash, oversized data
+// or an already-expired entry rejects the whole file (no partial
+// trust), and the caller starts with no sessions. Keep the file
+// in a private directory (e.g. .astro-cache/, mode 0700): it
+// holds session data values even though tokens are hashed.
+
+pub fn session_token_hash(token: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(token))
+    let bytes: Vec<u8> = []
+    for b in digest { bytes.push(b) }
+    std.enc.hex_str(bytes)
+}
+
+pub fn session_token_matches(stored: str, cookie_token: str) -> bool {
+    if stored.is_empty() || cookie_token.is_empty() { return false }
+    if stored.starts_with("sha256:") {
+        let want: str = stored[7..stored.len()].clone()
+        let actual: str = session_token_hash(cookie_token)
+        if actual.len() != want.len() { return false }
+        let diff: u64 = 0
+        let i: u64 = 0
+        while i < actual.len() {
+            if actual.byte(i) != want.byte(i) { diff += 1 }
+            i += 1
+        }
+        return diff == 0
+    }
+    stored == cookie_token
+}
+
+priv const SESSION_STORE_HEADER: str = "astro-session-v1"
+priv const SESSION_STORE_MAX: u64 = 10000
+
+// Encode sessions for the session file. Expired sessions (at
+// `now`, when now > 0) are dropped; at most SESSION_STORE_MAX
+// newest sessions are kept.
+pub fn session_store_encode(sessions: Vec<Session>, now: u64) -> str {
+    let live: Vec<Session> = []
+    for session in sessions {
+        if session.token.is_empty() { continue }
+        if now > 0 && session.expires > 0 && session.expires <= now {
+            continue
+        }
+        live.push(session.clone())
+    }
+    let skip: u64 = if live.len() > SESSION_STORE_MAX {
+        live.len() - SESSION_STORE_MAX
+    } else { 0 }
+    let out: str = "${SESSION_STORE_HEADER}\n"
+    let index: u64 = 0
+    for session in live {
+        if index < skip { index += 1; continue }
+        index += 1
+        let hash: str = if session.token.starts_with("sha256:") {
+            session.token[7..session.token.len()].clone()
+        } else {
+            session_token_hash(session.token)
+        }
+        out.push("${hash}\t${session.expires}")
+        let pairs: u64 = 0
+        for pair in session.data {
+            if pairs >= 64 { break }
+            out.push("\t${url_encode(pair.0)}=${url_encode(pair.1)}")
+            pairs += 1
+        }
+        out.push("\n")
+    }
+    out
+}
+
+// Decode a session file. Strict: any malformed content rejects
+// the whole file (returns []); a well-formed but expired entry
+// is simply not restored.
+pub fn session_store_decode(text: str, now: u64) -> Vec<Session> {
+    let sessions: Vec<Session> = []
+    let lines: Vec<str> = text.split("\n")
+    if lines.len() == 0 || lines[0].trim() != SESSION_STORE_HEADER {
+        return move sessions
+    }
+    let i: u64 = 1
+    while i < lines.len() {
+        let line: str = lines[i].clone()
+        i += 1
+        if line.trim().is_empty() { continue }
+        if sessions.len() >= SESSION_STORE_MAX { return [] }
+        let parts: Vec<str> = line.split("\t")
+        if parts.len() < 2 || parts.len() > 66 { return [] }
+        let hash: str = parts[0].clone()
+        if hash.len() != 64 { return [] }
+        let h: u64 = 0
+        while h < hash.len() {
+            let b: u8 = hash.byte(h)
+            let hex: bool = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+            if !hex { return [] }
+            h += 1
+        }
+        for existing in sessions {
+            if existing.token == "sha256:${hash}" { return [] }
+        }
+        // Expires must be a plain decimal (no sign, no junk).
+        let expires_text: str = parts[1].clone()
+        if expires_text.is_empty() || expires_text.len() > 12 {
+            return []
+        }
+        let e: u64 = 0
+        while e < expires_text.len() {
+            let b: u8 = expires_text.byte(e)
+            if b < 48 || b > 57 { return [] }
+            e += 1
+        }
+        let expires: u64 = std.num.parse_u64(expires_text) ?? 0
+        let data: Vec<(str, str)> = []
+        let p: u64 = 2
+        while p < parts.len() {
+            let eq: u64 = try { parts[p].find("=")? }
+                catch { _ => parts[p].len() }
+            if eq >= parts[p].len() || eq == 0 { return [] }
+            let key: str = url_decode(parts[p][0..eq].clone())
+            let value: str = url_decode(
+                parts[p][eq + 1..parts[p].len()].clone())
+            if key.is_empty() || key.len() > 256 || value.len() > 8192 {
+                return []
+            }
+            data.push((key, value))
+            p += 1
+        }
+        if now > 0 && expires > 0 && expires <= now { continue }
+        sessions.push(Session {
+            token: "sha256:${hash}", data, expires })
+    }
+    move sessions
+}
+
+priv fn session_ensure_parent(file: str) needs { std.sys.Fs } {
+    let last: u64 = file.len()
+    let i: u64 = 0
+    while i < file.len() {
+        if file.byte(i) == 47 { last = i }
+        i += 1
+    }
+    if last > 0 && last < file.len() {
+        let _ = try { std.sys.Fs.make_dir_all(file[0..last].clone())? }
+            catch { _ => () }
+    }
+}
+
+// Write sessions to `path` atomically. False on any failure
+// (the caller logs; the in-memory session still works for this
+// process, it just will not survive a restart).
+pub fn session_store_save(path: str, sessions: Vec<Session>,
+    now: u64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    session_ensure_parent(path)
+    let ok: bool = try {
+        std.sys.Fs.write_atomic(path,
+            std.bytes.of_str(session_store_encode(sessions, now)))?
+        true
+    } catch { _ => false }
+    ok
+}
+
+// Load sessions from `path`; [] when missing or malformed.
+pub fn session_store_load(path: str, now: u64) -> Vec<Session>
+    needs { std.sys.Fs } {
+    if path.is_empty() { return [] }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => return [] }
+    if bytes.len() > 16777216 { return [] }
+    let text: str = try { str.from_utf8(bytes)? } catch { _ => return [] }
+    session_store_decode(text, now)
+}
+
+pub fn App.with_session_file(mut app: App, path: str) {
+    app.session_file = path.clone()
+    app.session_loaded = false
+}
+
 
 // i18n: default locale unprefixed (/about), other locales prefixed
 // (/id/about), Astro i18n routing style.
@@ -2555,11 +3574,26 @@ priv fn apply_outcome_to(sessions: Vec<Session>, state: Vec<(str, str)>, outcome
         let clear_token: str = cookie_value(headers, "astro_session")
         let remaining: Vec<Session> = []
         for session in kept_sessions {
-            if session.token != clear_token { remaining.push(session.clone()) }
+            if !session_token_matches(session.token, clear_token) {
+                remaining.push(session.clone())
+            }
         }
         kept_sessions = remaining
         resp.headers.push(("set-cookie", "astro_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
     } else if outcome.session_set.len() > 0 && !token.is_empty() {
+        // Token rotation: the caller's previous session (if any)
+        // is destroyed, never kept valid alongside the new one,
+        // so a fixated pre-login token dies at login.
+        let old_token: str = cookie_value(headers, "astro_session")
+        if !old_token.is_empty() {
+            let remaining: Vec<Session> = []
+            for session in kept_sessions {
+                if !session_token_matches(session.token, old_token) {
+                    remaining.push(session.clone())
+                }
+            }
+            kept_sessions = remaining
+        }
         let expires: u64 = if now > 0 { now + session_ttl } else { 0 }
         // Session cap: evict oldest sessions (front of the vec)
         // so login flooding cannot exhaust memory. Expired
@@ -2605,13 +3639,30 @@ pub fn App.handle_request_outcome(mut app: App, method: str, path: str, headers:
 // handle_request_outcome to apply them manually instead. Session
 // tokens come from the std.sys.Random CSPRNG (32 bytes, hex);
 // provide std.sys.Host at the root.
-pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { DbHook, std.sys.Random } {
+pub fn App.handle_request(mut app: App, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { DbHook, std.sys.Random, std.sys.Fs } {
+    // Persistent sessions: load the session file once (merged
+    // under any in-memory sessions), save after mutations below.
+    if !app.session_file.is_empty() && !app.session_loaded {
+        app.session_loaded = true
+        let loaded: Vec<Session> = session_store_load(app.session_file, now)
+        for session in loaded {
+            let present: bool = false
+            for existing in app.sessions {
+                if existing.token == session.token { present = true }
+            }
+            if !present { app.sessions.push(session.clone()) }
+        }
+    }
     let db_rows: Vec<(str, Row)> = if app.db_path.is_empty() {
         app.db_rows.clone()
     } else {
         DbHook.load_rows(app.db_path, app.db_tables.clone())
     }
     let outcome: Outcome = app.handle_request_outcome(method, path, headers, body, now, db_rows)
+    if !app.session_file.is_empty()
+        && (outcome.session_set.len() > 0 || outcome.session_clear) {
+        let _ = session_store_save(app.session_file, app.sessions.clone(), now)
+    }
     if outcome.db_insert.len() > 0 && !app.db_path.is_empty() {
         let _ = DbHook.apply_inserts(app.db_path, outcome.db_insert.clone())
         app.db_rows = DbHook.load_rows(app.db_path, app.db_tables.clone())
@@ -2649,7 +3700,7 @@ priv fn session_snapshot(app: App, headers: Vec<(str, str)>, now: u64) -> (str, 
     let token: str = cookie_value(headers, "astro_session")
     if token.is_empty() { return ("", []) }
     for session in app.sessions {
-        if session.token == token {
+        if session_token_matches(session.token, token) {
             if now > 0 && session.expires > 0 && session.expires <= now {
                 return ("", [])
             }
@@ -3632,10 +4683,29 @@ priv fn content_type_for(name: str) -> str {
 pub fn serve(config: ServeConfig) needs { AppFactory, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } fails { std.os.Errno, std.sys.IoError } {
     let probe = AppFactory.build()
     let _ = probe.migrate_db()
+    // Persistent sessions: restore from the probe app's session
+    // file (hashed tokens, strict decode) under any sessions the
+    // probe app seeded in memory.
+    let restored: Vec<Session> = if probe.session_file.is_empty() {
+        []
+    } else {
+        session_store_load(probe.session_file, unix_now())
+    }
+    if !restored.is_empty() {
+        std.sys.Stdio.eprintln("astro-blood: restored ${restored.len()} persistent session(s)")
+    }
     let shared = shared_state_open()
     defer std.sync.Shared.release_mutex(move shared)
     std.sync.Shared.with_mutex(shared, { mut store =>
-        store.sessions = probe.sessions.clone()
+        store.session_file = probe.session_file.clone()
+        store.sessions = restored.clone()
+        for session in probe.sessions {
+            let present: bool = false
+            for existing in store.sessions {
+                if existing.token == session.token { present = true }
+            }
+            if !present { store.sessions.push(session.clone()) }
+        }
         store.state = probe.state.clone()
         store.db_rows = probe.db_rows.clone()
         store.request_counter = probe.request_counter
@@ -4319,7 +5389,7 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
 // the Outcome diffs back under the lock. DB inserts are applied
 // and the row snapshot refreshed inside that same critical
 // section, serializing SQLite writes across workers.
-priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { std.sys.Random, std.sys.Clock, std.sys.Stdio, DbHook } {
+priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str, now: u64) -> Response needs { std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Fs, DbHook } {
     let request_seq: u64 = std.sync.Shared.with_mutex(shared, { mut store =>
         store.request_counter += 1
         app.sessions = store.sessions.clone()
@@ -4344,10 +5414,21 @@ priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<Share
     // I/O + busy-retry sleeps) happens AFTER releasing it, so a
     // slow insert never blocks every other worker. SQLite's own
     // locking plus the retry loop serialize concurrent writers.
+    let session_mutated: bool = outcome.session_set.len() > 0
+        || outcome.session_clear
     let resp: Response = std.sync.Shared.with_mutex(shared, { mut store =>
         let applied = apply_outcome_to(store.sessions.clone(), store.state.clone(), outcome, headers, now, session_ttl, token)
         store.sessions = applied.0
         store.state = applied.1
+        // Persist inside the lock so concurrent workers cannot
+        // write an older snapshot over a newer one. Only session
+        // mutations pay the disk write.
+        if session_mutated && !store.session_file.is_empty() {
+            if !session_store_save(store.session_file,
+                store.sessions.clone(), now) {
+                std.sys.Stdio.eprintln("warning: session file not persisted (${store.session_file})")
+            }
+        }
         applied.2
     })
     if outcome.db_insert.len() > 0 && !db_path.is_empty() {
@@ -4372,7 +5453,8 @@ priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<Share
 }
 
 // ------------------------------------------------------------------
-// MDX-like: .mdx entries embed components in markdown.
+// MDX: .mdx entries embed components in markdown, with
+// import/export declarations and safe {expressions} (below).
 //   <Counter start="5" />            -> counter island (client:load)
 //   <Callout type="warn">text</Callout> -> styled callout, inner
 //                                          markdown rendered
@@ -4392,6 +5474,653 @@ priv fn handle_shared(mut app: App, shared: std.sync.Shared<std.sync.Mutex<Share
 // a name replaces the previous renderer. Unknown components are
 // escaped, never passed through raw.
 // ------------------------------------------------------------------
+
+// --- MDX imports, exports and safe expressions -------------------
+// MDX documents may declare imports and exports and use
+// {expression} in text and props:
+//
+//   import { Badge as Pill } from "./components"
+//   import Card from "./Card"
+//   export const title = "Halo"
+//   # {title} {1 + 2} {title ? "yes" : "no"}
+//   <Pill>{title.toUpperCase}</Pill>   (no: method calls rejected)
+//   <Card count={items} />
+//
+// Imports never load or execute code: an imported name renders
+// only when a component of that (original) name is registered on
+// the app or is a built-in; anything else stays escaped literal
+// text, exactly like an unknown component. Expressions are
+// evaluated by the small safe evaluator below — literals,
+// variables (export const + caller vars + frontmatter), member
+// access into caller vars, arithmetic/comparison/logic/ternary,
+// template literals and array literals. Function calls, unknown
+// identifiers, assignment and property access on literals are
+// rejected (the source stays literal / the prop becomes empty),
+// so {process.exit()} or {constructor} can never execute or
+// leak anything.
+
+priv fn mdx_var_lookup(vars: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in vars {
+        if pair.0 == name { return .Some(pair.1.clone()) }
+    }
+    .None
+}
+
+priv fn mdx_is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+priv fn mdx_is_ident_byte(b: u8) -> bool {
+    mdx_is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn mdx_skip_ws(text: str, pos: u64) -> u64 {
+    let i: u64 = pos
+    while i < text.len()
+        && (text.byte(i) == 32 || text.byte(i) == 9 || text.byte(i) == 10) {
+        i += 1
+    }
+    i
+}
+
+// Expression value: (ok, kind, text, next_pos). kind is "s"
+// string, "n" number (decimal text), "b" boolean, "null".
+priv fn mdx_expr_truthy(kind: str, value: str) -> bool {
+    if kind == "null" { return false }
+    if kind == "b" { return value == "true" }
+    if kind == "n" { return value != "0" && value != "0.0" && !value.is_empty() }
+    !value.is_empty()
+}
+
+// Parse a decimal number to milli-units (value * 1000) for
+// arithmetic; .None when not a plain decimal or too large.
+priv fn mdx_num_milli(text: str) -> Option<i64> {
+    let trimmed: str = text.trim().clone()
+    if trimmed.is_empty() { return .None }
+    let neg: bool = trimmed.starts_with("-")
+    let body: str = if neg || trimmed.starts_with("+") {
+        trimmed[1..trimmed.len()].clone()
+    } else { trimmed }
+    let dot: u64 = try { body.find(".")? } catch { _ => body.len() }
+    let whole: str = body[0..dot].clone()
+    let frac: str = if dot < body.len() {
+        body[dot + 1..body.len()].clone()
+    } else { "".clone() }
+    if whole.is_empty() && frac.is_empty() { return .None }
+    if whole.len() > 12 { return .None }
+    let whole_val: u64 = if whole.is_empty() { 0 }
+        else { std.num.parse_u64(whole) ?? return .None }
+    let frac_val: u64 = 0
+    let i: u64 = 0
+    while i < frac.len() && i < 3 {
+        let b: u8 = frac.byte(i)
+        if b < 48 || b > 57 { return .None }
+        frac_val = frac_val * 10 + (b - 48).to_u64()
+        i += 1
+    }
+    while i < 3 { frac_val *= 10; i += 1 }
+    // Remaining fraction digits must still be digits.
+    let j: u64 = 3
+    while j < frac.len() {
+        let b: u8 = frac.byte(j)
+        if b < 48 || b > 57 { return .None }
+        j += 1
+    }
+    let milli: i64 = (whole_val * 1000 + frac_val).to_i64()
+    .Some(if neg { -milli } else { milli })
+}
+
+priv fn mdx_milli_text(milli: i64) -> str {
+    let neg: bool = milli < 0
+    let abs: u64 = (if neg { -milli } else { milli }).to_u64()
+    let whole: u64 = abs / 1000
+    let frac: u64 = abs % 1000
+    let sign: str = if neg { "-" } else { "".clone() }
+    if frac == 0 { return "${sign}${whole}" }
+    let frac_text: str = "${frac + 1000}"
+    let trimmed: str = frac_text[1..4].clone()
+    while trimmed.ends_with("0") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    "${sign}${whole}.${trimmed}"
+}
+
+priv fn mdx_expr_primary(text: str, pos: u64,
+    vars: Vec<(str, str)>) -> (bool, str, str, u64) {
+    let i: u64 = mdx_skip_ws(text, pos)
+    if i >= text.len() { return (false, "", "", i) }
+    let b: u8 = text.byte(i)
+    // Parenthesized expression.
+    if b == 40 {
+        let inner = mdx_expr_ternary(text, i + 1, vars)
+        if !inner.0 { return (false, "", "", i) }
+        let close: u64 = mdx_skip_ws(text, inner.3)
+        if close >= text.len() || text.byte(close) != 41 {
+            return (false, "", "", i)
+        }
+        return (true, inner.1, inner.2, close + 1)
+    }
+    // String literal.
+    if b == 34 || b == 39 {
+        let j: u64 = i + 1
+        let out: str = ""
+        while j < text.len() && text.byte(j) != b {
+            if text.byte(j) == 92 && j + 1 < text.len() {
+                let esc_b: u8 = text.byte(j + 1)
+                if esc_b == 110 { out.push("\n") }
+                else if esc_b == 116 { out.push("\t") }
+                else { out.push(text[j + 1..j + 2].clone()) }
+                j += 2
+                continue
+            }
+            let step: u64 = md_char_len(text.byte(j))
+            out.push(text[j..j + step].clone())
+            j += step
+        }
+        if j >= text.len() { return (false, "", "", i) }
+        return (true, "s", out, j + 1)
+    }
+    // Template literal with ${expr} interpolation.
+    if b == 96 {
+        let j: u64 = i + 1
+        let out: str = ""
+        while j < text.len() && text.byte(j) != 96 {
+            if text.byte(j) == 36 && j + 1 < text.len()
+                && text.byte(j + 1) == 123 {
+                let inner = mdx_expr_ternary(text, j + 2, vars)
+                if !inner.0 { return (false, "", "", i) }
+                let close: u64 = mdx_skip_ws(text, inner.3)
+                if close >= text.len() || text.byte(close) != 125 {
+                    return (false, "", "", i)
+                }
+                if inner.1 != "null" { out.push(inner.2.clone()) }
+                j = close + 1
+                continue
+            }
+            if text.byte(j) == 92 && j + 1 < text.len() {
+                out.push(text[j + 1..j + 2].clone())
+                j += 2
+                continue
+            }
+            let step: u64 = md_char_len(text.byte(j))
+            out.push(text[j..j + step].clone())
+            j += step
+        }
+        if j >= text.len() { return (false, "", "", i) }
+        return (true, "s", out, j + 1)
+    }
+    // Array literal: rendered comma-joined.
+    if b == 91 {
+        let j: u64 = mdx_skip_ws(text, i + 1)
+        let parts: Vec<str> = []
+        if j < text.len() && text.byte(j) == 93 {
+            return (true, "s", "", j + 1)
+        }
+        loop {
+            let item = mdx_expr_ternary(text, j, vars)
+            if !item.0 { return (false, "", "", i) }
+            parts.push(item.2.clone())
+            j = mdx_skip_ws(text, item.3)
+            if j < text.len() && text.byte(j) == 44 {
+                j = mdx_skip_ws(text, j + 1)
+                continue
+            }
+            if j < text.len() && text.byte(j) == 93 {
+                let out: str = ""
+                let k: u64 = 0
+                while k < parts.len() {
+                    if k > 0 { out.push(", ") }
+                    out.push(parts[k].clone())
+                    k += 1
+                }
+                return (true, "s", out, j + 1)
+            }
+            return (false, "", "", i)
+        }
+    }
+    // Number literal.
+    if (b >= 48 && b <= 57)
+        || (b == 46 && i + 1 < text.len()
+            && text.byte(i + 1) >= 48 && text.byte(i + 1) <= 57) {
+        let j: u64 = i
+        let seen_dot: bool = false
+        while j < text.len() {
+            let nb: u8 = text.byte(j)
+            if nb >= 48 && nb <= 57 { j += 1; continue }
+            if nb == 46 && !seen_dot { seen_dot = true; j += 1; continue }
+            break
+        }
+        let num_text: str = text[i..j].clone()
+        match mdx_num_milli(num_text) {
+            .Some(milli) => return (true, "n", mdx_milli_text(milli), j),
+            .None => return (false, "", "", i),
+        }
+    }
+    // Identifier / keyword, with member access into caller vars
+    // ("frontmatter.title"). Function calls are rejected.
+    if mdx_is_ident_start(b) {
+        let j: u64 = i
+        while j < text.len() && mdx_is_ident_byte(text.byte(j)) {
+            j += 1
+        }
+        let name: str = text[i..j].clone()
+        if name == "true" || name == "false" {
+            return (true, "b", name, j)
+        }
+        if name == "null" || name == "undefined" {
+            return (true, "null", "", j)
+        }
+        // Member access chain: name.prop.prop
+        let full: str = name.clone()
+        while j < text.len() && text.byte(j) == 46
+            && j + 1 < text.len() && mdx_is_ident_start(text.byte(j + 1)) {
+            let k: u64 = j + 1
+            while k < text.len() && mdx_is_ident_byte(text.byte(k)) {
+                k += 1
+            }
+            full.push(".${text[j + 1..k]}")
+            j = k
+        }
+        let after: u64 = mdx_skip_ws(text, j)
+        if after < text.len() && text.byte(after) == 40 {
+            return (false, "", "", i)
+        }
+        match mdx_var_lookup(vars, full) {
+            .Some(value) => {
+                // Numeric-looking vars keep number kind so
+                // arithmetic on frontmatter counts works.
+                match mdx_num_milli(value) {
+                    .Some(_) => return (true, "n", value, j),
+                    .None => return (true, "s", value, j),
+                }
+            }
+            .None => return (false, "", "", i),
+        }
+    }
+    (false, "", "", i)
+}
+
+priv fn mdx_expr_unary(text: str, pos: u64,
+    vars: Vec<(str, str)>) -> (bool, str, str, u64) {
+    let i: u64 = mdx_skip_ws(text, pos)
+    if i < text.len() && text.byte(i) == 33 {
+        let inner = mdx_expr_unary(text, i + 1, vars)
+        if !inner.0 { return (false, "", "", i) }
+        return (true, "b",
+            if mdx_expr_truthy(inner.1, inner.2) { "false" } else { "true" },
+            inner.3)
+    }
+    if i < text.len() && text.byte(i) == 45 {
+        let inner = mdx_expr_unary(text, i + 1, vars)
+        if !inner.0 || inner.1 != "n" { return (false, "", "", i) }
+        match mdx_num_milli(inner.2) {
+            .Some(milli) => return (true, "n", mdx_milli_text(-milli), inner.3),
+            .None => return (false, "", "", i),
+        }
+    }
+    if i < text.len() && text.byte(i) == 43 {
+        return mdx_expr_unary(text, i + 1, vars)
+    }
+    mdx_expr_primary(text, i, vars)
+}
+
+priv fn mdx_expr_binary(text: str, pos: u64, vars: Vec<(str, str)>,
+    ops: Vec<str>, next_level: u64) -> (bool, str, str, u64) {
+    let left = if next_level == 0 {
+        mdx_expr_unary(text, pos, vars)
+    } else if next_level == 1 {
+        mdx_expr_binary(text, pos, vars, ["*", "/", "%"], 0)
+    } else if next_level == 2 {
+        mdx_expr_binary(text, pos, vars, ["+", "-"], 1)
+    } else if next_level == 3 {
+        mdx_expr_binary(text, pos, vars, ["<=", ">=", "<", ">"], 2)
+    } else if next_level == 4 {
+        mdx_expr_binary(text, pos, vars, ["===", "!==", "==", "!="], 3)
+    } else if next_level == 5 {
+        mdx_expr_binary(text, pos, vars, ["&&"], 4)
+    } else {
+        mdx_expr_binary(text, pos, vars, ["||"], 5)
+    }
+    if !left.0 { return left }
+    loop {
+        let i: u64 = mdx_skip_ws(text, left.3)
+        let matched: str = ""
+        for op in ops {
+            if text[i..text.len()].starts_with(op) {
+                // Single & or | is not an operator here.
+                matched = op.clone()
+                break
+            }
+        }
+        if matched.is_empty() {
+            return (true, left.1, left.2, i)
+        }
+        let right = if next_level == 0 {
+            mdx_expr_unary(text, i + matched.len(), vars)
+        } else if next_level == 1 {
+            mdx_expr_binary(text, i + matched.len(), vars, ["*", "/", "%"], 0)
+        } else if next_level == 2 {
+            mdx_expr_binary(text, i + matched.len(), vars, ["+", "-"], 1)
+        } else if next_level == 3 {
+            mdx_expr_binary(text, i + matched.len(), vars, ["<=", ">=", "<", ">"], 2)
+        } else if next_level == 4 {
+            mdx_expr_binary(text, i + matched.len(), vars, ["===", "!==", "==", "!="], 3)
+        } else if next_level == 5 {
+            mdx_expr_binary(text, i + matched.len(), vars, ["&&"], 4)
+        } else {
+            mdx_expr_binary(text, i + matched.len(), vars, ["||"], 5)
+        }
+        if !right.0 { return (false, "", "", pos) }
+        let combined = mdx_expr_apply(matched, left, right)
+        if !combined.0 { return (false, "", "", pos) }
+        left = (true, combined.1, combined.2, right.3)
+    }
+}
+
+priv fn mdx_expr_apply(op: str, left: (bool, str, str, u64),
+    right: (bool, str, str, u64)) -> (bool, str, str) {
+    if op == "&&" {
+        if mdx_expr_truthy(left.1, left.2) {
+            return (true, right.1.clone(), right.2.clone())
+        }
+        return (true, left.1.clone(), left.2.clone())
+    }
+    if op == "||" {
+        if mdx_expr_truthy(left.1, left.2) {
+            return (true, left.1.clone(), left.2.clone())
+        }
+        return (true, right.1.clone(), right.2.clone())
+    }
+    if op == "==" || op == "===" || op == "!=" || op == "!==" {
+        let equal: bool = left.2 == right.2
+            && (left.1 == right.1 || left.1 == "n" || right.1 == "n")
+        let result: bool = if op.starts_with("!") { !equal } else { equal }
+        return (true, "b", if result { "true" } else { "false" })
+    }
+    if op == "+" && (left.1 == "s" || right.1 == "s") {
+        return (true, "s", "${left.2}${right.2}")
+    }
+    // Remaining operators are numeric (string comparison for
+    // <, <=, >, >= when both sides are strings).
+    if (op == "<" || op == "<=" || op == ">" || op == ">=")
+        && left.1 == "s" && right.1 == "s" {
+        let result: bool = match op {
+            "<" => left.2 < right.2,
+            "<=" => left.2 <= right.2,
+            ">" => left.2 > right.2,
+            _ => left.2 >= right.2,
+        }
+        return (true, "b", if result { "true" } else { "false" })
+    }
+    let a: i64 = match mdx_num_milli(left.2) {
+        .Some(value) => value,
+        .None => return (false, "", ""),
+    }
+    let b: i64 = match mdx_num_milli(right.2) {
+        .Some(value) => value,
+        .None => return (false, "", ""),
+    }
+    if op == "+" { return (true, "n", mdx_milli_text(a + b)) }
+    if op == "-" { return (true, "n", mdx_milli_text(a - b)) }
+    if op == "*" {
+        // milli * milli / 1000, guarded against overflow.
+        if a > 9000000000 || a < -9000000000
+            || b > 9000000000 || b < -9000000000 {
+            return (false, "", "")
+        }
+        return (true, "n", mdx_milli_text(a * b / 1000))
+    }
+    if op == "/" {
+        if b == 0 { return (false, "", "") }
+        return (true, "n", mdx_milli_text(a * 1000 / b))
+    }
+    if op == "%" {
+        if b == 0 { return (false, "", "") }
+        return (true, "n", mdx_milli_text(a % b))
+    }
+    if op == "<" { return (true, "b", if a < b { "true" } else { "false" }) }
+    if op == "<=" { return (true, "b", if a <= b { "true" } else { "false" }) }
+    if op == ">" { return (true, "b", if a > b { "true" } else { "false" }) }
+    if op == ">=" { return (true, "b", if a >= b { "true" } else { "false" }) }
+    (false, "", "")
+}
+
+priv fn mdx_expr_ternary(text: str, pos: u64,
+    vars: Vec<(str, str)>) -> (bool, str, str, u64) {
+    let cond = mdx_expr_binary(text, pos, vars, ["||"], 6)
+    if !cond.0 { return cond }
+    let i: u64 = mdx_skip_ws(text, cond.3)
+    if i < text.len() && text.byte(i) == 63 {
+        let yes = mdx_expr_ternary(text, i + 1, vars)
+        if !yes.0 { return (false, "", "", pos) }
+        let colon: u64 = mdx_skip_ws(text, yes.3)
+        if colon >= text.len() || text.byte(colon) != 58 {
+            return (false, "", "", pos)
+        }
+        let no = mdx_expr_ternary(text, colon + 1, vars)
+        if !no.0 { return (false, "", "", pos) }
+        if mdx_expr_truthy(cond.1, cond.2) {
+            return (true, yes.1, yes.2, no.3)
+        }
+        return (true, no.1, no.2, no.3)
+    }
+    (true, cond.1, cond.2, i)
+}
+
+// Evaluate a whole expression; .Some((kind, text)) only when the
+// entire input parses. Anything else is rejected whole.
+priv fn mdx_eval_expr(text: str, vars: Vec<(str, str)>)
+    -> Option<(str, str)> {
+    let result = mdx_expr_ternary(text, 0, vars)
+    if !result.0 { return .None }
+    if mdx_skip_ws(text, result.3) < text.len() { return .None }
+    .Some((result.1, result.2))
+}
+
+// Balanced {...} at the start of rest (strings/templates
+// respected): (inner, consumed), ("", 0) when unbalanced.
+priv fn mdx_braced(rest: str) -> (str, u64) {
+    if !rest.starts_with("{") { return ("", 0) }
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 34 || b == 39 || b == 96 {
+            let j: u64 = i + 1
+            while j < rest.len() && rest.byte(j) != b {
+                if rest.byte(j) == 92 { j += 1 }
+                if b == 96 && rest.byte(j) == 36
+                    && j + 1 < rest.len() && rest.byte(j + 1) == 123 {
+                    let nested = mdx_braced(rest[j + 1..rest.len()].clone())
+                    if nested.1 > 0 { j += nested.1; continue }
+                }
+                j += 1
+            }
+            i = j + 1
+            continue
+        }
+        if b == 123 { depth += 1 }
+        if b == 125 {
+            depth -= 1
+            if depth == 0 {
+                return (rest[1..i].clone(), i + 1)
+            }
+        }
+        i += 1
+    }
+    ("", 0)
+}
+
+// Escape an evaluated expression value for insertion into the
+// markdown stream: markdown punctuation is backslash-escaped so
+// the value renders as literal text, never as markup.
+priv fn mdx_expr_text(value: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < value.len() {
+        let b: u8 = value.byte(i)
+        if md_is_punct(b) {
+            out.push("\\")
+            out.push(value[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        let step: u64 = md_char_len(b)
+        out.push(value[i..i + step].clone())
+        i += step
+    }
+    out
+}
+
+// Parse import/export declarations (outside fenced code).
+// Returns (document without those lines, vars, aliases) where
+// aliases maps a local component name to its original name.
+priv fn mdx_declarations(md: str, vars_in: Vec<(str, str)>)
+    -> (str, Vec<(str, str)>, Vec<(str, str)>) {
+    let vars: Vec<(str, str)> = vars_in.clone()
+    let aliases: Vec<(str, str)> = []
+    let out_lines: Vec<str> = []
+    let fence_run: u64 = 0
+    let fence_ch: u8 = 0
+    for line in md.split("\n") {
+        if fence_run > 0 {
+            out_lines.push(line.clone())
+            if md_fence_close(line, fence_ch, fence_run) {
+                fence_run = 0
+            }
+            continue
+        }
+        let fence = md_fence_open(line)
+        if fence.1 > 0 {
+            fence_ch = fence.0
+            fence_run = fence.1
+            out_lines.push(line.clone())
+            continue
+        }
+        let trimmed: str = line.trim().clone()
+        if trimmed.starts_with("import ") || trimmed.starts_with("import{")
+            || trimmed.starts_with("import\"") || trimmed.starts_with("import'") {
+            // import Name from "..." / import {A, B as C} from
+            // "..." / import Name, {A} from "..." / import "..."
+            let body: str = trimmed[6..trimmed.len()].trim().clone()
+            let from_at: u64 = try { body.find(" from ")? }
+                catch { _ => body.len() }
+            let clause: str = body[0..from_at].trim().clone()
+            if clause.starts_with("{") && clause.ends_with("}") {
+                for part in clause[1..clause.len() - 1].clone().split(",") {
+                    let item: str = part.trim().clone()
+                    if item.is_empty() { continue }
+                    let as_at: u64 = try { item.find(" as ")? }
+                        catch { _ => item.len() }
+                    let original: str = item[0..as_at].trim().clone()
+                    let local: str = if as_at < item.len() {
+                        item[as_at + 4..item.len()].trim().clone()
+                    } else { original.clone() }
+                    if !local.is_empty() && !original.is_empty() {
+                        aliases.push((local, original))
+                    }
+                }
+            } else if !clause.starts_with("\"") && !clause.starts_with("'")
+                && !clause.starts_with("*") {
+                // Default import, optionally with named imports.
+                let comma: u64 = try { clause.find(",")? }
+                    catch { _ => clause.len() }
+                let local: str = clause[0..comma].trim().clone()
+                if !local.is_empty() {
+                    aliases.push((local.clone(), local))
+                }
+                if comma < clause.len() {
+                    let named: str = clause[comma + 1..clause.len()].trim().clone()
+                    if named.starts_with("{") && named.ends_with("}") {
+                        for part in named[1..named.len() - 1].clone().split(",") {
+                            let item: str = part.trim().clone()
+                            if item.is_empty() { continue }
+                            let as_at: u64 = try { item.find(" as ")? }
+                                catch { _ => item.len() }
+                            let original: str = item[0..as_at].trim().clone()
+                            let alias: str = if as_at < item.len() {
+                                item[as_at + 4..item.len()].trim().clone()
+                            } else { original.clone() }
+                            if !alias.is_empty() && !original.is_empty() {
+                                aliases.push((alias, original))
+                            }
+                        }
+                    }
+                }
+            }
+            out_lines.push("")
+            continue
+        }
+        if trimmed.starts_with("export ") {
+            let body: str = trimmed[7..trimmed.len()].trim().clone()
+            let decl: str = ""
+            for keyword in ["const ", "let ", "var "] {
+                if body.starts_with(keyword) {
+                    decl = body[keyword.len()..body.len()].trim().clone()
+                }
+            }
+            if !decl.is_empty() {
+                let eq: u64 = try { decl.find("=")? }
+                    catch { _ => decl.len() }
+                if eq < decl.len() {
+                    let name: str = decl[0..eq].trim().clone()
+                    let expr: str = decl[eq + 1..decl.len()].trim().clone()
+                    let expr: str = if expr.ends_with(";") {
+                        expr[0..expr.len() - 1].trim().clone()
+                    } else { expr }
+                    // Only plain identifiers with a safe literal
+                    // expression become variables.
+                    let ident: bool = !name.is_empty()
+                        && mdx_is_ident_start(name.byte(0))
+                    let k: u64 = 0
+                    while k < name.len() {
+                        if !mdx_is_ident_byte(name.byte(k)) {
+                            ident = false
+                        }
+                        k += 1
+                    }
+                    if ident {
+                        match mdx_eval_expr(expr, vars) {
+                            .Some(value) => {
+                                let replaced: bool = false
+                                let vi: u64 = 0
+                                while vi < vars.len() {
+                                    if vars[vi].0 == name {
+                                        vars[vi] = (name.clone(), value.1.clone())
+                                        replaced = true
+                                    }
+                                    vi += 1
+                                }
+                                if !replaced {
+                                    vars.push((name, value.1))
+                                }
+                            }
+                            .None => (),
+                        }
+                    }
+                }
+            }
+            out_lines.push("")
+            continue
+        }
+        out_lines.push(line.clone())
+    }
+    let text: str = ""
+    let i: u64 = 0
+    while i < out_lines.len() {
+        if i > 0 { text.push("\n") }
+        text.push(out_lines[i].clone())
+        i += 1
+    }
+    (text, move vars, move aliases)
+}
+
+priv fn mdx_resolve_alias(aliases: Vec<(str, str)>, name: str) -> str {
+    for pair in aliases {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    name.clone()
+}
 
 pub struct MdxProps {
     pub name: str = "",
@@ -4437,10 +6166,29 @@ pub fn App.render_mdx(app: App, md: str) -> str {
     mdx_to_html_with(md, app.mdx_components.clone())
 }
 
+// Render MDX with caller variables for {expressions}
+// (export const declarations in the document add to these).
+pub fn App.render_mdx_with_vars(app: App, md: str,
+    vars: Vec<(str, str)>) -> str {
+    mdx_to_html_with_vars(md, app.mdx_components.clone(), vars)
+}
+
+// Frontmatter fields as MDX expression variables: both
+// {title} and {frontmatter.title} resolve, plus {slug}.
+priv fn mdx_entry_vars(entry: Entry) -> Vec<(str, str)> {
+    let vars: Vec<(str, str)> = [("slug", entry.slug.clone())]
+    for field in entry.fields {
+        vars.push((field.0.clone(), field.1.clone()))
+        vars.push(("frontmatter.${field.0}", field.1.clone()))
+    }
+    move vars
+}
+
 // Render a collection entry with this app's registered components.
 pub fn App.render_entry(app: App, entry: Entry) -> str {
     if entry.kind == "mdx" {
-        mdx_to_html_with(entry.body_md, app.mdx_components.clone())
+        mdx_to_html_with_vars(entry.body_md, app.mdx_components.clone(),
+            mdx_entry_vars(entry))
     } else {
         markdown_to_html(entry.body_md)
     }
@@ -4449,7 +6197,8 @@ pub fn App.render_entry(app: App, entry: Entry) -> str {
 // Same from a page handler: ctx carries the app registry.
 pub fn Context.render_entry(ctx: Context, entry: Entry) -> str {
     if entry.kind == "mdx" {
-        mdx_to_html_with(entry.body_md, ctx.mdx_components.clone())
+        mdx_to_html_with_vars(entry.body_md, ctx.mdx_components.clone(),
+            mdx_entry_vars(entry))
     } else {
         markdown_to_html(entry.body_md)
     }
@@ -4457,6 +6206,11 @@ pub fn Context.render_entry(ctx: Context, entry: Entry) -> str {
 
 pub fn Context.render_mdx(ctx: Context, md: str) -> str {
     mdx_to_html_with(md, ctx.mdx_components.clone())
+}
+
+pub fn Context.render_mdx_with_vars(ctx: Context, md: str,
+    vars: Vec<(str, str)>) -> str {
+    mdx_to_html_with_vars(md, ctx.mdx_components.clone(), vars)
 }
 
 priv fn mdx_attr(tag: str, name: str) -> str {
@@ -4484,11 +6238,13 @@ priv fn mdx_tag_name(tag: str) -> str {
     tag[1..i].clone()
 }
 
-// All attrs of a component tag, in source order. Values may be
-// double-quoted, single-quoted, {expression}, or a bare token; a
-// name with no value is a boolean prop ("true").
-priv fn mdx_attrs(tag: str) -> Vec<(str, str)> {
-    let attrs: Vec<(str, str)> = []
+// All attrs of a component tag, in source order:
+// (name, value, is_expression). Values may be double-quoted,
+// single-quoted, {expression}, or a bare token; a name with no
+// value is a boolean prop ("true"). Spread {...props} is
+// skipped: there is no props object to spread in safe MDX.
+priv fn mdx_attrs(tag: str) -> Vec<(str, str, bool)> {
+    let attrs: Vec<(str, str, bool)> = []
     let name: str = mdx_tag_name(tag)
     let i: u64 = 1 + name.len()
     while i < tag.len() {
@@ -4498,6 +6254,13 @@ priv fn mdx_attrs(tag: str) -> Vec<(str, str)> {
         }
         if i >= tag.len() || tag.byte(i) == 62 { break }
         if tag.byte(i) == 47 { break }
+        if tag.byte(i) == 123 {
+            // Spread attribute: skip the balanced {...}.
+            let braced = mdx_braced(tag[i..tag.len()].clone())
+            if braced.1 == 0 { break }
+            i += braced.1
+            continue
+        }
         let start: u64 = i
         while i < tag.len() {
             let b: u8 = tag.byte(i)
@@ -4517,29 +6280,23 @@ priv fn mdx_attrs(tag: str) -> Vec<(str, str)> {
                 i += 1
                 let value_start: u64 = i
                 while i < tag.len() && tag.byte(i) != quote { i += 1 }
-                attrs.push((key, tag[value_start..i].clone()))
+                attrs.push((key, tag[value_start..i].clone(), false))
                 if i < tag.len() { i += 1 }
             } else if i < tag.len() && tag.byte(i) == 123 {
-                i += 1
-                let value_start: u64 = i
-                let depth: u64 = 1
-                while i < tag.len() && depth > 0 {
-                    if tag.byte(i) == 123 { depth += 1 }
-                    if tag.byte(i) == 125 { depth -= 1 }
-                    if depth > 0 { i += 1 }
-                }
-                attrs.push((key, tag[value_start..i].clone()))
-                if i < tag.len() { i += 1 }
+                let braced = mdx_braced(tag[i..tag.len()].clone())
+                if braced.1 == 0 { break }
+                attrs.push((key, braced.0, true))
+                i += braced.1
             } else {
                 let value_start: u64 = i
                 while i < tag.len() && tag.byte(i) != 32 && tag.byte(i) != 62
                     && tag.byte(i) != 47 {
                     i += 1
                 }
-                attrs.push((key, tag[value_start..i].clone()))
+                attrs.push((key, tag[value_start..i].clone(), false))
             }
         } else {
-            attrs.push((key, "true".clone()))
+            attrs.push((key, "true".clone(), false))
         }
     }
     move attrs
@@ -4552,17 +6309,40 @@ priv fn mdx_lookup(components: Vec<MdxComponent>, name: str) -> Option<fn(MdxPro
     .None
 }
 
-priv fn mdx_component(tag: str, inner: str, components: Vec<MdxComponent>) -> Option<str> {
+priv fn mdx_attr_value(attrs: Vec<(str, str)>, want: str) -> str {
+    for pair in attrs {
+        if pair.0 == want { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn mdx_component(tag: str, inner: str,
+    components: Vec<MdxComponent>, vars: Vec<(str, str)>,
+    aliases: Vec<(str, str)>) -> Option<str> {
     let components: Vec<MdxComponent> = components.clone()
-    let name: str = mdx_tag_name(tag)
+    let raw_name: str = mdx_tag_name(tag)
+    let name: str = mdx_resolve_alias(aliases, raw_name)
+    // Evaluate {expression} props with the safe evaluator;
+    // an invalid expression becomes an empty prop (fail closed).
+    let attrs: Vec<(str, str)> = []
+    for attr in mdx_attrs(tag) {
+        if attr.2 {
+            match mdx_eval_expr(attr.1, vars) {
+                .Some(value) => attrs.push((attr.0.clone(), value.1)),
+                .None => attrs.push((attr.0.clone(), "".clone())),
+            }
+        } else {
+            attrs.push((attr.0.clone(), attr.1.clone()))
+        }
+    }
     // Registered user components win over the built-ins.
     match mdx_lookup(components, name) {
         .Some(render) => {
             let props = MdxProps {
                 name: name.clone(),
-                attrs: mdx_attrs(tag),
+                attrs,
                 children_md: inner.clone(),
-                children_html: mdx_to_html_with(inner, components),
+                children_html: mdx_to_html_with_vars(inner, components, vars),
             }
             let render_fn: fn(MdxProps) -> str = render
             let html: str = render_fn(props).clone()
@@ -4571,7 +6351,7 @@ priv fn mdx_component(tag: str, inner: str, components: Vec<MdxComponent>) -> Op
         .None => (),
     }
     if name == "Counter" {
-        let start: str = mdx_attr(tag, "start")
+        let start: str = mdx_attr_value(attrs, "start")
         let digits: bool = !start.is_empty()
         let j: u64 = 0
         while j < start.len() {
@@ -4584,14 +6364,43 @@ priv fn mdx_component(tag: str, inner: str, components: Vec<MdxComponent>) -> Op
         return .Some(html.render())
     }
     if name == "Callout" {
-        let kind: str = mdx_attr(tag, "type")
+        let kind: str = mdx_attr_value(attrs, "type")
         let cls: str = if kind.is_empty() { "callout".clone() } else { "callout callout-${kind}" }
-        return .Some("<aside class=\"${esc(cls)}\">${mdx_to_html_with(inner, components)}</aside>")
+        return .Some("<aside class=\"${esc(cls)}\">${mdx_to_html_with_vars(inner, components, vars)}</aside>")
     }
     if name == "Badge" {
-        return .Some("<span class=\"badge\">${esc(inner.trim())}</span>")
+        let body: str = mdx_to_html_with_vars(inner.trim(), components, vars)
+        let body: str = if body.starts_with("<p>") && body.ends_with("</p>") {
+            body[3..body.len() - 4].clone()
+        } else { body }
+        return .Some("<span class=\"badge\">${body}</span>")
     }
     .None
+}
+
+// Index just past the ">" ending the tag at the start of tail,
+// respecting quoted values and {expression} braces (a ">" inside
+// either does not end the tag). tail.len() when unterminated.
+priv fn mdx_tag_end(tail: str) -> u64 {
+    let i: u64 = 1
+    while i < tail.len() {
+        let b: u8 = tail.byte(i)
+        if b == 34 || b == 39 {
+            let j: u64 = i + 1
+            while j < tail.len() && tail.byte(j) != b { j += 1 }
+            i = j + 1
+            continue
+        }
+        if b == 123 {
+            let braced = mdx_braced(tail[i..tail.len()].clone())
+            if braced.1 == 0 { return tail.len() }
+            i += braced.1
+            continue
+        }
+        if b == 62 { return i + 1 }
+        i += 1
+    }
+    tail.len()
 }
 
 // Index of the matching "</name>" in after, counting nested
@@ -4619,11 +6428,11 @@ priv fn mdx_close_at(after: str, name: str) -> u64 {
                 || tail.byte(next_at) == 47 || tail.byte(next_at) == 10
                 || tail.byte(next_at) == 9
             if boundary {
-                let gt: u64 = try { tail.find(">")? } catch { _ => tail.len() }
-                if gt < tail.len() && !tail[0..gt + 1].ends_with("/>") {
+                let gt: u64 = mdx_tag_end(tail)
+                if gt < tail.len() && !tail[0..gt].ends_with("/>") {
                     depth += 1
                 }
-                i += gt + 1
+                i += if gt > 0 { gt } else { 1 }
                 continue
             }
         }
@@ -4639,43 +6448,128 @@ pub fn mdx_to_html(md: str) -> str {
 // MDX with an explicit component registry (App.register_component
 // stores one on the app; this is the underlying renderer).
 pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
+    mdx_to_html_with_vars(md, components, [])
+}
+
+// MDX with a component registry and expression variables.
+// Import/export declarations in the document are honoured
+// (imports alias registered/built-in components, export const
+// defines variables); {expressions} in text and props are
+// evaluated by the safe evaluator above.
+pub fn mdx_to_html_with_vars(md: str, components: Vec<MdxComponent>,
+    vars_in: Vec<(str, str)>) -> str {
+    let declared = mdx_declarations(md, vars_in)
+    let vars: Vec<(str, str)> = declared.1
+    let aliases: Vec<(str, str)> = declared.2
     let rendered: Vec<str> = []
     let text: str = ""
-    let rest: str = md.clone()
+    let rest: str = declared.0
     // Placeholder prefix guaranteed absent from the source, so
     // author text can never forge a component placeholder and
     // duplicate rendered component HTML.
     let placeholder: str = "ASTROBLOODMDXCOMPONENT"
     while md.contains(placeholder) { placeholder.push("X") }
     while true {
-        // Components inside fenced code blocks or inline code
-        // spans are literal code, never executed: copy the code
-        // region verbatim before looking for the next tag.
+        // Components and expressions inside fenced code blocks or
+        // inline code spans are literal code, never evaluated:
+        // copy the code region verbatim before looking further.
         let tick: u64 = try { rest.find("`")? } catch { _ => rest.len() }
+        let tilde: u64 = try { rest.find("~~~")? } catch { _ => rest.len() }
         let lt: u64 = try { rest.find("<")? } catch { _ => rest.len() }
-        if tick < lt {
-            let tail: str = rest[tick..rest.len()].clone()
-            if tail.starts_with("```") {
-                let close: u64 = try { tail[3..tail.len()].find("```")? }
-                    catch { _ => tail.len() }
-                let take: u64 = if close < tail.len() { tick + 3 + close + 3 }
-                    else { rest.len() }
-                text.push(rest[0..take])
-                rest = rest[take..rest.len()].clone()
+        let brace: u64 = try { rest.find("{")? } catch { _ => rest.len() }
+        let code_at: u64 = if tick < tilde { tick } else { tilde }
+        if code_at < lt && code_at < brace && code_at < rest.len() {
+            let tail: str = rest[code_at..rest.len()].clone()
+            let fence = md_fence_open(tail.split("\n")[0].clone())
+            if fence.1 > 0 {
+                // Fenced block: copy through the closing fence.
+                let lines: Vec<str> = tail.split("\n")
+                let take: u64 = lines[0].len()
+                let li: u64 = 1
+                while li < lines.len() {
+                    take += 1 + lines[li].len()
+                    if md_fence_close(lines[li], fence.0, fence.1) {
+                        li += 1
+                        break
+                    }
+                    li += 1
+                }
+                if take > tail.len() { take = tail.len() }
+                text.push(rest[0..code_at + take])
+                rest = rest[code_at + take..rest.len()].clone()
                 continue
             }
-            let close: u64 = try { tail[1..tail.len()].find("`")? }
-                catch { _ => tail.len() }
-            if close < tail.len() {
-                let take: u64 = tick + 1 + close + 1
-                text.push(rest[0..take])
-                rest = rest[take..rest.len()].clone()
+            if tail.starts_with("`") {
+                let span = md_code_span(tail)
+                if span.1 > 0 {
+                    text.push(rest[0..code_at + span.1])
+                    rest = rest[code_at + span.1..rest.len()].clone()
+                    continue
+                }
+                // Unclosed backtick run is literal text.
+                let run: u64 = 0
+                while run < tail.len() && tail.byte(run) == 96 {
+                    run += 1
+                }
+                text.push(rest[0..code_at + run])
+                rest = rest[code_at + run..rest.len()].clone()
                 continue
             }
-            // Unclosed backtick is literal text; move past it.
-            text.push(rest[0..tick + 1])
-            rest = rest[tick + 1..rest.len()].clone()
+            text.push(rest[0..code_at + 1])
+            rest = rest[code_at + 1..rest.len()].clone()
             continue
+        }
+        // {expression} in text, including the conditional
+        // component form {cond && <Badge>x</Badge>}.
+        if brace < lt && brace < rest.len() {
+            let tail: str = rest[brace..rest.len()].clone()
+            let braced = mdx_braced(tail)
+            if braced.1 == 0 {
+                text.push(rest[0..brace + 1])
+                rest = rest[brace + 1..rest.len()].clone()
+                continue
+            }
+            let inner_expr: str = braced.0.trim().clone()
+            // Conditional component: expr && <Component ...>
+            let and_at: u64 = try { inner_expr.find("&&")? }
+                catch { _ => inner_expr.len() }
+            if and_at < inner_expr.len() {
+                let rhs: str = inner_expr[and_at + 2..inner_expr.len()]
+                    .trim().clone()
+                if rhs.starts_with("<") {
+                    match mdx_eval_expr(
+                        inner_expr[0..and_at].trim().clone(), vars) {
+                        .Some(cond) => {
+                            text.push(rest[0..brace])
+                            if mdx_expr_truthy(cond.0, cond.1) {
+                                text.push("\n\n${placeholder}${rendered.len()}X\n\n")
+                                rendered.push(mdx_to_html_with_vars(
+                                    rhs, components, vars))
+                            }
+                            rest = rest[brace + braced.1..rest.len()].clone()
+                            continue
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            match mdx_eval_expr(inner_expr, vars) {
+                .Some(value) => {
+                    text.push(rest[0..brace])
+                    if value.0 != "null" {
+                        text.push(mdx_expr_text(value.1))
+                    }
+                    rest = rest[brace + braced.1..rest.len()].clone()
+                    continue
+                }
+                .None => {
+                    // Not a safe expression: literal brace, the
+                    // rest renders as ordinary markdown text.
+                    text.push(rest[0..brace + 1])
+                    rest = rest[brace + 1..rest.len()].clone()
+                    continue
+                }
+            }
         }
         let open: u64 = lt
         if open >= rest.len() {
@@ -4683,27 +6577,28 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
             break
         }
         let tail: str = rest[open..rest.len()].clone()
-        let gt: u64 = try { tail.find(">")? } catch { _ => tail.len() }
-        if gt >= tail.len() {
+        let gt: u64 = mdx_tag_end(tail)
+        if gt >= tail.len() && !tail.ends_with(">") {
             text.push(rest)
             break
         }
-        let tag: str = tail[0..gt + 1].clone()
-        let after: str = tail[gt + 1..tail.len()].clone()
+        let tag: str = tail[0..gt].clone()
+        let after: str = tail[gt..tail.len()].clone()
         let name: str = mdx_tag_name(tag)
         // Capitalized tags are component candidates; a registered
-        // name is one whatever its case. Anything else is literal
-        // text for the markdown renderer to escape.
+        // or imported name is one whatever its case. Anything
+        // else is literal text for the markdown renderer.
+        let resolved: str = mdx_resolve_alias(aliases, name)
         let is_component: bool = !name.is_empty()
             && ((name.byte(0) >= 65 && name.byte(0) <= 90)
-                || mdx_lookup(components, name).is_some())
+                || mdx_lookup(components, resolved).is_some())
         if !is_component {
             text.push(rest[0..open + 1])
             rest = rest[open + 1..rest.len()].clone()
             continue
         }
         if tag.ends_with("/>") {
-            match mdx_component(tag, "", components) {
+            match mdx_component(tag, "", components, vars, aliases) {
                 .Some(html) => {
                     text.push(rest[0..open])
                     text.push("\n\n${placeholder}${rendered.len()}X\n\n")
@@ -4726,7 +6621,7 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
             continue
         }
         let inner: str = after[0..close_at].clone()
-        match mdx_component(tag, inner, components) {
+        match mdx_component(tag, inner, components, vars, aliases) {
             .Some(html) => {
                 text.push(rest[0..open])
                 text.push("\n\n${placeholder}${rendered.len()}X\n\n")
@@ -4749,7 +6644,11 @@ pub fn mdx_to_html_with(md: str, components: Vec<MdxComponent>) -> str {
 }
 
 pub fn render_entry(entry: Entry) -> str {
-    if entry.kind == "mdx" { mdx_to_html(entry.body_md) } else { markdown_to_html(entry.body_md) }
+    if entry.kind == "mdx" {
+        mdx_to_html_with_vars(entry.body_md, [], mdx_entry_vars(entry))
+    } else {
+        markdown_to_html(entry.body_md)
+    }
 }
 
 // ------------------------------------------------------------------

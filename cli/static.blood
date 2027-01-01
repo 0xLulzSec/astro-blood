@@ -20,10 +20,10 @@ namespace astro_cli
 // src/layouts/main.html when present) wraps every page that is
 // not already a full HTML document. Placeholders: {{content}},
 // {{title}} and any frontmatter key, plus {{counter}} /
-// {{counter:N}} for the inline counter island. Markdown is a
-// documented subset (headings, paragraphs, lists, tables,
-// blockquotes, fenced code, links/images, bold/italic/code);
-// use Blood-app mode for full GFM/MDX.
+// {{counter:N}} for the inline counter island. Markdown is
+// CommonMark core + GFM tables/task lists/strikethrough/
+// footnotes (raw HTML escaped); MDX components/expressions
+// are Blood-app mode.
 
 priv fn scan_files(dir: str, prefix: str, ext_a: str, ext_b: str, mut out: Vec<str>)
     needs { std.sys.Fs } {
@@ -192,77 +192,548 @@ priv fn md_safe_url_static(url: str) -> str {
     cleaned
 }
 
-// Inline markdown: **bold**, *italic*, `code`, [text](url),
-// ![alt](src). Everything else is HTML-escaped.
-pub fn inline_md_static(text: str) -> str {
+// Markdown for static/dynamic template pages: CommonMark core
+// plus GFM tables/task lists/strikethrough/footnotes, mirroring
+// the Blood-app renderer (astro.markdown_to_html) without
+// depending on the astro package (the CLI stays small enough
+// for Hugo-class cold builds). Raw HTML is escaped, never
+// passed through, and URLs use the same allowlist.
+
+priv fn md_char_width(lead: u8) -> u64 {
+    if lead < 128 { 1 } else if lead < 224 { 2 }
+    else if lead < 240 { 3 } else { 4 }
+}
+
+priv fn md_is_punct_static(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64)
+        || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn md_entity_static(rest: str) -> (str, u64) {
+    if !rest.starts_with("&") { return ("", 0) }
+    let semi: u64 = try { rest.find(";")? } catch { _ => rest.len() }
+    if semi >= rest.len() || semi < 2 || semi > 32 { return ("", 0) }
+    let body: str = rest[1..semi].clone()
+    if body.starts_with("#") {
+        let digits: str = body[1..body.len()].clone()
+        let hex: bool = digits.starts_with("x") || digits.starts_with("X")
+        let num_text: str = if hex {
+            digits[1..digits.len()].clone()
+        } else { digits }
+        if num_text.is_empty() || num_text.len() > 8 { return ("", 0) }
+        let value: u64 = 0
+        let i: u64 = 0
+        while i < num_text.len() {
+            let b: u8 = num_text.byte(i)
+            let digit: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() }
+                else if hex && b >= 97 && b <= 102 { (b - 87).to_u64() }
+                else if hex && b >= 65 && b <= 70 { (b - 55).to_u64() }
+                else { return ("", 0) }
+            value = value * (if hex { 16 } else { 10 }) + digit
+            if value > 1114111 { value = 1114112 }
+            i += 1
+        }
+        if value == 0 || value > 1114111
+            || (value >= 55296 && value <= 57343) {
+            return ("�", semi + 1)
+        }
+        let out = std.bytes.Bytes.new()
+        if value < 128 {
+            out.push_byte(value.to_u8())
+        } else if value < 2048 {
+            out.push_byte((192 + value / 64).to_u8())
+            out.push_byte((128 + value % 64).to_u8())
+        } else if value < 65536 {
+            out.push_byte((224 + value / 4096).to_u8())
+            out.push_byte((128 + (value / 64) % 64).to_u8())
+            out.push_byte((128 + value % 64).to_u8())
+        } else {
+            out.push_byte((240 + value / 262144).to_u8())
+            out.push_byte((128 + (value / 4096) % 64).to_u8())
+            out.push_byte((128 + (value / 64) % 64).to_u8())
+            out.push_byte((128 + value % 64).to_u8())
+        }
+        return (out.to_str() ?? "�".clone(), semi + 1)
+    }
+    for pair in [("amp", "&"), ("lt", "<"), ("gt", ">"),
+        ("quot", "\""), ("apos", "'"), ("nbsp", " "),
+        ("copy", "©"), ("reg", "®"), ("trade", "™"),
+        ("hellip", "…"), ("mdash", "—"), ("ndash", "–"),
+        ("lsquo", "‘"), ("rsquo", "’"), ("ldquo", "“"),
+        ("rdquo", "”"), ("laquo", "«"), ("raquo", "»"),
+        ("times", "×"), ("divide", "÷"), ("deg", "°"),
+        ("euro", "€"), ("pound", "£"), ("yen", "¥"),
+        ("check", "✓"), ("star", "★")] {
+        if pair.0 == body { return (pair.1.clone(), semi + 1) }
+    }
+    ("", 0)
+}
+
+priv fn md_code_span_static(rest: str) -> (str, u64) {
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == 96 { n += 1 }
+    if n == 0 { return ("", 0) }
+    let i: u64 = n
+    while i < rest.len() {
+        if rest.byte(i) == 96 {
+            let run: u64 = 0
+            while i + run < rest.len() && rest.byte(i + run) == 96 {
+                run += 1
+            }
+            if run == n {
+                let content: str = rest[n..i].clone()
+                content = std.text.replace(content, "\n", " ")
+                if content.len() >= 2 && content.starts_with(" ")
+                    && content.ends_with(" ")
+                    && !content.trim().is_empty() {
+                    content = content[1..content.len() - 1].clone()
+                }
+                return (content, i + run)
+            }
+            i += run
+        } else {
+            i += 1
+        }
+    }
+    ("", 0)
+}
+
+priv fn md_ref_norm_static(id: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let last_space: bool = true
+    let i: u64 = 0
+    while i < id.len() {
+        let b: u8 = id.byte(i)
+        if b == 32 || b == 9 || b == 10 {
+            if !last_space {
+                out.push_byte(32)
+                last_space = true
+            }
+        } else {
+            out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b })
+            last_space = false
+        }
+        i += 1
+    }
+    let text: str = out.to_str() ?? id.clone()
+    text.trim().clone()
+}
+
+priv fn md_title_static(text: str) -> str {
+    if text.len() >= 2 {
+        let first: u8 = text.byte(0)
+        let last: u8 = text.byte(text.len() - 1)
+        if (first == 34 && last == 34) || (first == 39 && last == 39)
+            || (first == 40 && last == 41) {
+            return text[1..text.len() - 1].clone()
+        }
+    }
+    ""
+}
+
+// (ok, label, url, consumed, title) for [label](dest "title").
+priv fn md_link_static(s: str) -> (bool, str, str, u64, str) {
+    if !s.starts_with("[") { return (false, "", "", 0, "") }
+    let depth: u64 = 0
+    let i: u64 = 0
+    let label_end: u64 = s.len()
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92 && i + 1 < s.len() { i += 2; continue }
+        if b == 91 { depth += 1 }
+        if b == 93 {
+            depth -= 1
+            if depth == 0 { label_end = i; break }
+        }
+        i += 1
+    }
+    if label_end >= s.len() { return (false, "", "", 0, "") }
+    let label: str = s[1..label_end].clone()
+    let after: str = s[label_end + 1..s.len()].clone()
+    if !after.starts_with("(") { return (false, "", "", 0, "") }
+    let inner: str = after[1..after.len()].clone()
+    let lead: u64 = 0
+    while lead < inner.len()
+        && (inner.byte(lead) == 32 || inner.byte(lead) == 9
+            || inner.byte(lead) == 10) {
+        lead += 1
+    }
+    if lead < inner.len() && inner.byte(lead) == 60 {
+        let gt: u64 = try { inner.find(">")? } catch { _ => inner.len() }
+        if gt >= inner.len() { return (false, "", "", 0, "") }
+        let tail: str = inner[gt + 1..inner.len()].clone()
+        let close: u64 = try { tail.find(")")? } catch { _ => tail.len() }
+        if close >= tail.len() { return (false, "", "", 0, "") }
+        let between: str = tail[0..close].trim().clone()
+        if !between.is_empty() && md_title_static(between).is_empty()
+            && between != "\"\"" && between != "''" {
+            return (false, "", "", 0, "")
+        }
+        return (true, label, inner[lead + 1..gt].clone(),
+            label_end + 2 + gt + 1 + close + 1,
+            md_title_static(between))
+    }
+    let j: u64 = lead
+    let parens: u64 = 0
+    while j < inner.len() {
+        let b: u8 = inner.byte(j)
+        if b == 92 && j + 1 < inner.len() { j += 2; continue }
+        if b == 40 { parens += 1 }
+        if b == 41 {
+            if parens == 0 { break }
+            parens -= 1
+        }
+        if (b == 32 || b == 9 || b == 10) && parens == 0 { break }
+        // Control bytes stay in the destination so the URL
+        // allowlist sees (and neutralizes) the obfuscated
+        // scheme instead of the text leaking literally.
+        j += 1
+    }
+    let url: str = inner[lead..j].clone()
+    let tail: str = inner[j..inner.len()].clone()
+    let close: u64 = try { tail.find(")")? } catch { _ => tail.len() }
+    if close >= tail.len() { return (false, "", "", 0, "") }
+    let between: str = tail[0..close].trim().clone()
+    if !between.is_empty() && md_title_static(between).is_empty()
+        && between != "\"\"" && between != "''" && between != "()" {
+        if inner.contains(":")
+            && md_safe_url_static(std.text.replace(
+                std.text.replace(inner.trim(), "\t", ""), " ", "")) == "#" {
+            return (true, label, inner[lead..j + close].clone(),
+                label_end + 2 + j + close + 1, "")
+        }
+        return (false, "", "", 0, "")
+    }
+    (true, label, url, label_end + 2 + j + close + 1,
+        md_title_static(between))
+}
+
+priv fn md_ref_link_static(s: str, refs: Vec<(str, str, str)>)
+    -> (bool, str, str, str, u64) {
+    if !s.starts_with("[") { return (false, "", "", "", 0) }
+    let depth: u64 = 0
+    let i: u64 = 0
+    let close: u64 = s.len()
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 92 && i + 1 < s.len() { i += 2; continue }
+        if b == 91 { depth += 1 }
+        if b == 93 {
+            depth -= 1
+            if depth == 0 { close = i; break }
+        }
+        i += 1
+    }
+    if close >= s.len() || close == 0 {
+        return (false, "", "", "", 0)
+    }
+    let label: str = s[1..close].clone()
+    let rest: str = s[close + 1..s.len()].clone()
+    if rest.starts_with("[") {
+        let id_close: u64 = try { rest.find("]")? }
+            catch { _ => rest.len() }
+        if id_close < rest.len() {
+            let id: str = rest[1..id_close].clone()
+            let want: str = if id.trim().is_empty() {
+                label.clone()
+            } else { id }
+            for ref in refs {
+                if ref.0 == md_ref_norm_static(want) {
+                    return (true, label, ref.1.clone(), ref.2.clone(),
+                        close + id_close + 2)
+                }
+            }
+            return (false, "", "", "", 0)
+        }
+    }
+    for ref in refs {
+        if ref.0 == md_ref_norm_static(label) {
+            return (true, label, ref.1.clone(), ref.2.clone(), close + 1)
+        }
+    }
+    (false, "", "", "", 0)
+}
+
+priv fn md_plain_static(label: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < label.len() {
+        let b: u8 = label.byte(i)
+        if b == 42 || b == 95 || b == 96 || b == 126 {
+            i += 1
+            continue
+        }
+        let step: u64 = md_char_width(b)
+        let take: u64 = if i + step <= label.len() {
+            step
+        } else { label.len() - i }
+        out.push(label[i..i + take].clone())
+        i += take
+    }
+    out
+}
+
+priv fn md_em_close_static(tail: str, marker: str) -> u64 {
+    let from: u64 = 0
+    while from < tail.len() {
+        let at: u64 = try { tail[from..tail.len()].find(marker)? }
+            catch { _ => tail.len() }
+        if at >= tail.len() - from { return tail.len() }
+        let pos: u64 = from + at
+        if pos == 0 { from = pos + 1; continue }
+        let prev: u8 = tail.byte(pos - 1)
+        if prev == 32 || prev == 9 || prev == 10 {
+            from = pos + 1
+            continue
+        }
+        if marker.starts_with("_") {
+            let after: u64 = pos + marker.len()
+            let after_b: u8 = if after < tail.len() {
+                tail.byte(after)
+            } else { 0 }
+            let after_word: bool = (after_b >= 65 && after_b <= 90)
+                || (after_b >= 97 && after_b <= 122)
+                || (after_b >= 48 && after_b <= 57) || after_b == 95
+            let prev_word: bool = (prev >= 65 && prev <= 90)
+                || (prev >= 97 && prev <= 122)
+                || (prev >= 48 && prev <= 57) || prev == 95
+            if after < tail.len() && after_word && prev_word {
+                from = pos + 1
+                continue
+            }
+        }
+        return pos
+    }
+    tail.len()
+}
+
+// Inline markdown with reference definitions. Everything that is
+// not generated markup is HTML-escaped.
+priv fn inline_md_refs_static(text: str, refs: Vec<(str, str, str)>,
+    allow_links: bool) -> str {
     let out: str = ""
     let i: u64 = 0
     while i < text.len() {
         let rest: str = text[i..text.len()].clone()
-        if rest.starts_with("**") {
-            let close: u64 = find_from(text, "**", i + 2)
-            if close < text.len() && close > i + 2 {
-                out.push("<strong>${inline_md_static(text[i + 2..close].clone())}</strong>")
-                i = close + 2
+        if rest.starts_with("\\\n") {
+            out.push("<br>")
+            i += 2
+            while i < text.len()
+                && (text.byte(i) == 32 || text.byte(i) == 9) {
+                i += 1
+            }
+            continue
+        }
+        if rest.starts_with("\n") {
+            out.push("\n")
+            i += 1
+            continue
+        }
+        if rest.byte(0) == 32 {
+            let spaces: u64 = 0
+            while spaces < rest.len() && rest.byte(spaces) == 32 {
+                spaces += 1
+            }
+            if spaces >= 2 && spaces < rest.len()
+                && rest.byte(spaces) == 10 {
+                out.push("<br>")
+                i += spaces + 1
+                while i < text.len()
+                    && (text.byte(i) == 32 || text.byte(i) == 9) {
+                    i += 1
+                }
                 continue
             }
         }
-        if rest.starts_with("*") || rest.starts_with("_") {
-            let mark: str = rest[0..1].clone()
-            let close: u64 = find_from(text, mark, i + 1)
-            if close < text.len() && close > i + 1 {
-                out.push("<em>${inline_md_static(text[i + 1..close].clone())}</em>")
-                i = close + 1
+        if rest.starts_with("\\") && rest.len() > 1
+            && md_is_punct_static(rest.byte(1)) {
+            out.push(esc_html(rest[1..2].clone()))
+            i += 2
+            continue
+        }
+        if rest.starts_with("&") {
+            let entity = md_entity_static(rest)
+            if entity.1 > 0 {
+                out.push(esc_html(entity.0))
+                i += entity.1
                 continue
             }
         }
         if rest.starts_with("`") {
-            let close: u64 = find_from(text, "`", i + 1)
-            if close < text.len() {
-                out.push("<code>${esc_html(text[i + 1..close].clone())}</code>")
-                i = close + 1
+            let span = md_code_span_static(rest)
+            if span.1 > 0 {
+                out.push("<code>${esc_html(span.0)}</code>")
+                i += span.1
+                continue
+            }
+            let run: u64 = 0
+            while run < rest.len() && rest.byte(run) == 96 { run += 1 }
+            out.push(rest[0..run].clone())
+            i += run
+            continue
+        }
+        if allow_links && rest.starts_with("![") {
+            let parsed = md_link_static(rest[1..rest.len()].clone())
+            if parsed.0 {
+                let title: str = if parsed.4.is_empty() { "".clone() }
+                    else { " title=\"${esc_html(parsed.4)}\"" }
+                out.push("<img src=\"${esc_html(md_safe_url_static(parsed.2))}\" alt=\"${esc_html(md_plain_static(parsed.1))}\"${title}>")
+                i += parsed.3 + 1
+                continue
+            }
+            let ref = md_ref_link_static(rest[1..rest.len()].clone(), refs)
+            if ref.0 {
+                let title: str = if ref.3.is_empty() { "".clone() }
+                    else { " title=\"${esc_html(ref.3)}\"" }
+                out.push("<img src=\"${esc_html(md_safe_url_static(ref.2))}\" alt=\"${esc_html(md_plain_static(ref.1))}\"${title}>")
+                i += ref.4 + 1
                 continue
             }
         }
-        if rest.starts_with("![") || rest.starts_with("[") {
-            let image: bool = rest.starts_with("![")
-            let label_start: u64 = i + if image { 2 } else { 1 }
-            let mid: u64 = find_from(text, "](", label_start)
-            let close: u64 = find_from(text, ")", mid)
-            // Angle-bracket destinations may contain ')':
-            // "[x](<javascript:alert(1)>)" ends after '>'.
-            if mid < text.len()
-                && text[mid + 2..text.len()].trim().starts_with("<") {
-                let gt: u64 = find_from(text, ">", mid + 2)
-                if gt < text.len() {
-                    let paren: u64 = find_from(text, ")", gt)
-                    if paren < text.len() { close = paren }
-                }
-            }
-            if mid < text.len() && close < text.len() {
-                let label: str = text[label_start..mid].clone()
-                let url: str = text[mid + 2..close].trim().clone()
-                if url.starts_with("<") && url.ends_with(">") && url.len() > 1 {
-                    url = url[1..url.len() - 1].clone()
-                }
-                if image {
-                    out.push("<img src=\"${esc_html(md_safe_url_static(url))}\" alt=\"${esc_html(label)}\">")
-                } else {
-                    out.push("<a href=\"${esc_html(md_safe_url_static(url))}\">${inline_md_static(label)}</a>")
-                }
-                i = close + 1
+        if allow_links && rest.starts_with("[^") {
+            let tail: str = rest[2..rest.len()].clone()
+            let close: u64 = try { tail.find("]")? }
+                catch { _ => tail.len() }
+            if close < tail.len() && close > 0 {
+                let id: str = tail[0..close].clone()
+                out.push("<sup class=\"footnote-ref\"><a href=\"#fn-${esc_html(md_slug_static(id))}\" id=\"fnref-${esc_html(md_slug_static(id))}\">${esc_html(id)}</a></sup>")
+                i += close + 3
                 continue
             }
         }
-        // One UTF-8 character, escaped.
-        let lead: u8 = std.bytes.of_str(rest)[0]
-        let width: u64 = if lead < 128 { 1 } else if lead < 224 { 2 }
-            else if lead < 240 { 3 } else { 4 }
-        let take: u64 = if i + width <= text.len() { width } else { text.len() - i }
+        if allow_links && rest.starts_with("[") {
+            let parsed = md_link_static(rest)
+            if parsed.0 {
+                let title: str = if parsed.4.is_empty() { "".clone() }
+                    else { " title=\"${esc_html(parsed.4)}\"" }
+                out.push("<a href=\"${esc_html(md_safe_url_static(parsed.2))}\"${title}>${inline_md_refs_static(parsed.1, refs, false)}</a>")
+                i += parsed.3
+                continue
+            }
+            let ref = md_ref_link_static(rest, refs)
+            if ref.0 {
+                let title: str = if ref.3.is_empty() { "".clone() }
+                    else { " title=\"${esc_html(ref.3)}\"" }
+                out.push("<a href=\"${esc_html(md_safe_url_static(ref.2))}\"${title}>${inline_md_refs_static(ref.1, refs, false)}</a>")
+                i += ref.4
+                continue
+            }
+        }
+        if allow_links && rest.starts_with("<") {
+            let close: u64 = try { rest.find(">")? }
+                catch { _ => rest.len() }
+            if close < rest.len() && close > 1 {
+                let inner: str = rest[1..close].clone()
+                let lower: str = inner.lower()
+                let is_url: bool = lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || lower.starts_with("mailto:")
+                let at: u64 = try { inner.find("@")? }
+                    catch { _ => inner.len() }
+                let is_mail: bool = !is_url && at > 0 && at < inner.len()
+                    && inner[at..inner.len()].contains(".")
+                    && !inner.contains(" ") && !inner.ends_with(".")
+                if (is_url || is_mail) && !inner.contains(" ")
+                    && !inner.contains("\n") {
+                    let href: str = if is_mail {
+                        "mailto:${inner}"
+                    } else { inner.clone() }
+                    out.push("<a href=\"${esc_html(md_safe_url_static(href))}\">${esc_html(inner)}</a>")
+                    i += close + 1
+                    continue
+                }
+            }
+        }
+        // Bare URL autolink (GFM) at a word boundary.
+        if allow_links && (rest.starts_with("https://")
+            || rest.starts_with("http://") || rest.starts_with("www."))
+            && (i == 0 || !(text.byte(i - 1) >= 48
+                && text.byte(i - 1) <= 57)
+                && !(text.byte(i - 1) >= 65 && text.byte(i - 1) <= 90)
+                && !(text.byte(i - 1) >= 97 && text.byte(i - 1) <= 122)) {
+            let end: u64 = 0
+            while end < rest.len() {
+                let b: u8 = rest.byte(end)
+                if b == 32 || b == 9 || b == 10 || b == 60 { break }
+                end += 1
+            }
+            let url: str = rest[0..end].clone()
+            while url.len() > 0 {
+                let last: u8 = url.byte(url.len() - 1)
+                if last == 46 || last == 44 || last == 59 || last == 58
+                    || last == 33 || last == 63 || last == 39
+                    || last == 34 || last == 42 {
+                    url = url[0..url.len() - 1].clone()
+                    continue
+                }
+                break
+            }
+            if url.len() > 8 && url.contains(".") {
+                let href: str = if url.starts_with("www.") {
+                    "https://${url}"
+                } else { url.clone() }
+                out.push("<a href=\"${esc_html(md_safe_url_static(href))}\">${esc_html(url)}</a>")
+                i += url.len()
+                continue
+            }
+        }
+        let marker: str = ""
+        for candidate in ["***", "___", "**", "__", "~~", "*", "_"] {
+            if rest.starts_with(candidate) {
+                marker = candidate.clone()
+                break
+            }
+        }
+        if !marker.is_empty() && rest.len() > marker.len() {
+            let after_b: u8 = rest.byte(marker.len())
+            let opens: bool = after_b != 32 && after_b != 9
+                && after_b != 10
+            if marker.starts_with("_") && i > 0 {
+                let prev: u8 = text.byte(i - 1)
+                let prev_word: bool = (prev >= 65 && prev <= 90)
+                    || (prev >= 97 && prev <= 122)
+                    || (prev >= 48 && prev <= 57) || prev == 95
+                let after_word: bool = (after_b >= 65 && after_b <= 90)
+                    || (after_b >= 97 && after_b <= 122)
+                    || (after_b >= 48 && after_b <= 57) || after_b == 95
+                if prev_word && after_word { opens = false }
+            }
+            if opens {
+                let tail: str = rest[marker.len()..rest.len()].clone()
+                let close: u64 = md_em_close_static(tail, marker)
+                if close < tail.len() && close > 0 {
+                    let inner: str = inline_md_refs_static(
+                        tail[0..close].clone(), refs, allow_links)
+                    if marker == "***" || marker == "___" {
+                        out.push("<strong><em>${inner}</em></strong>")
+                    } else if marker == "**" || marker == "__" {
+                        out.push("<strong>${inner}</strong>")
+                    } else if marker == "~~" {
+                        out.push("<del>${inner}</del>")
+                    } else {
+                        out.push("<em>${inner}</em>")
+                    }
+                    i += marker.len() + close + marker.len()
+                    continue
+                }
+            }
+            out.push(esc_html(marker))
+            i += marker.len()
+            continue
+        }
+        let lead: u8 = rest.byte(0)
+        let width: u64 = md_char_width(lead)
+        let take: u64 = if i + width <= text.len() {
+            width
+        } else { text.len() - i }
         out.push(esc_html(text[i..i + take].clone()))
         i += take
     }
     out
+}
+
+pub fn inline_md_static(text: str) -> str {
+    inline_md_refs_static(text, [], true)
 }
 
 priv fn md_slug_static(text: str) -> str {
@@ -270,71 +741,296 @@ priv fn md_slug_static(text: str) -> str {
     for b in std.bytes.of_str(text.lower()) {
         if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) {
             out.push(std.bytes.Bytes.from_vec([b]).into_str() ?? "")
-        } else if (b == 32 || b == 45) && !out.is_empty() && !out.ends_with("-") {
+        } else if (b == 32 || b == 45) && !out.is_empty()
+            && !out.ends_with("-") {
             out.push("-")
         }
     }
+    if out.is_empty() { return "section" }
     out
 }
 
-priv fn heading_level(line: str) -> u64 {
-    let bytes: Vec<u8> = std.bytes.of_str(line)
-    let level: u64 = 0
-    while level < bytes.len() && bytes[level] == 35 {
-        level += 1
+priv fn md_indent_static(line: str) -> u64 {
+    let cols: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == 32 { cols += 1; i += 1 }
+        else if line.byte(i) == 9 { cols += 4; i += 1 }
+        else { break }
     }
-    if level >= 1 && level <= 6 && level < bytes.len()
-        && bytes[level] == 32 {
-        level
-    } else {
-        0
-    }
+    cols
 }
 
-priv fn list_item(line: str) -> (bool, bool, str) {
-    // (is_item, ordered, text)
-    let t: str = line.trim().clone()
-    if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("+ ") {
-        return (true, false, t[2..t.len()].clone())
-    }
+priv fn md_dedent_static(line: str, cols: u64) -> str {
+    let removed: u64 = 0
     let i: u64 = 0
-    while i < t.len() {
-        let b: u8 = std.bytes.of_str(t)[i]
-        if b < 48 || b > 57 { break }
+    while i < line.len() && removed < cols {
+        if line.byte(i) == 32 { removed += 1; i += 1 }
+        else if line.byte(i) == 9 { removed += 4; i += 1 }
+        else { break }
+    }
+    line[i..line.len()].clone()
+}
+
+priv fn heading_level(line: str) -> u64 {
+    if md_indent_static(line) > 3 { return 0 }
+    let rest: str = md_dedent_static(line, 3)
+    let level: u64 = 0
+    while level < rest.len() && rest.byte(level) == 35 {
+        level += 1
+    }
+    if level == 0 || level > 6 { return 0 }
+    if level == rest.len() { return level }
+    let b: u8 = rest.byte(level)
+    if b == 32 || b == 9 { return level }
+    0
+}
+
+priv fn heading_text_static(line: str, level: u64) -> str {
+    let rest: str = md_dedent_static(line, 3)
+    let text: str = if level < rest.len() {
+        rest[level..rest.len()].trim().clone()
+    } else { "".clone() }
+    let end: u64 = text.len()
+    while end > 0 && text.byte(end - 1) == 35 { end -= 1 }
+    if end < text.len() && (end == 0 || text.byte(end - 1) == 32
+        || text.byte(end - 1) == 9) {
+        text = text[0..end].trim().clone()
+    }
+    text
+}
+
+priv fn md_fence_static(line: str) -> (u8, u64, str) {
+    if md_indent_static(line) > 3 { return (0, 0, "") }
+    let rest: str = md_dedent_static(line, 3)
+    if rest.is_empty() { return (0, 0, "") }
+    let ch: u8 = rest.byte(0)
+    if ch != 96 && ch != 126 { return (0, 0, "") }
+    let run: u64 = 0
+    while run < rest.len() && rest.byte(run) == ch { run += 1 }
+    if run < 3 { return (0, 0, "") }
+    let info: str = rest[run..rest.len()].trim().clone()
+    if ch == 96 && info.contains("`") { return (0, 0, "") }
+    (ch, run, info)
+}
+
+priv fn md_fence_close_static(line: str, ch: u8, run: u64) -> bool {
+    if md_indent_static(line) > 3 { return false }
+    let rest: str = md_dedent_static(line, 3)
+    let n: u64 = 0
+    while n < rest.len() && rest.byte(n) == ch { n += 1 }
+    if n < run { return false }
+    rest[n..rest.len()].trim().is_empty()
+}
+
+priv fn md_is_hr_static(line: str) -> bool {
+    if md_indent_static(line) > 3 { return false }
+    let rest: str = md_dedent_static(line, 3)
+    let ch: u8 = 0
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == 32 || b == 9 { i += 1; continue }
+        if b != 45 && b != 95 && b != 42 { return false }
+        if ch == 0 { ch = b }
+        if b != ch { return false }
+        count += 1
         i += 1
     }
-    if i > 0 && i + 1 < t.len() && std.bytes.of_str(t)[i] == 46
-        && std.bytes.of_str(t)[i + 1] == 32 {
-        return (true, true, t[i + 2..t.len()].clone())
+    count >= 3
+}
+
+priv fn md_setext_static(line: str) -> u64 {
+    if md_indent_static(line) > 3 { return 0 }
+    let trimmed: str = line.trim().clone()
+    if trimmed.is_empty() { return 0 }
+    let first: u8 = trimmed.byte(0)
+    if first != 61 && first != 45 { return 0 }
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) != first { return 0 }
+        i += 1
     }
-    (false, false, "")
+    if first == 61 { 1 } else { 2 }
+}
+
+// (indent, ordered, start, text, kind); indent 999 = not a list.
+priv fn list_marker_static(line: str) -> (u64, bool, u64, str, str) {
+    let indent: u64 = md_indent_static(line)
+    let rest: str = md_dedent_static(line, indent)
+    if rest.is_empty() { return (999, false, 0, "", "") }
+    let first: u8 = rest.byte(0)
+    let ordered: bool = false
+    let start: u64 = 0
+    let marker_len: u64 = 0
+    let kind: str = ""
+    if first == 45 || first == 43 || first == 42 {
+        if md_is_hr_static(line) { return (999, false, 0, "", "") }
+        marker_len = 1
+        kind = rest[0..1].clone()
+    } else if first >= 48 && first <= 57 {
+        let d: u64 = 0
+        while d < rest.len() && rest.byte(d) >= 48
+            && rest.byte(d) <= 57 {
+            d += 1
+        }
+        if d == 0 || d > 9 || d >= rest.len() {
+            return (999, false, 0, "", "")
+        }
+        let delim: u8 = rest.byte(d)
+        if delim != 46 && delim != 41 {
+            return (999, false, 0, "", "")
+        }
+        ordered = true
+        start = std.num.parse_u64(rest[0..d].clone()) ?? 0
+        marker_len = d + 1
+        kind = rest[d..d + 1].clone()
+    } else {
+        return (999, false, 0, "", "")
+    }
+    let after: str = rest[marker_len..rest.len()].clone()
+    if after.trim().is_empty() {
+        return (indent, ordered, start, "", kind)
+    }
+    let spaces: u64 = 0
+    while spaces < after.len()
+        && (after.byte(spaces) == 32 || after.byte(spaces) == 9) {
+        spaces += 1
+    }
+    if spaces == 0 { return (999, false, 0, "", "") }
+    let text: str = if spaces > 4 {
+        after[1..after.len()].clone()
+    } else {
+        after[spaces..after.len()].clone()
+    }
+    (indent, ordered, start, text, kind)
 }
 
 priv fn table_cells(line: str) -> Vec<str> {
     let t: str = line.trim().clone()
-    let inner: str = if t.starts_with("|") && t.ends_with("|") && t.len() > 1 {
-        t[1..t.len() - 1].clone()
-    } else {
-        t
+    if t.starts_with("|") { t = t[1..t.len()].clone() }
+    if t.ends_with("|") && !t.ends_with("\\|") && t.len() > 0 {
+        t = t[0..t.len() - 1].clone()
     }
     let cells: Vec<str> = []
-    for cell in inner.split("|") {
-        cells.push(cell.trim().clone())
+    let cell: str = ""
+    let i: u64 = 0
+    while i < t.len() {
+        let b: u8 = t.byte(i)
+        if b == 92 && i + 1 < t.len() && t.byte(i + 1) == 124 {
+            cell.push("|")
+            i += 2
+            continue
+        }
+        if b == 96 {
+            let span = md_code_span_static(t[i..t.len()].clone())
+            if span.1 > 0 {
+                cell.push(t[i..i + span.1].clone())
+                i += span.1
+                continue
+            }
+        }
+        if b == 124 {
+            cells.push(cell.trim().clone())
+            cell = ""
+            i += 1
+            continue
+        }
+        let step: u64 = md_char_width(b)
+        let take: u64 = if i + step <= t.len() { step } else { t.len() - i }
+        cell.push(t[i..i + take].clone())
+        i += take
     }
+    cells.push(cell.trim().clone())
     move cells
 }
 
 priv fn is_table_sep(line: str) -> bool {
-    let t: str = line.trim().clone()
-    t.contains("-") && t.contains("|")
-        && !t.contains("a") && !t.contains("e") && !t.contains("i")
+    if !line.contains("-") || !line.contains("|") { return false }
+    for cell in table_cells(line) {
+        let c: str = cell.clone()
+        if c.starts_with(":") { c = c[1..c.len()].clone() }
+        if c.ends_with(":") && c.len() > 0 {
+            c = c[0..c.len() - 1].clone()
+        }
+        if c.is_empty() { return false }
+        let i: u64 = 0
+        while i < c.len() {
+            if c.byte(i) != 45 { return false }
+            i += 1
+        }
+    }
+    true
 }
 
-// Block markdown subset. Raw HTML is escaped, never passed
-// through: markup is generated, like the Blood-app renderer.
-// Pages that need authored markup use an .html template.
-pub fn markdown_static(md: str) -> str {
-    let lines: Vec<str> = md.split("\n")
+priv fn md_ref_def_static(line: str) -> Option<(str, str, str)> {
+    if md_indent_static(line) > 3 { return .None }
+    let trimmed: str = line.trim().clone()
+    if !trimmed.starts_with("[") || trimmed.starts_with("[^") {
+        return .None
+    }
+    let close: u64 = try { trimmed.find("]:")? }
+        catch { _ => trimmed.len() }
+    if close >= trimmed.len() || close <= 1 { return .None }
+    let id: str = trimmed[1..close].clone()
+    if id.contains("[") { return .None }
+    let dest_text: str = trimmed[close + 2..trimmed.len()].trim().clone()
+    if dest_text.is_empty() { return .None }
+    // Destination plus optional title, nothing else.
+    let url: str = ""
+    let title: str = ""
+    if dest_text.starts_with("<") {
+        let gt: u64 = try { dest_text.find(">")? }
+            catch { _ => dest_text.len() }
+        if gt >= dest_text.len() { return .None }
+        url = dest_text[1..gt].clone()
+        let rest: str = dest_text[gt + 1..dest_text.len()].trim().clone()
+        if !rest.is_empty() {
+            title = md_title_static(rest)
+            if title.is_empty() && rest != "\"\"" && rest != "''" {
+                return .None
+            }
+        }
+    } else {
+        let space: u64 = 0
+        while space < dest_text.len()
+            && dest_text.byte(space) != 32
+            && dest_text.byte(space) != 9 {
+            space += 1
+        }
+        url = dest_text[0..space].clone()
+        if space < dest_text.len() {
+            let rest: str = dest_text[space..dest_text.len()]
+                .trim().clone()
+            title = md_title_static(rest)
+            if title.is_empty() && rest != "\"\"" && rest != "''" {
+                return .None
+            }
+        }
+    }
+    if url.is_empty() { return .None }
+    .Some((md_ref_norm_static(id), url, title))
+}
+
+priv fn md_interrupts_static(line: str) -> bool {
+    if heading_level(line) > 0 { return true }
+    if md_fence_static(line).1 > 0 { return true }
+    if md_is_hr_static(line) { return true }
+    if md_indent_static(line) <= 3
+        && md_dedent_static(line, 3).starts_with(">") {
+        return true
+    }
+    let marker = list_marker_static(line)
+    if marker.0 != 999 && marker.0 <= 3 {
+        if !marker.1 { return true }
+        if marker.2 == 1 { return true }
+    }
+    false
+}
+
+priv fn md_blocks_static(lines: Vec<str>,
+    refs: Vec<(str, str, str)>) -> str {
     let out: str = ""
     let i: u64 = 0
     while i < lines.len() {
@@ -344,12 +1040,14 @@ pub fn markdown_static(md: str) -> str {
             i += 1
             continue
         }
-        if trimmed.starts_with("```") {
-            let lang: str = trimmed[3..trimmed.len()].trim().clone()
+        let fence = md_fence_static(line)
+        if fence.1 > 0 {
+            let lang: str = fence.2.split(" ")[0].clone()
             let code: str = ""
             i += 1
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
-                code.push("${lines[i]}\n")
+            while i < lines.len()
+                && !md_fence_close_static(lines[i], fence.0, fence.1) {
+                code.push("${md_dedent_static(lines[i], md_indent_static(line))}\n")
                 i += 1
             }
             i += 1
@@ -360,43 +1058,79 @@ pub fn markdown_static(md: str) -> str {
             }
             continue
         }
-        let level: u64 = heading_level(trimmed)
+        if md_indent_static(line) >= 4 {
+            let code: str = ""
+            while i < lines.len() {
+                if lines[i].trim().is_empty() {
+                    let j: u64 = i
+                    while j < lines.len()
+                        && lines[j].trim().is_empty() {
+                        j += 1
+                    }
+                    if j < lines.len()
+                        && md_indent_static(lines[j]) >= 4 {
+                        while i < j {
+                            code.push("\n")
+                            i += 1
+                        }
+                        continue
+                    }
+                    break
+                }
+                if md_indent_static(lines[i]) < 4 { break }
+                code.push("${md_dedent_static(lines[i], 4)}\n")
+                i += 1
+            }
+            out.push("<pre><code>${esc_html(code)}</code></pre>\n")
+            continue
+        }
+        let level: u64 = heading_level(line)
         if level > 0 {
-            let text: str = trimmed[level + 1..trimmed.len()].trim().clone()
-            out.push("<h${level} id=\"${md_slug_static(text)}\">${inline_md_static(text)}</h${level}>\n")
+            let text: str = heading_text_static(line, level)
+            out.push("<h${level} id=\"${md_slug_static(md_plain_static(text))}\">${inline_md_refs_static(text, refs, true)}</h${level}>\n")
             i += 1
             continue
         }
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        if md_is_hr_static(line) {
             out.push("<hr>\n")
             i += 1
             continue
         }
-        if trimmed.starts_with(">") {
-            let quote: str = ""
-            while i < lines.len() && lines[i].trim().starts_with(">") {
-                let q: str = lines[i].trim().clone()
-                let body: str = if q.len() > 1 { q[1..q.len()].trim().clone() } else { "" }
-                if !quote.is_empty() && !body.is_empty() { quote.push(" ") }
-                quote.push(body)
-                i += 1
-            }
-            out.push("<blockquote><p>${inline_md_static(quote)}</p></blockquote>\n")
-            continue
-        }
-        if trimmed.starts_with("|") && i + 1 < lines.len()
-            && is_table_sep(lines[i + 1]) {
-            let head: Vec<str> = table_cells(line)
+        if trimmed.contains("|") && i + 1 < lines.len()
+            && is_table_sep(lines[i + 1])
+            && table_cells(trimmed).len()
+                == table_cells(lines[i + 1]).len() {
+            let head: Vec<str> = table_cells(trimmed)
+            let seps: Vec<str> = table_cells(lines[i + 1])
             out.push("<table><thead><tr>")
-            for cell in head {
-                out.push("<th>${inline_md_static(cell)}</th>")
+            let c: u64 = 0
+            while c < head.len() {
+                let sep: str = if c < seps.len() {
+                    seps[c].clone()
+                } else { "".clone() }
+                let align: str = if sep.starts_with(":")
+                    && sep.ends_with(":") { "center" }
+                    else if sep.ends_with(":") { "right" }
+                    else if sep.starts_with(":") { "left" }
+                    else { "" }
+                let style: str = if align.is_empty() { "".clone() }
+                    else { " style=\"text-align:${align}\"" }
+                out.push("<th${style}>${inline_md_refs_static(head[c], refs, true)}</th>")
+                c += 1
             }
             out.push("</tr></thead><tbody>")
             i += 2
-            while i < lines.len() && lines[i].trim().starts_with("|") {
+            while i < lines.len() && lines[i].contains("|")
+                && !lines[i].trim().is_empty() {
+                let cells: Vec<str> = table_cells(lines[i])
                 out.push("<tr>")
-                for cell in table_cells(lines[i]) {
-                    out.push("<td>${inline_md_static(cell)}</td>")
+                let c2: u64 = 0
+                while c2 < head.len() {
+                    let cell: str = if c2 < cells.len() {
+                        cells[c2].clone()
+                    } else { "".clone() }
+                    out.push("<td>${inline_md_refs_static(cell, refs, true)}</td>")
+                    c2 += 1
                 }
                 out.push("</tr>")
                 i += 1
@@ -404,32 +1138,294 @@ pub fn markdown_static(md: str) -> str {
             out.push("</tbody></table>\n")
             continue
         }
-        let item = list_item(line)
-        if item.0 {
-            let ordered: bool = item.1
-            out.push(if ordered { "<ol>" } else { "<ul>" })
+        if md_indent_static(line) <= 3
+            && md_dedent_static(line, 3).starts_with(">") {
+            let inner: Vec<str> = []
             while i < lines.len() {
-                let next = list_item(lines[i])
-                if !next.0 || next.1 != ordered { break }
-                out.push("<li>${inline_md_static(next.2)}</li>")
-                i += 1
-            }
-            out.push(if ordered { "</ol>\n" } else { "</ul>\n" })
-            continue
-        }
-        let para: str = trimmed.clone()
-        i += 1
-        while i < lines.len() {
-            let next: str = lines[i].trim().clone()
-            if next.is_empty() || heading_level(next) > 0
-                || next.starts_with("```") || next.starts_with(">")
-                || list_item(lines[i]).0 {
+                let current: str = lines[i].clone()
+                if md_indent_static(current) <= 3
+                    && md_dedent_static(current, 3).starts_with(">") {
+                    let stripped: str = md_dedent_static(current, 3)
+                    let body: str = stripped[1..stripped.len()].clone()
+                    if body.starts_with(" ") || body.starts_with("\t") {
+                        body = body[1..body.len()].clone()
+                    }
+                    inner.push(body)
+                    i += 1
+                    continue
+                }
+                if !current.trim().is_empty() && inner.len() > 0
+                    && !inner[inner.len() - 1].trim().is_empty()
+                    && !md_interrupts_static(current)
+                    && md_setext_static(current) == 0 {
+                    inner.push(current.trim().clone())
+                    i += 1
+                    continue
+                }
                 break
             }
-            para.push(" ${next}")
+            out.push("<blockquote>${md_blocks_static(inner, refs).trim()}</blockquote>\n")
+            continue
+        }
+        let marker = list_marker_static(line)
+        if marker.0 != 999 && marker.0 <= 3 {
+            let rendered = md_list_static(lines, i, refs)
+            out.push(rendered.0)
+            i = rendered.1
+            continue
+        }
+        let para: str = md_dedent_static(line, 3)
+        let setext: u64 = 0
+        i += 1
+        while i < lines.len() {
+            let next: str = lines[i].clone()
+            if next.trim().is_empty() { break }
+            let underline: u64 = md_setext_static(next)
+            if underline > 0 {
+                setext = underline
+                i += 1
+                break
+            }
+            if md_interrupts_static(next) { break }
+            if next.contains("|") && i + 1 < lines.len()
+                && is_table_sep(lines[i + 1])
+                && table_cells(next).len()
+                    == table_cells(lines[i + 1]).len() {
+                break
+            }
+            para.push("\n${md_dedent_static(next, 3)}")
             i += 1
         }
-        out.push("<p>${inline_md_static(para)}</p>\n")
+        if setext > 0 {
+            let text: str = std.text.replace(para.trim(), "\n", " ")
+            out.push("<h${setext} id=\"${md_slug_static(md_plain_static(text))}\">${inline_md_refs_static(text, refs, true)}</h${setext}>\n")
+        } else {
+            out.push("<p>${inline_md_refs_static(para.trim(), refs, true)}</p>\n")
+        }
+    }
+    out
+}
+
+priv fn md_list_static(lines: Vec<str>, start: u64,
+    refs: Vec<(str, str, str)>) -> (str, u64) {
+    let first = list_marker_static(lines[start])
+    let base: u64 = first.0
+    let ordered: bool = first.1
+    let kind: str = first.4.clone()
+    let items: Vec<Vec<str>> = []
+    let loose: bool = false
+    let i: u64 = start
+    while i < lines.len() {
+        let current: str = lines[i].clone()
+        if current.trim().is_empty() {
+            let j: u64 = i
+            while j < lines.len() && lines[j].trim().is_empty() {
+                j += 1
+            }
+            if j >= lines.len() { i = j; break }
+            let next_marker = list_marker_static(lines[j])
+            let same_item: bool = next_marker.0 != 999
+                && next_marker.0 <= base + 1
+                && next_marker.1 == ordered && next_marker.4 == kind
+            let continuation: bool = items.len() > 0
+                && md_indent_static(lines[j]) > base + 1
+            if same_item || continuation {
+                loose = true
+                if continuation && !same_item && items.len() > 0 {
+                    items[items.len() - 1].push("")
+                }
+                i = j
+                continue
+            }
+            break
+        }
+        let marker = list_marker_static(current)
+        if marker.0 != 999 && marker.0 <= base + 1
+            && marker.1 == ordered && marker.4 == kind {
+            items.push([marker.3.clone()])
+            i += 1
+            continue
+        }
+        if marker.0 != 999 && marker.0 <= base + 1 { break }
+        if items.len() == 0 { break }
+        if md_indent_static(current) >= base + 2 {
+            items[items.len() - 1].push(
+                md_dedent_static(current, base + 2))
+            i += 1
+            continue
+        }
+        if !md_interrupts_static(current)
+            && md_setext_static(current) == 0 {
+            items[items.len() - 1].push(current.trim().clone())
+            i += 1
+            continue
+        }
+        break
+    }
+    let tag: str = if ordered { "ol" } else { "ul" }
+    let start_attr: str = if ordered && first.2 != 1 {
+        " start=\"${first.2}\""
+    } else { "".clone() }
+    let out: str = "<${tag}${start_attr}>"
+    for item in items {
+        out.push(md_list_item_static(item, loose, refs))
+    }
+    out.push("</${tag}>\n")
+    (out, i)
+}
+
+priv fn md_list_item_static(item_lines: Vec<str>, loose: bool,
+    refs: Vec<(str, str, str)>) -> str {
+    let task: str = ""
+    let first: str = if item_lines.len() > 0 {
+        item_lines[0].clone()
+    } else { "".clone() }
+    if first.starts_with("[ ] ") || first == "[ ]" {
+        task = "open"
+    } else if first.starts_with("[x] ") || first.starts_with("[X] ")
+        || first == "[x]" || first == "[X]" {
+        task = "done"
+    }
+    let body_lines: Vec<str> = item_lines.clone()
+    if !task.is_empty() && body_lines.len() > 0 {
+        body_lines[0] = if first.len() > 4 {
+            first[4..first.len()].clone()
+        } else { "".clone() }
+    }
+    let checkbox: str = if task == "open" {
+        "<input type=\"checkbox\" disabled> "
+    } else if task == "done" {
+        "<input type=\"checkbox\" checked disabled> "
+    } else { "".clone() }
+    let cls: str = if task.is_empty() { "".clone() }
+        else { " class=\"task-list-item\"" }
+    if body_lines.len() == 0
+        || (body_lines.len() == 1 && body_lines[0].trim().is_empty()) {
+        return "<li${cls}>${checkbox}</li>"
+    }
+    if loose {
+        let html: str = md_blocks_static(body_lines, refs)
+        if !checkbox.is_empty() && html.starts_with("<p>") {
+            html = "<p>${checkbox}${html[3..html.len()]}"
+        } else if !checkbox.is_empty() {
+            html = "${checkbox}${html}"
+        }
+        return "<li${cls}>${html}</li>"
+    }
+    let split: u64 = 0
+    while split < body_lines.len() {
+        let current: str = body_lines[split].clone()
+        if split > 0 && (current.trim().is_empty()
+            || list_marker_static(current).0 != 999
+            || heading_level(current) > 0
+            || md_fence_static(current).1 > 0
+            || md_is_hr_static(current)) {
+            break
+        }
+        split += 1
+    }
+    let para: str = ""
+    let k: u64 = 0
+    while k < split {
+        if k > 0 { para.push("\n") }
+        para.push(body_lines[k].clone())
+        k += 1
+    }
+    let rest: Vec<str> = []
+    while k < body_lines.len() {
+        rest.push(body_lines[k].clone())
+        k += 1
+    }
+    let html: str = "${checkbox}${inline_md_refs_static(para.trim(), refs, true)}"
+    if rest.len() > 0 {
+        html.push(md_blocks_static(rest, refs))
+    }
+    "<li${cls}>${html}</li>"
+}
+
+// Block markdown. Raw HTML is escaped, never passed through:
+// markup is generated, like the Blood-app renderer. Pages that
+// need authored markup use an .html template.
+pub fn markdown_static(md: str) -> str {
+    let normalized: str = std.text.replace(md, "\r\n", "\n")
+    normalized = std.text.replace(normalized, "\r", "\n")
+    let footnotes: Vec<(str, str)> = []
+    let refs: Vec<(str, str, str)> = []
+    let lines: Vec<str> = []
+    let src: Vec<str> = normalized.split("\n")
+    let fence_ch: u8 = 0
+    let fence_run: u64 = 0
+    let idx: u64 = 0
+    while idx < src.len() {
+        let line: str = src[idx].clone()
+        let trimmed: str = line.trim().clone()
+        if fence_run > 0 {
+            lines.push(line.clone())
+            if md_fence_close_static(line, fence_ch, fence_run) {
+                fence_run = 0
+            }
+            idx += 1
+            continue
+        }
+        let fence = md_fence_static(line)
+        if fence.1 > 0 {
+            fence_ch = fence.0
+            fence_run = fence.1
+            lines.push(line.clone())
+            idx += 1
+            continue
+        }
+        if trimmed.starts_with("[^") && trimmed.contains("]:")
+            && md_indent_static(line) <= 3 {
+            let close: u64 = try { trimmed.find("]:")? }
+                catch { _ => trimmed.len() }
+            if close < trimmed.len() && close > 2 {
+                let id: str = trimmed[2..close].clone()
+                let text: str = trimmed[close + 2..trimmed.len()]
+                    .trim().clone()
+                idx += 1
+                while idx < src.len()
+                    && md_indent_static(src[idx]) >= 4
+                    && !src[idx].trim().is_empty() {
+                    text.push("\n${md_dedent_static(src[idx], 4).trim()}")
+                    idx += 1
+                }
+                footnotes.push((id, text))
+                continue
+            }
+        }
+        match md_ref_def_static(line) {
+            .Some(def) => {
+                let title: str = def.2.clone()
+                if title.is_empty() && idx + 1 < src.len() {
+                    let next_title: str = md_title_static(
+                        src[idx + 1].trim().clone())
+                    if !next_title.is_empty()
+                        && md_indent_static(src[idx + 1]) <= 3 {
+                        title = next_title
+                        idx += 1
+                    }
+                }
+                let seen: bool = false
+                for ref in refs {
+                    if ref.0 == def.0 { seen = true }
+                }
+                if !seen { refs.push((def.0, def.1, title)) }
+                idx += 1
+                continue
+            }
+            .None => (),
+        }
+        lines.push(line.clone())
+        idx += 1
+    }
+    let out: str = md_blocks_static(lines, refs)
+    if footnotes.len() > 0 {
+        out.push("<section class=\"footnotes\"><hr><ol>")
+        for note in footnotes {
+            out.push("<li id=\"fn-${esc_html(md_slug_static(note.0))}\">${inline_md_refs_static(note.1, refs, true)} <a href=\"#fnref-${esc_html(md_slug_static(note.0))}\">↩</a></li>")
+        }
+        out.push("</ol></section>\n")
     }
     out
 }

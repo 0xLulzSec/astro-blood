@@ -1311,3 +1311,161 @@ test "image endpoint cache content-keyed bounded and validated" {
         assert image_cache_push([], "big", big).len() == 0
     }
 }
+
+test "commonmark core blocks and inline" {
+    // ATX closing sequence, empty heading, spaced thematic break,
+    // tilde fence, indented code, setext, ordered start + loose
+    // list, lazy blockquote, reference title on the next line.
+    let html: str = markdown_to_html("## Judul ##\n\n#\n\n- - -\n\n~~~rust\nlet a = 1 < 2\n~~~\n\n    indented <code>\n\nSetext\n===\n\n3. tiga\n4. empat\n\n- longgar\n\n- daftar\n\n> baris satu\nlazy dua\n>\n> para kedua\n\n[tautan][id]\n\n[id]: /tujuan\n  \"Judul Tautan\"")
+    assert html.contains("<h2 id=\"judul\">")
+    assert html.contains("<h1 id=\"section\">")
+    assert html.contains("<hr>")
+    assert html.contains("language-rust")
+    assert html.contains("indented &lt;code&gt;")
+    assert html.contains("<h1 id=\"setext\">")
+    assert html.contains("<ol start=\"3\">")
+    assert html.contains("<li><p>longgar</p>")
+    assert html.contains("baris satu\nlazy dua")
+    assert html.contains("<p>para kedua</p>")
+    assert html.contains("<a href=\"/tujuan\" title=\"Judul Tautan\">tautan</a>")
+    // Inline: escapes, entities, multi-backtick code span,
+    // underscore emphasis rules, strong+em, hard break, nested
+    // bracket label, balanced-paren destination.
+    let inline: str = markdown_to_html("\\*bukan em\\* &copy; &#169; &#xA9; ``code ` tick`` foo_bar_baz _em_ __kuat__ ***keduanya***\nbaris  \nbaru [a [b] c](/x_(y)) ![*alt*](/i.png)")
+    assert inline.contains("*bukan em*")
+    assert inline.contains("© © ©")
+    assert inline.contains("<code>code ` tick</code>")
+    assert inline.contains("foo_bar_baz")
+    assert inline.contains("<em>em</em>")
+    assert inline.contains("<strong>kuat</strong>")
+    assert inline.contains("<strong><em>keduanya</em></strong>")
+    assert inline.contains("<br>")
+    assert inline.contains("<a href=\"/x_(y)\">a [b] c</a>")
+    assert inline.contains("alt=\"alt\"")
+    // Adversarial: entity-encoded markup stays escaped, a
+    // reference definition lookalike with prose is a paragraph,
+    // table cell escaped pipe, footnote continuation.
+    let evil: str = markdown_to_html("&lt;script&gt;alert(1)&lt;/script&gt;\n\n[note]: some prose here\n\n| A | B |\n| --- | --- |\n| a \\| b | `x|y` |\n\nteks[^n]\n\n[^n]: baris satu\n    baris dua")
+    assert !evil.contains("<script")
+    assert evil.contains("&lt;script&gt;")
+    assert evil.contains("[note]: some prose here")
+    assert evil.contains("<td>a | b</td>")
+    assert evil.contains("<code>x|y</code>")
+    assert evil.contains("baris satu")
+    assert evil.contains("baris dua")
+    // CRLF input and a list that changes bullet character.
+    let crlf: str = markdown_to_html("# A\r\n\r\n- satu\r\n+ dua\r\n")
+    assert crlf.contains("<h1 id=\"a\">")
+    assert crlf.contains("<li>satu</li>")
+    assert crlf.contains("<li>dua</li>")
+}
+
+test "mdx imports exports and safe expressions" {
+    let app = App.new()
+    app.register_component("Card", card_component)
+    let html: str = app.render_mdx("import { Badge as Pill } from \"./components\"\nimport Card from \"./Card\"\nimport Nope from \"./Nope\"\nexport const title = \"Halo\"\nexport const count = 2 + 3\n\n# {title} {count * 2} {count > 4 ? \"banyak\" : \"sedikit\"}\n\n<Pill>{title}</Pill>\n\n<Card title={title} count={count} kind=\"info\">isi {`total $${count}`}</Card>\n\n{count > 4 && <Badge>ya</Badge>}\n\n{count < 4 && <Badge>tidak</Badge>}\n\n<Nope>x</Nope>")
+    assert html.contains("Halo 10 banyak")
+    assert html.contains("<span class=\"badge\">Halo</span>")
+    assert html.contains("data-count=\"5\"")
+    assert html.contains("<h3>Halo</h3>")
+    assert html.contains("total 5")
+    assert html.contains("<span class=\"badge\">ya</span>")
+    assert !html.contains("<span class=\"badge\">tidak</span>")
+    assert html.contains("&lt;Nope")
+    assert !html.contains("import")
+    // Frontmatter variables reach expressions.
+    let entry: Entry = parse_entry("pos", "---\ntitle: Judul Pos\n---\n# {frontmatter.title} ({slug})")
+    entry.kind = "mdx"
+    assert app.render_entry(entry).contains("Judul Pos (pos)")
+    // Adversarial expressions never execute or leak: function
+    // calls, unknown identifiers and member access on unknown
+    // roots stay literal; an invalid prop becomes empty; a
+    // value containing markup renders as literal text.
+    let evil: str = app.render_mdx_with_vars(
+        "{process.exit()} {constructor} {title.toUpperCase()} <Card title={process.exit()}>x</Card> {payload}",
+        [("title", "Halo"), ("payload", "**bukan bold** <script>")])
+    assert evil.contains("{process.exit()}")
+    assert evil.contains("{constructor}")
+    assert !evil.contains("<script")
+    assert evil.contains("**bukan bold**")
+    assert !evil.contains("<strong>bukan bold</strong>")
+    assert evil.contains("<h3></h3>")
+    // Expressions inside code stay literal.
+    let code: str = mdx_to_html("`{1 + 1}`\n\n```\n{1 + 1}\n```")
+    assert code.contains("<code>{1 + 1}</code>")
+    assert !code.contains("<p>2</p>")
+}
+
+priv fn session_page(ctx: Context) -> str {
+    "<h1>user:${esc(ctx.session_get("user"))}</h1>"
+}
+
+test "persistent sessions survive restart, hash at rest" {
+  provide { std.sys.Host, DbHook.None } {
+    let dir: str = ".astro-session-persist-test"
+    let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    let file: str = "${dir}/sessions.tsv"
+    let _ = try { std.sys.Fs.remove(file)? } catch { _ => () }
+    // Login in one app instance.
+    let app = App.new()
+    app.with_session_file(file)
+    app.page("/", session_page)
+    app.action("echo", echo_action)
+    let ok: Response = app.handle_request("POST", "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "name=ch", 1000)
+    let cookie: str = ok.header("set-cookie") ?? ""
+    let token: str = cookie[14..cookie.len()].clone().split(";")[0].clone()
+    assert token.len() == 64
+    // The file holds only the hash, never the raw token.
+    let stored: str = try {
+        str.from_utf8(std.sys.Fs.read(file)?)?
+    } catch { _ => "" }
+    assert stored.starts_with("astro-session-v1")
+    assert !stored.contains(token)
+    assert stored.contains(session_token_hash(token))
+    // A fresh app (restart) with the same file sees the session.
+    let restarted = App.new()
+    restarted.with_session_file(file)
+    restarted.page("/", session_page)
+    restarted.action("echo", echo_action)
+    let page: Response = restarted.handle_request("GET", "/",
+        [("cookie", "astro_session=${token}")], "", 2000)
+    assert page.body.contains("user:ch")
+    // The leaked hash itself is not a usable cookie.
+    let hash_cookie: Response = restarted.handle_request("GET", "/",
+        [("cookie", "astro_session=${session_token_hash(token)}")],
+        "", 2000)
+    assert !hash_cookie.body.contains("user:ch")
+    // Expired sessions are not restored.
+    let expired: Response = restarted.handle_request("GET", "/",
+        [("cookie", "astro_session=${token}")], "", 1000 + 86400 + 1)
+    assert !expired.body.contains("user:ch")
+    // Malformed files reject whole: bad header, duplicate hash,
+    // junk line, oversized value.
+    assert session_store_decode("nope\n", 1000).len() == 0
+    let good: str = session_store_encode(
+        [Session { token: "abc", data: [("user", "ch")],
+            expires: 999999 }], 1000)
+    assert session_store_decode(good, 1000).len() == 1
+    assert session_store_decode("${good}${good}", 1000).len() == 0
+    assert session_store_decode("${good}junkline\n", 1000).len() == 0
+    assert session_store_decode(good, 1000000).len() == 0
+    // Rotation: a new login with the old cookie kills the old
+    // token (fixation defence) in memory and on disk.
+    let relogin: Response = restarted.handle_request("POST",
+        "/_actions/echo",
+        [("content-type", "application/x-www-form-urlencoded"),
+         ("cookie", "astro_session=${token}")],
+        "name=ch2", 3000)
+    let cookie2: str = relogin.header("set-cookie") ?? ""
+    let token2: str = cookie2[14..cookie2.len()].clone().split(";")[0].clone()
+    assert token2 != token
+    let old_page: Response = restarted.handle_request("GET", "/",
+        [("cookie", "astro_session=${token}")], "", 3001)
+    assert !old_page.body.contains("user:ch")
+    let new_page: Response = restarted.handle_request("GET", "/",
+        [("cookie", "astro_session=${token2}")], "", 3001)
+    assert new_page.body.contains("user:ch2")
+  }
+}

@@ -608,3 +608,83 @@ test "public symlink escape rejected in dynamic serving" {
         assert dyn_public_file_contained(public_dir, "/missing.css").is_none()
     }
 }
+
+test "static markdown commonmark core" {
+    let html: str = markdown_static("## Judul ##\n\n- - -\n\n~~~rust\nlet a = 1\n~~~\n\n    indented\n\n3. tiga\n\n- longgar\n\n- daftar\n\n> satu\nlazy\n\n[tautan][id] \\*literal\\* &copy; ``x ` y`` foo_bar_baz _em_\n\n[id]: /tujuan \"Judul\"")
+    assert html.contains("<h2 id=\"judul\">Judul</h2>")
+    assert html.contains("<hr>")
+    assert html.contains("language-rust")
+    assert html.contains("<pre><code>indented")
+    assert html.contains("<ol start=\"3\">")
+    assert html.contains("<li><p>longgar</p>")
+    assert html.contains("satu\nlazy")
+    assert html.contains("<a href=\"/tujuan\" title=\"Judul\">tautan</a>")
+    assert html.contains("*literal*")
+    assert html.contains("©")
+    assert html.contains("<code>x ` y</code>")
+    assert html.contains("foo_bar_baz")
+    assert html.contains("<em>em</em>")
+    let evil: str = markdown_static("&lt;script&gt;x&lt;/script&gt; [x](java\tscript:alert(1))")
+    assert !evil.contains("<script")
+    assert evil.contains("href=\"#\"")
+    assert !evil.lower().contains("javascript")
+}
+
+test "dynamic sessions persist across restart, hash at rest" {
+    let site: DynSite = parse_dynamic_site(
+        "action login kind=login users=demo:astro-blood-demo:02d6c0ed18260b3a6820a69c34e2634d00997d426acc10947a614384363c5016 redirect=/account\naction logout kind=logout redirect=/\nguard /account redirect=/login\napi GET /api/me session=user\n")
+    let pages: Vec<DynPage> = [
+        DynPage { pattern: "/account",
+            template: "<h1>{{session:user}}</h1>", vars: [] },
+    ]
+    let loaded = DynLoaded { site, pages, layout: "" }
+    let state = DynState { sessions: [], stores: [], counter: 0 }
+    let token: str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    let login: DynResponse = dyn_handle(loaded, mut state, "POST",
+        "/_actions/login",
+        [("content-type", "application/x-www-form-urlencoded")],
+        "username=demo&password=astro-blood", 1000, token, 86400, true)
+    assert login.status == 303
+    assert login.persist_sessions
+    // Encode: hash only, never the raw token.
+    let encoded: str = dyn_encode_sessions(state, 1000)
+    assert encoded.starts_with("astro-session-v1")
+    assert !encoded.contains(token)
+    assert encoded.contains(dyn_session_hash(token))
+    // Restart: decode into a fresh state, cookie still works.
+    let restarted = DynState { sessions: [], stores: [], counter: 0 }
+    dyn_decode_sessions(encoded, mut restarted, 2000)
+    assert restarted.sessions.len() == 1
+    let cookie: Vec<(str, str)> = [("cookie", "astro_session=${token}")]
+    let me: DynResponse = dyn_handle(loaded, mut restarted, "GET",
+        "/api/me", cookie, "", 2000, token, 86400, true)
+    assert me.body == "{\"user\":\"demo\"}"
+    // The leaked hash is not a usable cookie.
+    let hash_cookie: Vec<(str, str)> = [
+        ("cookie", "astro_session=${dyn_session_hash(token)}")]
+    let denied: DynResponse = dyn_handle(loaded, mut restarted, "GET",
+        "/api/me", hash_cookie, "", 2000, token, 86400, true)
+    assert denied.body == "{\"user\":null}"
+    // Malformed file rejects whole (no partial trust), expired
+    // entries are not restored.
+    let corrupt = DynState { sessions: [], stores: [], counter: 0 }
+    dyn_decode_sessions("${encoded}junkline\n", mut corrupt, 2000)
+    assert corrupt.sessions.len() == 0
+    dyn_decode_sessions("astro-session-v1\n${dyn_session_hash(token)}\tnotanumber\tuser=demo\n",
+        mut corrupt, 2000)
+    assert corrupt.sessions.len() == 0
+    dyn_decode_sessions(encoded, mut corrupt, 1000 + 86400 + 1)
+    assert corrupt.sessions.len() == 0
+    // Logout persists too: after logout the encoded file no
+    // longer restores the session.
+    let logout: DynResponse = dyn_handle(loaded, mut restarted, "POST",
+        "/_actions/logout",
+        [("content-type", "application/x-www-form-urlencoded"),
+         ("cookie", "astro_session=${token}")],
+        "", 3000, token, 86400, true)
+    assert logout.persist_sessions
+    let after = DynState { sessions: [], stores: [], counter: 0 }
+    dyn_decode_sessions(dyn_encode_sessions(restarted, 3000),
+        mut after, 3001)
+    assert after.sessions.len() == 0
+}

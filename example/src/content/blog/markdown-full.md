@@ -7,7 +7,7 @@ draft: false
 
 # Markdown, full GFM
 
-This post exercises the **full markdown renderer**: ~~subset~~ GFM-flavoured, with `inline code` protected from *markup*.
+This post exercises the **full markdown renderer**: CommonMark core + GFM, with `inline code` protected from *markup* and raw HTML escaped by design.
 
 ## Feature table
 
@@ -23,7 +23,7 @@ This post exercises the **full markdown renderer**: ~~subset~~ GFM-flavoured, wi
 - [x] Syntax highlighting
   - [x] keywords, strings, comments, numbers
   - [ ] themes beyond CSS classes
-- [ ] Full CommonMark
+- [x] CommonMark core (raw HTML escaped by design)
 
 ## Highlighted code
 

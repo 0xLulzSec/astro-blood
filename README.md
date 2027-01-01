@@ -82,11 +82,11 @@ service), `astro-remote` (remote content + HTTPS).
 | Routing | File-based `src/pages/**` with codegen (`[slug]`, `[...rest]`), layouts, 404 |
 | Rendering | Zero-JS SSR, SSG prerender (incremental, HTML minified by default), per-page hybrid prerender/SSR |
 | Islands | `client:load` / `client:visible` / `client:idle`, tiny loader, scripts only on pages with islands |
-| Content | Markdown + MDX-like collections, frontmatter schema validation, drafts, remote JSON collections (file/http/https, disk cache) |
-| Markdown | GFM tables, task lists, footnotes, heading anchors, reference links, autolinks, server-side syntax highlighting |
+| Content | Markdown + MDX collections (imports, safe expressions), frontmatter schema validation, drafts, remote JSON collections (file/http/https, disk cache) |
+| Markdown | CommonMark core + GFM tables/task lists/strikethrough/footnotes, heading anchors, reference links, autolinks, server-side syntax highlighting |
 | i18n | Locale routing (default unprefixed), dictionaries with fallback, hreflang, per-locale SSG |
 | Actions | Form actions that work without JS (PRG) and as JSON fetch (structured 422 errors) |
-| Sessions | httpOnly cookie, TTL, CSPRNG tokens, argon2id password hashing, route guards |
+| Sessions | httpOnly cookie, TTL, CSPRNG tokens, argon2id password hashing, route guards, persistent session file (hashed tokens) |
 | Middleware | Before-route chain, short-circuit, `ctx.locals`, response headers |
 | API routes | JSON endpoints beside pages, 405 + `Allow`, body parsing |
 | Server islands | `server:defer` fallback + fragment endpoint with full context |
@@ -108,12 +108,12 @@ service), `astro-remote` (remote content + HTTPS).
 | Routing | `src/pages/**` file-based | Same model, codegen to `routes.gen.blood` |
 | Rendering | SSG, SSR, hybrid (`output`) | SSG, SSR, hybrid per page (`// astro: prerender = false`) |
 | Content | Content collections + content layer | Markdown/MDX collections + remote JSON layer with cache |
-| Markdown | CommonMark + remark/rehype plugins | GFM-flavoured renderer built in, no plugins |
-| MDX | Full MDX with imports/expressions | Embedded components (built-ins + registered), no imports/expressions |
+| Markdown | CommonMark + remark/rehype plugins | CommonMark core + GFM renderer built in, no plugins; raw HTML escaped |
+| MDX | Full MDX with imports/expressions | Imports alias registered/built-in components; safe expressions (no arbitrary JS) |
 | Images | `<Image>` + Sharp service | `astro.image` + stb service; no WebP/AVIF |
 | i18n | Routing + content per locale | Routing + dictionaries; no per-locale collections |
 | Actions | `astro:actions` | `app.action` — form PRG + JSON, structured errors |
-| Sessions | `astro:session` (driver-backed) | In-memory cookie sessions, TTL, guards |
+| Sessions | `astro:session` (driver-backed) | Cookie sessions, TTL, guards, persistent file store (hashed tokens) |
 | Middleware | `onRequest` chain | Before-route chain + locals (no body rewrite) |
 | API routes | Endpoints (`.ts`) | `app.api` JSON endpoints |
 | Server islands | `server:defer` | Same model: fallback + fragment endpoint |
@@ -275,10 +275,10 @@ Pages take frontmatter (`--- title: … ---`, `draft: true` skips);
 the layout wraps pages that are not full HTML documents.
 Placeholders: `{{content}}`, `{{title}}` and any frontmatter
 key (HTML-escaped), `{{counter}}` / `{{counter:N}}` for the
-inline counter island. Markdown is a subset (headings,
-paragraphs, lists, tables, blockquotes, fenced code,
-links/images, bold/italic/code) — use Blood-app mode for full
-GFM/MDX. Raw HTML in markdown is escaped, never passed
+inline counter island. Markdown is CommonMark core + GFM
+(tables, task lists, strikethrough, footnotes, reference
+links, autolinks) — MDX components/expressions are Blood-app
+mode. Raw HTML in markdown is escaped, never passed
 through, in every mode; pages that need authored markup use
 an `.html` template. Output is minified unless
 `compress_html=false`, adapter files (404/`_headers`/sitemap/
@@ -313,6 +313,7 @@ dist=dist
 port=4321
 # optional: dynamic=site.dynamic session_ttl=86400
 #           persist=true store_file=.astro-cache/dynamic-store.tsv
+#           persist_sessions=true session_file=.astro-cache/dynamic-sessions.tsv
 ```
 
 ```
@@ -348,11 +349,13 @@ with the Blood-app contract: plain form without JS (PRG
 with 422 on validation failure; `/_astro/actions.js` and
 `/_astro/islands.js` are the built-in loaders. Sessions are
 the Blood-app shape: `astro_session` cookie (httpOnly,
-SameSite=Lax, TTL), 32 CSPRNG bytes, in-memory across the
+SameSite=Lax, TTL), 32 CSPRNG bytes, shared across the
 8-worker pool, argon2id-verified `kind=login` (hash with
 `ASTRO_PASSWORD=... astro-blood hash-password <salt>`),
-guards redirect when logged out. Append stores persist to a
-small TSV file across restarts; sessions do not. Templates
+guards redirect when logged out. Append stores and sessions
+persist to small TSV files across restarts (sessions store
+only SHA-256 token hashes; `persist_sessions=false` or
+`persist=false` disables). Templates
 and config are re-read per request, so `dev` and `serve`
 are the same interpreter and edits are live. `build`
 validates the config (bad directives fail the build),
@@ -443,7 +446,7 @@ There is no React/Vue/Svelte renderer and no JSX — see limits.
 
 ## Content collections
 
-Markdown **and MDX-like** files with frontmatter, validated
+Markdown **and MDX** files with frontmatter, validated
 against a schema at load time. Invalid entries are reported and
 excluded; drafts are filtered out.
 
@@ -462,13 +465,21 @@ are generated from the same collection.
 
 ## Markdown and MDX
 
-Markdown is GFM-flavoured: headings with anchor ids + links,
-setext headings, paragraphs, bold/italic/strikethrough, inline
-code, links/images (inline, reference-style, autolinks and bare
-URLs), ordered/unordered/nested/task lists, nested blockquotes,
-GFM tables with alignment, footnotes (two-way), horizontal rules,
-and fenced code with server-side syntax highlighting
-(keywords/strings/comments/numbers as `tok-*` spans). Input is
+Markdown is CommonMark core plus GFM extensions: ATX/setext
+headings with anchor ids + links, paragraphs with hard/soft
+breaks, emphasis (including `_` intraword rules),
+strikethrough, code spans (multi-backtick), links/images
+(inline with balanced brackets/parens and titles,
+reference-style with titles on the next line, autolinks and
+bare URLs), ordered (with `start`)/unordered/nested/loose/
+task lists, nested blockquotes with lazy continuation,
+thematic breaks, indented and fenced (``` / ~~~) code with
+server-side syntax highlighting (keywords/strings/comments/
+numbers as `tok-*` spans), backslash escapes, entity
+references, GFM tables with alignment and escaped pipes, and
+footnotes with indented continuations. The one deliberate
+divergence from CommonMark is safety: raw HTML is escaped,
+never passed through (below). Input is
 escaped before markup generation, so raw HTML in markdown never
 passes through. Link and image URLs are allowlisted: `http`,
 `https`, `mailto` and `tel` schemes, schemeless URLs, and
@@ -487,8 +498,37 @@ obfuscated `javascript:` and scriptable `data:` URLs) becomes
 Built-ins are `Counter` (island), `Callout`, and `Badge`; register
 your own with `app.register_component` (props in all forms,
 markdown children, nesting; unknown components are escaped, never
-raw). No imports or JS expressions — see limits. Frontmatter is
-schema-validated exactly like `.md`.
+raw). Frontmatter is schema-validated exactly like `.md`, and
+frontmatter fields are expression variables (`{title}`,
+`{frontmatter.title}`, `{slug}`).
+
+MDX imports, exports and expressions work without executing
+JavaScript:
+
+```mdx
+import { Badge as Pill } from "./components"
+import Card from "./Card"
+export const count = 2 + 3
+
+# {frontmatter.title} — {count * 2} items
+<Pill>{count > 4 ? "many" : "few"}</Pill>
+<Card title={frontmatter.title} count={count}>total {count}</Card>
+{count > 4 && <Badge>yes</Badge>}
+```
+
+Imports never load code: an imported name renders only when a
+component of that original name is registered or built in
+(aliases included); anything else stays escaped literal text.
+`export const/let/var` defines variables from safe literal
+expressions. Expressions — in text, children and props — are
+evaluated by a small safe evaluator: literals, variables,
+member access into caller/frontmatter variables, arithmetic,
+comparison, logic, ternary, template literals and array
+literals. Function calls, unknown identifiers and assignment
+are rejected (literal text / empty prop), so
+`{process.exit()}` can never run. Caller variables come from
+`app.render_mdx_with_vars(md, vars)` /
+`ctx.render_mdx_with_vars(...)`.
 
 ## Remote content layer
 
@@ -553,10 +593,29 @@ persists them in SQLite across restarts.
 ## Sessions and auth
 
 Cookie session (`astro_session`, httpOnly, SameSite=Lax, TTL),
-in-memory store shared across the worker pool with expiry purge.
+store shared across the worker pool with expiry purge.
 `ctx.session_get(key)` reads; actions set/clear sessions;
 `app.guard("/account", check)` redirects when logged out. Guarded
 routes are excluded from SSG and the sitemap.
+
+Sessions persist across restarts with a session file:
+
+```blood
+app.with_session_file(".astro-cache/sessions.tsv")
+```
+
+`serve()` restores the file into the shared store at startup
+and rewrites it atomically on every session mutation;
+`App.handle_request` loads it once and saves after mutations.
+Only the SHA-256 hash of each token is written, never the
+token itself, so a leaked file cannot be replayed as a
+cookie. Decoding is strict and fail-closed (bad header,
+malformed line or duplicate hash rejects the whole file).
+Keep the file in a private directory — it holds session data
+values. Dynamic mode persists sessions by default
+(`.astro-cache/dynamic-sessions.tsv`, same format;
+`persist_sessions=false` disables). A new login always
+rotates the token and destroys the previous session.
 
 Tokens are 32 bytes from the `std.sys.Random` CSPRNG, hex-encoded,
 fail-closed if the CSPRNG fails. `astro.hash_password` /
@@ -972,12 +1031,15 @@ the counter is a self-contained inline island
   watches and regenerates; `gen`/`build`/`check` regenerate or
   verify. Page files must follow the namespace convention in
   `cli/main.blood`.
-- **Markdown is GFM-flavoured, not full CommonMark**: setext
-  headings, reference links, and autolinks are supported; no raw
-  HTML blocks; syntax highlighting is a small tokenizer
-  (keywords/strings/comments/numbers), not a grammar. MDX has
-  built-ins (Counter, Callout, Badge) plus user components via
-  `app.register_component`; no imports or expressions.
+- **Markdown is CommonMark core + GFM, with one safety
+  divergence**: raw HTML blocks/inline HTML are escaped, never
+  passed through, and link/image URLs are allowlisted — both
+  deliberate, so untrusted markdown cannot inject markup.
+  Syntax highlighting is a small tokenizer
+  (keywords/strings/comments/numbers), not a grammar. MDX
+  imports alias registered/built-in components only (no code
+  is loaded) and expressions are the safe subset above, not
+  arbitrary JavaScript.
 - **Remote content is flat JSON objects only**, fetched at
   startup/build — not per request. Cache TTL is whole-collection.
   https:// uses Blood's pre-alpha/unaudited TLS stack
@@ -1005,10 +1067,14 @@ the counter is a self-contained inline island
   `deploy/`).
 - **Adapters are static + plain VPS only** (no Cloudflare
   Workers/Vercel/Netlify Functions SSR adapter).
-- **Sessions/actions state is in-memory, single process**, shared
-  across the worker pool but reset on restart and absent in SSG —
-  guarded/action pages need the server adapter. Session tokens
-  are 32 CSPRNG bytes; Blood's crypto is pre-alpha/unaudited
+- **Sessions persist via the session file** (opt-in in
+  Blood-app mode, default in dynamic mode; hashed tokens,
+  strict decode), shared across the worker pool, single
+  process — there is no cross-host session store, and
+  sessions are absent in SSG, so guarded/action pages need
+  the server adapter. Action `state` (non-session) is still
+  in-memory and resets on restart. Session tokens are 32
+  CSPRNG bytes; Blood's crypto is pre-alpha/unaudited
   upstream.
 - **Dynamic config mode is a declarative subset** (see above):
   config-declared API/action kinds, guards, template
@@ -1043,8 +1109,6 @@ the counter is a self-contained inline island
 - WebP encode (needs a codec stb does not provide).
 - Per-locale content collections and Accept-Language negotiation.
 - Connection-pooled DB access; exit codes for env fail-fast.
-- More MDX: expressions and component imports, if Blood patterns
-  allow them cleanly.
 
 ## Contributing
 
