@@ -692,13 +692,13 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
     // ASTRO_BLOOD_PATH to a local astro/ folder for framework dev.
     let astro_dep: str = match std.sys.Env.var("ASTRO_BLOOD_PATH") {
         .Some(path) => "Dep { name: \"astro\", source: .Path { path: \"${path}\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
-        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.2.0\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
+        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.2.1\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
     }
     std.sys.Fs.make_dir_all("${name}/app/src/pages/blog")?
     std.sys.Fs.make_dir_all("${name}/app/src/content/blog")?
     std.sys.Fs.make_dir_all("${name}/app/public")?
     write_file("${name}/workspace.blood",
-        "Workspace {\n    toolchain: \"0.0.28\"\n    members: [\"app\"]\n}\n")?
+        "Workspace {\n    toolchain: \"0.0.29\"\n    members: [\"app\"]\n}\n")?
     write_file("${name}/astro-blood.config",
         "entry=site.main\nroot=site\npages=app/src/pages\nroutes_out=app/routes.gen.blood\nrun_dir=.\ndist=dist\ncontent=app/src/content/blog\nport=4321\n")?
     write_file("${name}/app/package.blood",
@@ -722,7 +722,7 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
         "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1rem; line-height: 1.6; }\nnav a { margin-right: 1rem; }\n.card { border: 1px solid #ddd; border-radius: 12px; padding: 1rem; margin: 1rem 0; }\n")?
     write_file("${name}/.gitignore", "dist/\n.astro-cache/\n*.db\n")?
     write_file("${name}/README.md",
-        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.2.0` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
+        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.2.1` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
     std.sys.Stdio.eprintln("created ${name}/ — next: astro-blood dev ${name}")
 }
 

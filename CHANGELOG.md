@@ -1,8 +1,18 @@
 # Changelog
 
-Package versions 1.2.0. Tests **60/60** on Blood 0.0.28
+Package versions 1.2.1. Tests **60/60** on Blood 0.0.29
 (clean tree, `BLOOD_NO_VERDICT_CACHE=1 blood test`).
 Test scratch is gitignored and removed from the repo.
+
+## v1.2.1 — Blood 0.0.29
+
+- Upgraded workspace toolchain pin 0.0.28 → 0.0.29
+  (`blood rewrite --to 0.0.29 --from 0.0.28`), refreshed
+  `package.lock` (`blood pkg update`; tls pins now
+  `refs/tags/v0.0.29`), and bumped all package versions
+  1.2.0 → 1.2.1. CLI scaffold now pins Blood 0.0.29 and
+  fetches `astro` from the v1.2.1 tag. No code changes
+  beyond pins/docs; 60/60 tests pass on Blood 0.0.29.
 
 ## Markdown XSS hardening (in v1.2.0)
 

@@ -4,8 +4,8 @@
 
 **Astro, rewritten in pure [Blood](https://blood-lang.org).**
 
-[![version](https://img.shields.io/badge/version-1.2.0-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.2.0)
-[![Blood](https://img.shields.io/badge/Blood-0.0.28-black)](https://blood-lang.org)
+[![version](https://img.shields.io/badge/version-1.2.1-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.2.1)
+[![Blood](https://img.shields.io/badge/Blood-0.0.29-black)](https://blood-lang.org)
 [![tests](https://img.shields.io/badge/tests-60%2F60-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-0xLulzSec-ea4aaa)](https://github.com/sponsors/0xLulzSec)
@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.2.0**, built and tested on Blood 0.0.28 (60/60 tests).
+> **Status: v1.2.1**, built and tested on Blood 0.0.29 (60/60 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -124,7 +124,7 @@ service), `astro-remote` (remote content + HTTPS).
 | Dev toolbar | Full dev toolbar | Route/locale/render-ms/island-count bar (`ASTRO_DEV=1`) |
 | Adapters | Cloudflare, Vercel, Netlify, Node, … | Static + plain VPS (systemd/nginx) |
 | Ecosystem | npm integrations (Tailwind, …) | None — Blood packages only |
-| Maturity | Production, years of development | v1.2.0 on pre-alpha Blood; honest limits below |
+| Maturity | Production, years of development | v1.2.1 on pre-alpha Blood; honest limits below |
 
 ## Quick start
 
@@ -141,7 +141,7 @@ sessions/actions/API interpreted by the binary itself),
 with no Blood and no Node installed, and a first static or
 dynamic build on a clean machine takes ~1-2 ms (Hugo: 22 ms
 on the same content/box; see BENCHMARK.md). Blood-app builds/dev
-additionally need Blood 0.0.28 on PATH; the primed cache
+additionally need Blood 0.0.29 on PATH; the primed cache
 carries the package mirror and cuts that first native compile
 from ~8.3 s to ~3.8 s measured (~1.2 s with
 `ASTRO_BUILD_DEV=1`). Maintainers build the package with
@@ -150,7 +150,7 @@ checksums into `dist-release/`).
 
 ### From source
 
-Requires Blood 0.0.28 (`blood --version`).
+Requires Blood 0.0.29 (`blood --version`).
 
 ### New project (standalone)
 
@@ -163,7 +163,7 @@ cd my-site
 ```
 
 The scaffold depends on
-`github:0xLulzSec/astro-blood@v1.2.0` (`--path astro`) — core only,
+`github:0xLulzSec/astro-blood@v1.2.1` (`--path astro`) — core only,
 no native code, so it builds and serves standalone. Add `astro-db`,
 `astro-image`, or `astro-remote` from the same repo/tag when you
 need them. For framework development, `ASTRO_BLOOD_PATH` overrides
@@ -194,7 +194,7 @@ blood test
 
 | Command | What it does |
 | --- | --- |
-| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.2.0 tag |
+| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.2.1 tag |
 | `new <name> --static` | Scaffold a static template site (below), no Blood package needed |
 | `new <name> --dynamic` | Scaffold a dynamic config site (below), no Blood package needed |
 | `serve [dir] [port]` | Dynamic-mode server (sessions/actions/API); static mode: preview |
@@ -735,10 +735,47 @@ is public for direct use.
 
 ## Server, dev toolbar
 
-Concurrent worker-pool HTTP/1.1 server in Blood: keep-alive with
-fair requeue (idle connections never pin a worker), pipelining,
-100 requests per connection, one-write responses, static files
-from `public/`. Each worker builds its own App through the
+Concurrent worker-pool HTTP/1.1 server in Blood, with
+keep-alive, pipelining, one-write responses, and static files
+from `public/`.
+
+**Keep-alive, as implemented** (`astro/lib.blood`, `astro.serve`):
+HTTP/1.1 connections stay open by default and close on
+`Connection: close`; HTTP/1.0 connections close by default and
+stay open only on `Connection: keep-alive`. Responses carry
+`connection: keep-alive` or `connection: close` to match, plus
+`content-length`, so the next request on the same socket is
+unambiguous. Leftover bytes after a request body are kept as
+the start of the next request, so pipelined requests already in
+the buffer are answered in order without another read. A
+connection serves at most **100,000 requests**, then closes.
+Fairness: after each response, if other connections are
+waiting, the connection goes back to the shared worker queue
+instead of staying with its worker; an idle keep-alive
+connection is polled briefly (10 ms) and handed back to the
+queue rather than blocking a worker in a read, so idle
+connections do not pin workers while others wait. When the
+queue is empty the same worker keeps serving the connection
+with no hand-off. There is no configurable idle timeout and
+no `Keep-Alive: timeout=…, max=…` response parameters: an
+idle connection stays open until the client closes it, the
+100,000-request cap is reached, or the process stops, so put a
+reverse proxy with its own idle timeout in front when that
+matters (see `deploy/`). The close rules and pipelined
+splitting are unit-tested (`keep-alive request splitting and
+close rules` in `astro/lib_tests.blood`).
+
+Two sibling servers differ, honestly: dynamic config mode
+(`cli/dynamic.blood`) also keeps connections alive (same
+100,000-request cap, pipelined leftovers preserved) unless the
+client sends `Connection: close`, but a worker holds its
+connection while waiting for the next request, so an idle
+dynamic-mode connection occupies one of its 8 workers; and
+`preview` (`cli/main.blood`) is a single-threaded static file
+server that answers one request per connection with
+`connection: close` — no keep-alive there.
+
+Each worker builds its own App through the
 shareable `astro.AppFactory` service; sessions/state/DB snapshot
 live in one `Shared<Mutex<SharedState>>` with outcome-diff merge,
 so concurrent logins/appends never overwrite each other and a
@@ -774,31 +811,63 @@ no Tailwind integration — see limits.
 
 ## Architecture
 
+The Blood workspace (`workspace.blood`, toolchain 0.0.29) has
+seven members — `astro`, `astro-db`, `astro-image`,
+`astro-remote`, `example`, `cli`, and `bench` — each with its
+own `package.blood` (all version 1.2.1). Everything else in the
+tree is templates, benchmark sites, deploy files, scripts, or
+docs, not a workspace package.
+
 ```
-astro/          core framework package (namespace astro) — no native code, no TLS dep
-  lib.blood     routing, components, islands, collections, markdown/MDX,
-                SSG + incremental prerender, adapters, worker-pool server,
-                dev toolbar, RSS/sitemap, middleware, API, server islands,
-                prefetch, hybrid rendering, DbHook/ImageHook interfaces
-  data.blood    shared data types / state
-  env.blood     env schema validation + typed access
+astro/            core framework package (namespace astro) — no native code, no TLS dep
+  lib.blood       routing, components, islands, collections, markdown/MDX,
+                  SSG + incremental prerender, adapters, worker-pool
+                  keep-alive server, dev toolbar, RSS/sitemap, middleware,
+                  API, server islands, prefetch, hybrid rendering,
+                  DbHook/ImageHook interfaces
+  data.blood      shared data types / state
+  env.blood       env schema validation + typed access
   lib_tests.blood
-astro-db/       optional SQLite package (namespace astro_db)
-  db.blood      driver, schema/query builder, migrations
-  vendor/       sqlite3.h (public domain); sqlite3.c fetched, not committed
-astro-image/    optional image service package (namespace astro_image)
-  lib.blood     stb resize/transcode FFI
-  vendor/       stb headers (public domain)
-astro-remote/   optional remote content package (namespace astro_remote)
-  remote.blood  JSON collections from file/http/https, disk cache, proxy support
-cli/            astro-blood CLI (namespace astro_cli): new/gen/dev/build/preview/check
-example/        example blog (namespace example) — see below
-deploy/         systemd unit + nginx snippet (server adapter)
-docs/DEPLOY.md  static + server deploy guide
-scripts/        astro-blood.sh, dev.sh, build.sh, gen.sh,
-                fetch-sqlite.sh, gen-hero.py
-workspace.blood Blood 0.0.28 workspace (members above)
-package.lock    pinned official deps (tls stack) — committed
+  package.blood
+astro-db/         optional SQLite package (namespace astro_db), depends on astro
+  db.blood        driver, schema/query builder, migrations
+  db_tests.blood
+  vendor/         sqlite3.h (public domain); sqlite3.c fetched, not committed
+astro-image/      optional image service package (namespace astro_image), depends on astro
+  lib.blood       stb resize/transcode FFI
+  lib_tests.blood
+  vendor/         stb headers + astro_image.c (public domain)
+astro-remote/     optional remote content package (namespace astro_remote), depends on astro
+  remote.blood    JSON collections from file/http/https, disk cache, proxy support
+  remote_tests.blood
+cli/              CLI package (namespace astro_cli, entry astro_cli.main)
+  main.blood      new/gen/build/preview/check/serve/hash-password, scaffolds,
+                  single-threaded preview server (connection: close)
+  static.blood    mode=static template renderer (no site compile)
+  dynamic.blood   mode=dynamic interpreter + its own keep-alive worker-pool server
+  dev.blood       separate dev binary: watch-restart + codegen (split out so
+                  the everyday CLI stays cheap to cold-compile)
+  main_tests.blood
+example/          example blog package (namespace example, entry example.main)
+  main.blood, pages.blood, layouts.blood, components.blood
+  routes.gen.blood  generated by `astro-blood gen` from src/pages/**
+  src/pages/      file-routed pages; src/content/ blog + remote.json
+  public/         static assets; astro-blood.config; main_tests.blood
+bench/            benchmark app package (namespace bench, entry bench.main)
+  main.blood, astro-blood.config, public/, load.py, run_bench.py,
+  results*.json
+bench-static/     mode=static benchmark site (templates, no package)
+bench-dynamic/    mode=dynamic benchmark site (site.dynamic + templates, no package)
+bench-sites/      equivalent benchmark sites in other frameworks (see BENCHMARK.md)
+deploy/           systemd unit + nginx snippet (server adapter)
+docs/DEPLOY.md    static + server deploy guide
+scripts/          astro-blood.sh (cached-binary CLI wrapper), dev.sh, build.sh,
+                  gen.sh, fetch-sqlite.sh, gen-hero.py, install.sh,
+                  prime-cache.sh, release.sh
+workspace.blood   Blood 0.0.29 workspace (seven members above)
+package.lock      pinned official deps (tls stack) — committed
+BENCHMARK.md      benchmark method, rounds, and raw-data notes
+CHANGELOG.md      release history
 ```
 
 Design notes, learned from Blood's rules:
@@ -836,7 +905,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 60/60 on Blood 0.0.28
+blood test   # 60/60 on Blood 0.0.29
 ```
 
 Tests cover routing/codegen, islands, collections + schema,
@@ -920,8 +989,12 @@ the counter is a self-contained inline island
   astro-image package). No WebP/AVIF (stb has no WebP codec), no
   EXIF. Without astro-image, `/_image` answers 501.
 - **Server is a worker pool, still single-process**: HTTP/1.1
-  keep-alive, 100 requests per connection. No HTTP/2, no TLS
-  termination (put nginx/Caddy in front — see `deploy/`).
+  keep-alive up to 100,000 requests per connection (details in
+  [Server, dev toolbar](#server-dev-toolbar)), with no
+  configurable idle timeout and no `Keep-Alive` response
+  parameters; `preview` closes after every request. No HTTP/2,
+  no TLS termination (put nginx/Caddy in front — see
+  `deploy/`).
 - **Adapters are static + plain VPS only** (no Cloudflare
   Workers/Vercel/Netlify Functions SSR adapter).
 - **Sessions/actions state is in-memory, single process**, shared
@@ -949,7 +1022,7 @@ the counter is a self-contained inline island
   endpoint; the static adapter prerenders only the fallback.
   Prefetch uses `<link rel=prefetch>` (no Speculation Rules).
 - **Standalone scaffold fetches core `astro` only** from the
-  v1.2.0 tag; DB/image/remote are opt-in packages from the same
+  v1.2.1 tag; DB/image/remote are opt-in packages from the same
   repo. Verified with a local git tag without `sqlite3.c`:
   scaffold builds and serves.
 - Blood itself is pre-alpha; expect upstream breaking changes.
@@ -998,5 +1071,5 @@ or by Anomaly/Blood.
 
 ---
 
-Built with [Blood](https://blood-lang.org) 0.0.28 · v1.2.0 ·
+Built with [Blood](https://blood-lang.org) 0.0.29 · v1.2.1 ·
 [Changelog](CHANGELOG.md) · [Deploy guide](docs/DEPLOY.md)

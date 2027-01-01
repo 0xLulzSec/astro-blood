@@ -1,6 +1,6 @@
 Package {
     name: "astro_image"
-    version: "1.2.0"
+    version: "1.2.1"
     ffi: Ffi {
         symbols: ["astro_img_*", "memcpy"]
         common: Link {
