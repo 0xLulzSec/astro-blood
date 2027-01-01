@@ -27,8 +27,79 @@ pub struct ImageInfo {
 // input) and again in C before decode; either layer alone rejects.
 //   input <= 64 MiB, each dimension 1..16384, pixels <= 64M,
 //   encoded output <= 128 MiB.
+
+priv fn bmp_u16(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+}
+
+priv fn bmp_u32(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() + bytes[at + 1].to_u64() * 256
+        + bytes[at + 2].to_u64() * 65536
+        + bytes[at + 3].to_u64() * 16777216
+}
+
+// Truncated-BMP guard: stb's BMP loader zero-fills missing pixel
+// rows and reports success, silently inventing image data. A BMP
+// (magic "BM") is therefore accepted only when the buffer actually
+// holds every pixel byte its header promises: data offset inside
+// the buffer, sane geometry/planes/bpp, uncompressed or bitfields
+// (RLE shapes whose length cannot be verified structurally are
+// rejected), and offset + row_stride * |height| <= buffer length,
+// all in overflow-checked u64 arithmetic. Non-BMP input passes
+// through to the decoder's own validation. Mirrored in
+// vendor/astro_image.c so either FFI side alone rejects.
+priv fn bmp_input_complete(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 2 || bytes[0] != 66 || bytes[1] != 77 { return true }
+    if bytes.len() < 26 { return false }
+    let data_offset: u64 = bmp_u32(bytes, 10)
+    let header_size: u64 = bmp_u32(bytes, 14)
+    let width: u64 = 0
+    let height: u64 = 0
+    let planes: u64 = 0
+    let bpp: u64 = 0
+    if header_size == 12 {
+        // BITMAPCOREHEADER: u16 geometry, no compression field.
+        width = bmp_u16(bytes, 18)
+        height = bmp_u16(bytes, 20)
+        planes = bmp_u16(bytes, 22)
+        bpp = bmp_u16(bytes, 24)
+    } else if header_size >= 40 {
+        if bytes.len() < 54 { return false }
+        let raw_w: u64 = bmp_u32(bytes, 18)
+        let raw_h: u64 = bmp_u32(bytes, 22)
+        // Signed geometry: width must be positive, height may be
+        // negative (top-down). INT_MIN height has no absolute value.
+        if raw_w == 0 || raw_w >= 2147483648 { return false }
+        if raw_h == 0 || raw_h == 2147483648 { return false }
+        width = raw_w
+        height = if raw_h > 2147483648 { 4294967296 - raw_h } else { raw_h }
+        planes = bmp_u16(bytes, 26)
+        bpp = bmp_u16(bytes, 28)
+        let compression: u64 = bmp_u32(bytes, 30)
+        if compression != 0 && compression != 3 { return false }
+    } else {
+        return false
+    }
+    if width == 0 || width > 16384 || height == 0 || height > 16384 {
+        return false
+    }
+    if planes != 1 { return false }
+    if bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24
+        && bpp != 32 {
+        return false
+    }
+    if data_offset < 14 + header_size || data_offset > bytes.len() {
+        return false
+    }
+    // Row stride padded to 4 bytes; width/bpp caps above keep the
+    // products far inside u64.
+    let stride: u64 = ((bpp * width + 31) / 32) * 4
+    data_offset + stride * height <= bytes.len()
+}
+
 pub fn image_info(bytes: Vec<u8>) -> Option<ImageInfo> needs { Image } {
     if bytes.len() == 0 || bytes.len() > 67108864 { return .None }
+    if !bmp_input_complete(bytes) { return .None }
     let w: i32 = 0
     let h: i32 = 0
     let comp: i32 = 0

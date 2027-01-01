@@ -48,12 +48,68 @@ static int dims_ok(int w, int h, int comp) {
     return (int64_t)w * (int64_t)h <= ASTRO_IMG_MAX_PIXELS;
 }
 
+
+static uint16_t bmp_rd16(const unsigned char *p) {
+    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t bmp_rd32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Truncated-BMP guard, mirrored from astro-image/lib.blood
+   (bmp_input_complete): stb zero-fills missing BMP pixel rows and
+   reports success, so a "BM" buffer is accepted only when it holds
+   every pixel byte its header promises. RLE-compressed shapes
+   (unverifiable length) are rejected. Non-BMP passes through. */
+static int bmp_input_complete(const unsigned char *data, size_t len) {
+    if (len < 2 || data[0] != 'B' || data[1] != 'M') return 1;
+    if (len < 26) return 0;
+    uint32_t data_offset = bmp_rd32(data + 10);
+    uint32_t header_size = bmp_rd32(data + 14);
+    uint64_t width = 0, height = 0;
+    uint16_t planes = 0, bpp = 0;
+    if (header_size == 12) {
+        width = bmp_rd16(data + 18);
+        height = bmp_rd16(data + 20);
+        planes = bmp_rd16(data + 22);
+        bpp = bmp_rd16(data + 24);
+    } else if (header_size >= 40) {
+        if (len < 54) return 0;
+        uint32_t raw_w = bmp_rd32(data + 18);
+        uint32_t raw_h = bmp_rd32(data + 22);
+        if (raw_w == 0 || raw_w >= 2147483648u) return 0;
+        if (raw_h == 0 || raw_h == 2147483648u) return 0;
+        width = raw_w;
+        height = raw_h > 2147483648u ? 4294967296ull - raw_h : raw_h;
+        planes = bmp_rd16(data + 26);
+        bpp = bmp_rd16(data + 28);
+        uint32_t compression = bmp_rd32(data + 30);
+        if (compression != 0 && compression != 3) return 0;
+    } else {
+        return 0;
+    }
+    if (width == 0 || width > ASTRO_IMG_MAX_DIM ||
+        height == 0 || height > ASTRO_IMG_MAX_DIM)
+        return 0;
+    if (planes != 1) return 0;
+    if (bpp != 1 && bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 &&
+        bpp != 32)
+        return 0;
+    if ((uint64_t)data_offset < 14ull + header_size ||
+        (uint64_t)data_offset > (uint64_t)len)
+        return 0;
+    uint64_t stride = (((uint64_t)bpp * width + 31) / 32) * 4;
+    return (uint64_t)data_offset + stride * height <= (uint64_t)len;
+}
+
 int astro_img_info(const unsigned char *data, int len, int *w, int *h, int *comp) {
     if (w) *w = 0;
     if (h) *h = 0;
     if (comp) *comp = 0;
     if (!data || !w || !h || !comp) return 0;
     if (len < 1 || (size_t)len > ASTRO_IMG_MAX_INPUT_BYTES) return 0;
+    if (!bmp_input_complete(data, (size_t)len)) return 0;
     int iw = 0, ih = 0, icomp = 0;
     if (!stbi_info_from_memory(data, len, &iw, &ih, &icomp)) return 0;
     if (!dims_ok(iw, ih, icomp)) return 0;

@@ -1795,6 +1795,33 @@ priv fn dyn_public_file(public_root: str, raw_path: str)
     .Some((file, rel))
 }
 
+// Lexical check (dyn_public_file) plus symlink containment: the
+// resolved file must be a regular file strictly under the resolved
+// public root. A symlink inside public/ pointing outside is
+// rejected; one pointing back inside is allowed. Resolve/lstat
+// failure fails closed. Residual TOCTOU as in astro contained
+// paths: the resolved path is what gets read.
+priv fn dyn_public_file_contained(public_root: str, raw_path: str)
+    -> Option<(str, str)> needs { std.sys.Fs } {
+    let lexical = match dyn_public_file(public_root, raw_path) {
+        .Some(found) => found,
+        .None => return .None,
+    }
+    let real_root: str = try { std.path.resolve(public_root)? }
+        catch { _ => return .None }
+    let real_file: str = try { std.path.resolve(lexical.0)? }
+        catch { _ => return .None }
+    let prefix: str = if real_root == "/" { "/".clone() }
+        else { "${real_root}/" }
+    if !real_file.starts_with(prefix) { return .None }
+    let stat = try { std.sys.Fs.lstat(real_file)? }
+        catch { _ => return .None }
+    match stat.kind {
+        .File => .Some((real_file, lexical.1)),
+        _ => .None,
+    }
+}
+
 priv fn dyn_handle_conn(cfg: Config,
     shared: std.sync.Shared<std.sync.Mutex<DynState>>, move item: DynConn)
     needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock,
@@ -1885,7 +1912,7 @@ priv fn dyn_handle_conn(cfg: Config,
         // path is decoded then validated (dyn_public_file), so
         // encoded traversal never reaches the filesystem.
         if resp.status == 404 && method == "GET" {
-            match dyn_public_file(join(cfg.dir, cfg.public_dir), path) {
+            match dyn_public_file_contained(join(cfg.dir, cfg.public_dir), path) {
                 .Some(resolved) => {
                     let bytes: Vec<u8> = try {
                         std.sys.Fs.read(resolved.0)?

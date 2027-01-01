@@ -28,7 +28,7 @@ ROOT=$(pwd)
 BLOOD=${BLOOD:-blood}
 
 VERSION=${1:-$(sed -n 's/.*version: "\([^"]*\)".*/\1/p' cli/package.blood | head -1)}
-[ -n "$VERSION" ] || { echo "no version (pass one: scripts/release.sh 1.2.0)" >&2; exit 1; }
+[ -n "$VERSION" ] || { echo "no version (pass one: scripts/release.sh 1.2.1)" >&2; exit 1; }
 OS=$(uname -s | tr '[:upper:]' '[:lower:]')
 case "$(uname -m)" in
     x86_64|amd64) ARCH=x86_64 ;;
@@ -97,7 +97,7 @@ locations. The CLI finds the primed cache by itself; explicit
   to compile — first build on a clean machine is the binary
   rendering templates, Hugo-style (see BENCHMARK.md).
 - **Blood-app sites** (\`build\` / \`dev\`): also need
-  Blood 0.0.28 (\`blood\`) on PATH to compile the site. The
+  Blood 0.0.29 (\`blood\`) on PATH to compile the site. The
   shipped primed store + object cache carries the package
   mirror (no network for the tls lock deps) and cuts the
   first build on a clean machine from ~17 s to ~11 s

@@ -585,3 +585,26 @@ test "H10 json fields non-ascii, unicode escapes, invalid escape" {
     assert dyn_get(mixed, "username") == "demo"
     assert dyn_get(mixed, "password") == ""
 }
+
+test "public symlink escape rejected in dynamic serving" {
+    provide { std.sys.Host, std.os.Libc } {
+        let public_dir: str = ".astro-dyn-symlink-public-test"
+        let outside_dir: str = ".astro-dyn-symlink-outside-test"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(outside_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${outside_dir}/secret.css", std.bytes.of_str("SECRET"))?
+        std.sys.Fs.write_atomic("${public_dir}/style.css", std.bytes.of_str("REAL"))?
+        for link in ["evil.css", "alias.css", "escape-dir"] {
+            let _ = try { std.sys.Fs.remove("${public_dir}/${link}")? }
+                catch { _ => () }
+        }
+        std.sys.Fs.symlink("../${outside_dir}/secret.css", "${public_dir}/evil.css")?
+        std.sys.Fs.symlink("style.css", "${public_dir}/alias.css")?
+        std.sys.Fs.symlink("../${outside_dir}", "${public_dir}/escape-dir")?
+        assert dyn_public_file_contained(public_dir, "/style.css").is_some()
+        assert dyn_public_file_contained(public_dir, "/alias.css").is_some()
+        assert dyn_public_file_contained(public_dir, "/evil.css").is_none()
+        assert dyn_public_file_contained(public_dir, "/escape-dir/secret.css").is_none()
+        assert dyn_public_file_contained(public_dir, "/missing.css").is_none()
+    }
+}

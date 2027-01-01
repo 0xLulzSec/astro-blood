@@ -137,6 +137,32 @@ priv fn path_inside_dist(dist: str, file: str) -> bool {
     true
 }
 
+
+// Symlink-safe containment for files served/copied out of a root
+// (public/): resolve BOTH root and candidate through the real
+// filesystem (std.path.resolve follows symlinks), then require the
+// resolved candidate to be a regular file strictly under the
+// resolved root. A symlink (file or intermediate directory)
+// pointing outside the root is rejected; one pointing back inside
+// is allowed. Any resolve/lstat failure fails closed (.None).
+// Residual: a local attacker who can swap a path component between
+// this check and the subsequent read of the RESOLVED path could
+// still race us (no openat2/RESOLVE_BENEATH in std); reading the
+// resolved path keeps the window to components inside the root.
+priv fn contained_file_path(root: str, candidate: str) -> Option<str>
+    needs { std.sys.Fs } {
+    let real_root: str = try { std.path.resolve(root)? }
+        catch { _ => return .None }
+    let real_file: str = try { std.path.resolve(candidate)? }
+        catch { _ => return .None }
+    let prefix: str = if real_root == "/" { "/".clone() }
+        else { "${real_root}/" }
+    if !real_file.starts_with(prefix) { return .None }
+    let stat = try { std.sys.Fs.lstat(real_file)? }
+        catch { _ => return .None }
+    match stat.kind { .File => .Some(real_file), _ => .None }
+}
+
 priv fn header_name_ok(name: str) -> bool {
     if name.is_empty() || name.len() > 128 { return false }
     let i: u64 = 0
@@ -2136,6 +2162,10 @@ pub struct App {
     // Static file cache, per worker App: path -> response (bytes,
     // ETag, gzip variant). Files are read from disk once.
     pub static_cache: Vec<(str, Response)> = [],
+    // /_image variant cache, per worker App: content-keyed
+    // (source bytes hash + width/format/quality) -> response.
+    // Bounded by image_cache_push (entries + total bytes).
+    pub image_cache: Vec<(str, Response)> = [],
     // Astro `compressHTML` (default true there and here): minify
     // prerendered HTML and page-cache entries with minify_html.
     pub compress_html: bool = true,
@@ -2169,6 +2199,7 @@ pub fn App.new() -> App {
         env_values: [], db_path: "", db_tables: [], db_rows: [],
         middlewares: [], apis: [], server_islands: [], request_counter: 0, output: "hybrid",
         mdx_components: [], image_variant_hook: .None, page_cache: [], static_cache: [],
+        image_cache: [],
         compress_html: true, adapter_files: true, emit_404: true, emit_headers: true,
         emit_sitemap: true, emit_robots: true, emit_rss: true, incremental: true,
         prerender_log: true }
@@ -3352,7 +3383,10 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
     let variant_results: Vec<ImageVariantResult> = []
     let rewrite_requests: Vec<ImageVariantRequest> = []
     for req in variant_requests {
-        let original = try { std.sys.Fs.read("${app.static_dir}${req.src}")? } catch { _ => [] }
+        let original = match contained_file_path(app.static_dir, "${app.static_dir}${req.src}") {
+            .Some(real) => try { std.sys.Fs.read(real)? } catch { _ => [] },
+            .None => [],
+        }
         if original.len() == 0 {
             variant_results.push(ImageVariantResult { request: req.clone(), status: "missing" })
             continue
@@ -3453,7 +3487,13 @@ pub fn App.prerender_report(app: App, dist: str) -> PrerenderReport needs { std.
                 let from: str = "${app.static_dir}/${item.name}"
                 let to: str = "${dist}/${item.name}"
                 if !path_inside_dist(dist, to) { continue }
-                let src = try { std.sys.Fs.read(from)? } catch { _ => [] }
+                // Symlink escape: a public/ entry resolving outside
+                // static_dir is never copied into dist/.
+                let real_from: str = match contained_file_path(app.static_dir, from) {
+                    .Some(real) => real,
+                    .None => continue,
+                }
+                let src = try { std.sys.Fs.read(real_from)? } catch { _ => [] }
                 let hash: str = fnv1a_hex(src)
                 new_manifest.push((item.name.clone(), hash.clone()))
                 let exists: bool = try { let _ = std.sys.Fs.lstat(to)?; true } catch { _ => false }
@@ -4143,6 +4183,33 @@ priv fn cache_push(cache: Vec<(str, Response)>, key: str, resp: Response, cap: u
     move out
 }
 
+
+// /_image cache bounds: at most 128 variants, each at most 4 MiB,
+// at most 32 MiB total per worker; oldest evicted first. Only
+// successful (200) transforms are stored, keyed by source content
+// so editing the source file can never serve a stale variant.
+priv fn image_cache_key(src: str, bytes: Vec<u8>, width: u64,
+    format: str, quality: u64) -> str {
+    "${src}|${bytes.len()}|${fnv1a_hex(bytes)}|${width}|${format}|${quality}"
+}
+
+priv fn image_cache_push(cache: Vec<(str, Response)>, key: str,
+    resp: Response) -> Vec<(str, Response)> {
+    if resp.bytes.len() > 4194304 { return cache.clone() }
+    let out: Vec<(str, Response)> = []
+    for pair in cache {
+        if pair.0 != key { out.push(pair.clone()) }
+    }
+    out.push((key.clone(), resp.clone()))
+    let total: u64 = 0
+    for pair in out { total += pair.1.bytes.len() }
+    while out.len() > 128 || total > 33554432 {
+        total -= out[0].1.bytes.len()
+        out = out.slice(1, out.len())
+    }
+    move out
+}
+
 priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
@@ -4171,15 +4238,21 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
         }
     }
     if method == "GET" && clean == "/_image" && !guarded {
-        return image_endpoint(app, path)
+        return image_endpoint(mut app, path)
     }
     if method == "GET" && !guarded && clean.contains(".") && !clean.contains("..")
         && !clean.contains("\\") {
         for pair in app.static_cache {
             if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
         }
-        let file: str = "${app.static_dir}${clean}"
-        let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
+        // Symlink escape: only a regular file whose resolved path
+        // stays under static_dir is served (and then cached).
+        let file: str = match contained_file_path(app.static_dir, "${app.static_dir}${clean}") {
+            .Some(real) => real,
+            .None => "",
+        }
+        let bytes = if file.is_empty() { [] }
+            else { try { std.sys.Fs.read(file)? } catch { _ => [] } }
         if bytes.len() > 0 {
             let content_type: str = content_type_for(clean)
             let compressible: bool = content_type.starts_with("text/")
@@ -4851,8 +4924,12 @@ pub fn inject_dev_toolbar(body: str, route: str, locale: str, render_ms: u64, is
 // /_image?src=/hero.png&w=320&fmt=png|jpeg|bmp&q=82 — resize of a
 // file under static_dir via the installed ImageHook layer
 // (astro_image.ImageHook.Stb), immutable cache headers. No handler
-// installed (ImageHook.None): 501.
-priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, ImageHook } {
+// installed (ImageHook.None): 501. Successful variants are cached
+// in app.image_cache (content-keyed, bounded; see image_cache_push)
+// so repeat requests skip the decode/resize/encode transform; the
+// source file is still read and hashed per request, which is what
+// makes a changed source miss the cache instead of going stale.
+priv fn image_endpoint(mut app: App, path: str) -> Response needs { std.sys.Fs, ImageHook } {
     let q: u64 = try { path.find("?")? } catch { _ => path.len() }
     let params: Vec<(str, str)> = if q < path.len() {
         parse_form(path[q + 1..path.len()].clone())
@@ -4867,20 +4944,42 @@ priv fn image_endpoint(app: App, path: str) -> Response needs { std.sys.Fs, Imag
         if pair.0 == "fmt" { fmt = pair.1.clone() }
         if pair.0 == "q" { quality = std.num.parse_u64(pair.1) ?? 82 }
     }
-    if !image_src_is_local(src) || width == 0
+    // Width/quality validated here (mirrors astro-image caps) so a
+    // bogus variant never reaches the decoder or the cache key.
+    if !image_src_is_local(src) || width == 0 || width > 8192
         || (fmt != "png" && fmt != "jpg" && fmt != "jpeg" && fmt != "bmp") {
         return Response { status: 400, content_type: "text/plain", body: "bad image request" }
     }
-    let bytes = try { std.sys.Fs.read("${app.static_dir}${src}")? } catch { _ => [] }
+    let norm_quality: u64 = if quality == 0 { 82 }
+        else if quality > 100 { 100 } else { quality }
+    // Symlink escape: src must resolve to a regular file under
+    // static_dir; anything else is a plain 404 (no oracle).
+    let real: str = match contained_file_path(app.static_dir, "${app.static_dir}${src}") {
+        .Some(found) => found,
+        .None => return Response { status: 404, content_type: "text/plain", body: "image not found" },
+    }
+    let bytes = try { std.sys.Fs.read(real)? } catch { _ => [] }
     if bytes.len() == 0 {
         return Response { status: 404, content_type: "text/plain", body: "image not found" }
     }
-    match ImageHook.variant(bytes, width, fmt, quality) {
-        .Ok(out) => Response { status: 200,
-            content_type: if fmt == "jpeg" || fmt == "jpg" { "image/jpeg" }
-                else if fmt == "bmp" { "image/bmp" } else { "image/png" },
-            bytes: out,
-            headers: [("cache-control", "public, max-age=31536000, immutable")] },
+    if bytes.len() > 67108864 {
+        return Response { status: 415, content_type: "text/plain", body: "unsupported image" }
+    }
+    let key: str = image_cache_key(src, bytes.clone(), width, fmt, norm_quality)
+    for pair in app.image_cache {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    match ImageHook.variant(bytes, width, fmt, norm_quality) {
+        .Ok(out) => {
+            let resp = Response { status: 200,
+                content_type: if fmt == "jpeg" || fmt == "jpg" { "image/jpeg" }
+                    else if fmt == "bmp" { "image/bmp" } else { "image/png" },
+                bytes: out.clone(),
+                headers: [("cache-control", "public, max-age=31536000, immutable"),
+                    ("etag", etag_for_bytes(out))] }
+            app.image_cache = image_cache_push(app.image_cache, key, resp.clone())
+            resp
+        }
         .Unsupported => Response { status: 415, content_type: "text/plain", body: "unsupported image" },
         .NotInstalled => Response { status: 501, content_type: "text/plain",
             body: "image handler not installed (add the astro-image package and provide astro_image.ImageHook.Stb)" },

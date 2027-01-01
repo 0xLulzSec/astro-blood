@@ -212,3 +212,39 @@ test "remote tls seed from csprng and local path restriction" {
         assert r4.entries.len() == 1 && r4.entries[0].slug == "l"
     }
 }
+
+test "dns answer all-or-nothing and proxy target pinned to validated ip" {
+    // All-global answer: first address wins.
+    assert pick_validated_ipv4(["8.8.8.8", "1.1.1.1"], false) == parse_ipv4("8.8.8.8")
+    // Mixed public+private/metadata/loopback: refused whole, in
+    // either order (rebinding-shaped answers).
+    assert pick_validated_ipv4(["8.8.8.8", "127.0.0.1"], false) is .None
+    assert pick_validated_ipv4(["169.254.169.254", "8.8.8.8"], false) is .None
+    assert pick_validated_ipv4(["10.0.0.1"], false) is .None
+    // Unparseable / IPv6 entries poison a non-private answer.
+    assert pick_validated_ipv4(["8.8.8.8", "::1"], false) is .None
+    assert pick_validated_ipv4(["not-an-ip"], false) is .None
+    assert pick_validated_ipv4([], false) is .None
+    // Explicit allow_private keeps local-dev behaviour.
+    assert pick_validated_ipv4(["127.0.0.1"], true) == parse_ipv4("127.0.0.1")
+    assert pick_validated_ipv4(["::1", "127.0.0.1"], true) == parse_ipv4("127.0.0.1")
+    assert ipv4_to_str(parse_ipv4("8.8.4.4") ?? 0) == "8.8.4.4"
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        // Proxy CONNECT authority is the validated IP literal for
+        // a global target, and refused for private/metadata ones:
+        // the proxy is never handed a name to resolve privately.
+        match proxy_target_authority("8.8.8.8", 443, false) {
+            .Some(a) => assert a == "8.8.8.8:443",
+            .None => assert false,
+        }
+        assert proxy_target_authority("127.0.0.1", 443, false) is .None
+        assert proxy_target_authority("169.254.169.254", 80, false) is .None
+        assert proxy_target_authority("metadata.google.internal", 80, false) is .None
+        assert proxy_target_authority("localhost", 443, false) is .None
+        // allow_private is the explicit opt-in to hostname CONNECT.
+        match proxy_target_authority("localhost", 8443, true) {
+            .Some(a) => assert a == "localhost:8443",
+            .None => assert false,
+        }
+    }
+}

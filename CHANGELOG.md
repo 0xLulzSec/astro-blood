@@ -1,8 +1,36 @@
 # Changelog
 
-Package versions 1.2.0. Tests **60/60** on Blood 0.0.28
+Package versions 1.2.1. Tests **60/60** on Blood 0.0.29
 (clean tree, `BLOOD_NO_VERDICT_CACHE=1 blood test`).
 Test scratch is gitignored and removed from the repo.
+
+## Unreleased — hardening/qc-pass (honest-limit fixes)
+
+- **public/ symlink escape closed**: static serving, `/_image`,
+  prerender copy/variant reads resolve root + candidate and
+  require a regular file under the resolved root; dynamic
+  serving does the same; static/dynamic file scans never follow
+  symlinks into `dist/`.
+- **Proxy-DNS SSRF closed**: DNS answers are all-or-nothing
+  (every address must be global unicast), and proxied HTTPS
+  CONNECTs to the locally validated IP literal instead of
+  handing the hostname to the proxy to resolve.
+- **`/_image` variant cache**: content-keyed, bounded
+  (128 entries, 4 MiB/variant, 32 MiB/worker), width/quality
+  validated before the decoder; changed sources miss.
+- **Truncated BMP rejected**: structural completeness check in
+  Blood and mirrored in the C shim; missing pixel rows are
+  415/.None, never stb zero-fill.
+
+## v1.2.1 — Blood 0.0.29
+
+- Upgraded workspace toolchain pin 0.0.28 → 0.0.29
+  (`blood rewrite --to 0.0.29 --from 0.0.28`), refreshed
+  `package.lock` (`blood pkg update`; tls pins now
+  `refs/tags/v0.0.29`), and bumped all package versions
+  1.2.0 → 1.2.1. CLI scaffold now pins Blood 0.0.29 and
+  fetches `astro` from the v1.2.1 tag. No code changes
+  beyond pins/docs; 60/60 tests pass on Blood 0.0.29.
 
 ## Markdown XSS hardening (in v1.2.0)
 

@@ -97,10 +97,13 @@ test "image service rejects bombs, bad formats and extreme aspect" {
         let wide = make_bmp_header(20000, 10)
         assert image_info(wide).is_none()
         assert image_resize_width(wide, 32, "png", 82).is_none()
-        // Truncated BMP (header, no pixels) is NOT asserted .None:
-        // stb's BMP loader zero-fills missing rows and returns an
-        // image; verified memory-safe under ASan/UBSan in the C
-        // harness, so that leniency is documented, not hidden.
+        // Truncated BMP (header, no pixels): stb would zero-fill
+        // the missing rows and report success; the structural
+        // guard rejects it fail-closed instead (see also the
+        // dedicated truncated-BMP test below).
+        let truncated = make_bmp_header(96, 54)
+        assert image_info(truncated).is_none()
+        assert image_resize_width(truncated, 32, "png", 82).is_none()
         // Extreme aspect: 2x2000 scaled to width 8192 would need a
         // ~8.2M-row output; rejected by the output bound, while a
         // sane tall resize still works.
@@ -114,5 +117,39 @@ test "image service rejects bombs, bad formats and extreme aspect" {
         assert image_resize_width(bmp, 32, "jpeg", 1000000).is_some()
         assert image_resize_width(bmp, 32, "jpg", 82).is_some()
         assert image_resize_width(bmp, 32, "bmp", 82).is_some()
+    }
+}
+
+test "truncated bmp rejected never zero-filled" {
+    provide { Image } {
+        let full = make_bmp(96, 54)
+        assert bmp_input_complete(full)
+        assert image_resize_width(full, 32, "png", 82).is_some()
+        // Header only, half the pixels, and one byte short all fail.
+        assert !bmp_input_complete(make_bmp_header(96, 54))
+        let half: Vec<u8> = full.slice(0, full.len() / 2)
+        assert !bmp_input_complete(half)
+        assert image_info(half).is_none()
+        assert image_resize_width(half, 32, "png", 82).is_none()
+        let one_short: Vec<u8> = full.slice(0, full.len() - 1)
+        assert !bmp_input_complete(one_short)
+        assert image_resize_width(one_short, 32, "bmp", 82).is_none()
+        // Lying geometry: header claims more rows than bytes hold,
+        // a data offset past the buffer, and RLE compression whose
+        // length cannot be verified structurally.
+        let tall_claim = make_bmp(4, 4)
+        tall_claim[22] = 200
+        assert !bmp_input_complete(tall_claim)
+        let bad_offset = make_bmp(4, 4)
+        bad_offset[10] = 255
+        bad_offset[11] = 255
+        assert !bmp_input_complete(bad_offset)
+        let rle = make_bmp(4, 4)
+        rle[30] = 1
+        assert !bmp_input_complete(rle)
+        assert image_resize_width(rle, 2, "png", 82).is_none()
+        // Non-BMP input is not this guard's business.
+        assert bmp_input_complete([137, 80, 78, 71])
+        assert bmp_input_complete([])
     }
 }

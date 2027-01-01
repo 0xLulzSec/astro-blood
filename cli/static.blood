@@ -30,8 +30,16 @@ priv fn scan_files(dir: str, prefix: str, ext_a: str, ext_b: str, mut out: Vec<s
     let listing = try { std.sys.Fs.list(dir)? } catch { _ => return }
     let entries: Vec<(str, bool)> = []
     for item in listing {
-        let is_dir: bool = match item.kind { .File => false, _ => true }
-        entries.push((item.name.clone(), is_dir))
+        // Symlinks are never followed: a symlinked directory under
+        // public/ (or pages/) must not pull files from outside the
+        // site root into dist/, and a symlinked file is skipped
+        // rather than copied through. Only real dirs recurse and
+        // only real files are collected; anything else fails closed.
+        match item.kind {
+            .File => entries.push((item.name.clone(), false)),
+            .Dir => entries.push((item.name.clone(), true)),
+            _ => (),
+        }
     }
     entries.sort()
     for entry in entries {

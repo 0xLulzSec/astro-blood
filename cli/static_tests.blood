@@ -39,3 +39,26 @@ test "L scaffold name validation" {
     assert !scaffold_name_ok("a\"b")
     assert !scaffold_name_ok("")
 }
+
+test "scan_files never follows symlinks out of public" {
+    provide { std.sys.Host, std.os.Libc } {
+        let public_dir: str = ".astro-scan-symlink-public-test"
+        let outside_dir: str = ".astro-scan-symlink-outside-test"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(outside_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${outside_dir}/secret.txt", std.bytes.of_str("SECRET"))?
+        std.sys.Fs.write_atomic("${public_dir}/real.txt", std.bytes.of_str("REAL"))?
+        for link in ["evil.txt", "escape-dir"] {
+            let _ = try { std.sys.Fs.remove("${public_dir}/${link}")? }
+                catch { _ => () }
+        }
+        std.sys.Fs.symlink("../${outside_dir}/secret.txt", "${public_dir}/evil.txt")?
+        std.sys.Fs.symlink("../${outside_dir}", "${public_dir}/escape-dir")?
+        let assets: Vec<str> = []
+        scan_files(public_dir, "", "", "", mut assets)
+        assert assets.contains("real.txt")
+        assert !assets.contains("evil.txt")
+        assert !assets.contains("escape-dir/secret.txt")
+        assert assets.len() == 1
+    }
+}

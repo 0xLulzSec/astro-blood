@@ -446,11 +446,38 @@ priv fn parse_url(url: str) -> Option<ParsedUrl> {
     .Some(ParsedUrl { scheme, host: clean_host, authority: clean_authority, port, path })
 }
 
+// Pick the IP to connect to from a DNS answer, all-or-nothing:
+// unless allow_private, EVERY returned address must parse as a
+// canonical global-unicast IPv4. A mixed answer (one public, one
+// private/metadata/IPv6/unparseable) is refused whole — picking
+// the public entry would let a rebinding resolver smuggle a
+// private address past any other consumer of the same answer and
+// makes the checked set ambiguous. Empty answer: refused.
+priv fn pick_validated_ipv4(addrs: Vec<str>, allow_private: bool) -> Option<u32> {
+    let first: Option<u32> = .None
+    for addr in addrs {
+        match parse_ipv4(addr) {
+            .Some(ip) => {
+                if !allow_private && !is_global_ipv4(ip) { return .None }
+                match first { .None => first = .Some(ip), .Some(_) => () }
+            }
+            .None => {
+                if !allow_private { return .None }
+            }
+        }
+    }
+    first
+}
+
+priv fn ipv4_to_str(ip: u32) -> str {
+    "${ip / 16777216}.${(ip / 65536) % 256}.${(ip / 256) % 256}.${ip % 256}"
+}
+
 // Resolve and return the exact IP to connect to. Unless
 // allow_private (explicit local-dev opt-in, or the user-configured
-// proxy itself), the address must be globally routable; a DNS name
-// resolving only to non-global addresses is refused. Connecting to
-// the checked IP (not re-resolving) closes the rebinding window.
+// proxy itself), every resolved address must be globally routable
+// (pick_validated_ipv4). Connecting to the checked IP (not
+// re-resolving) closes the rebinding window.
 priv fn resolve_ipv4(host: str, allow_private: bool) -> Option<u32> needs { std.sys.Dns } {
     if !allow_private && host_is_blocked_name(host) { return .None }
     match parse_ipv4(host) {
@@ -461,15 +488,26 @@ priv fn resolve_ipv4(host: str, allow_private: bool) -> Option<u32> needs { std.
         .None => (),
     }
     let addrs: Vec<str> = try { std.sys.Dns.resolve(host)? } catch { _ => return .None }
-    for addr in addrs {
-        match parse_ipv4(addr) {
-            .Some(ip) => {
-                if allow_private || is_global_ipv4(ip) { return .Some(ip) }
-            }
-            .None => (),
-        }
+    pick_validated_ipv4(addrs, allow_private)
+}
+
+// CONNECT authority for a proxied target. Unless allow_private,
+// the target is resolved and validated HERE (all addresses global
+// unicast) and the proxy is asked to connect to the validated IP
+// literal — never the hostname, which the proxy would resolve
+// inside its own network (proxy-DNS SSRF / rebinding: a public
+// name answering private at the proxy). TLS SNI, certificate
+// verification and the inner Host header still use the hostname,
+// so virtual hosting is unaffected. allow_private (explicit
+// local-dev opt-in) keeps hostname CONNECT so a proxy can resolve
+// local names deliberately.
+priv fn proxy_target_authority(host: str, port: u64, allow_private: bool)
+    -> Option<str> needs { std.sys.Dns } {
+    if allow_private { return .Some("${host}:${port}") }
+    match resolve_ipv4(host, false) {
+        .Some(ip) => .Some("${ipv4_to_str(ip)}:${port}"),
+        .None => .None,
     }
-    .None
 }
 
 priv fn http_request_text(parsed: ParsedUrl) -> str {
@@ -651,11 +689,19 @@ priv fn no_proxy_match(host: str) -> bool needs { std.sys.Env } {
 // upgrades its plain fd after SSLRequest). None on any failure; the
 // fd is closed then. Extra bytes past the proxy response headers
 // would be lost before TLS starts, so they fail the tunnel instead.
-priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64)
+priv fn proxy_connect(proxy: ProxyConfig, target_host: str, target_port: u64,
+    allow_private: bool)
     -> Option<std.os.Fd> needs { std.os.Libc, std.sys.Net, std.sys.Dns } {
+    // Validate + pin the target BEFORE opening the tunnel: the
+    // CONNECT authority is the checked IP literal (see
+    // proxy_target_authority), so the proxy never resolves the
+    // target name in its own network.
+    let authority: str = match proxy_target_authority(target_host, target_port, allow_private) {
+        .Some(a) => a,
+        .None => return .None,
+    }
     let ip: u32 = match resolve_ipv4(proxy.host, true) { .Some(v) => v, .None => return .None }
     let fd = try { std.os.tcp_connect(ip, proxy.port.to_u16(), .None)? } catch { _ => return .None }
-    let authority: str = "${target_host}:${target_port}"
     let request: str = "CONNECT ${authority} HTTP/1.1\r\nhost: ${authority}\r\nproxy-connection: keep-alive\r\n"
     if !proxy.auth_b64.is_empty() {
         request.push("proxy-authorization: Basic ${proxy.auth_b64}\r\n")
@@ -757,7 +803,7 @@ priv fn https_get_impl(url: str, ca_pem_path: str, allow_private: bool) -> Optio
             .Some(p) => p,
             .None => return .None,
         }
-        match proxy_connect(proxy, parsed.host, parsed.port) {
+        match proxy_connect(proxy, parsed.host, parsed.port, allow_private) {
             .Some(tunneled) => tunneled,
             .None => return .None,
         }

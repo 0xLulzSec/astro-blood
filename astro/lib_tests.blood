@@ -488,9 +488,15 @@ test "incremental prerender skips unchanged outputs" {
         app.page_file("src/pages/index.blood", home)
         app.page_file("src/pages/about.blood", home)
         let dist: str = ".astro-incr-test"
+        // incremental=false first so leftover scratch from a
+        // previous test run cannot make the first run skip.
+        app.incremental = false
         let first = app.prerender_report(dist)?
         assert first.pages == 2
         assert first.written > 0 && first.skipped == 0
+        app.incremental = true
+        let warm = app.prerender_report(dist)?
+        assert warm.pages == 2
         let second = app.prerender_report(dist)?
         assert second.written == 0
         assert second.skipped == first.written
@@ -533,17 +539,17 @@ test "image endpoint 501 without handler, variant via hook layer" {
     provide { std.sys.Host, ImageHook.None } {
         // Self-contained fixture (the old example/public/hero.png
         // path does not exist, so this used to 404).
-        let public_dir: str = ".astro-img-endpoint-public"
+        let public_dir: str = ".astro-img-endpoint-public-test"
         let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
         std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG"))?
         let app = App.new()
         app.static_dir = public_dir.clone()
-        let resp: Response = image_endpoint(app, "/_image?src=/hero.png&w=320")
+        let resp: Response = image_endpoint(mut app, "/_image?src=/hero.png&w=320")
         assert resp.status == 501
         assert resp.body.contains("astro-image")
         // Traversal in fmt/src is a 400, never a file path.
-        assert image_endpoint(app, "/_image?src=/hero.png&w=320&fmt=png/../../evil").status == 400
-        assert image_endpoint(app, "/_image?src=/../secret&w=320").status == 400
+        assert image_endpoint(mut app, "/_image?src=/hero.png&w=320&fmt=png/../../evil").status == 400
+        assert image_endpoint(mut app, "/_image?src=/../secret&w=320").status == 400
     }
 }
 
@@ -915,7 +921,11 @@ test "adapter files optional, manifest outside dist, compress opt-out" {
         // Default: adapter files on, HTML minified, manifest
         // in the sibling .astro-cache, never inside dist.
         let dist: str = ".astro-adapter-test"
+        app.incremental = false
         let first = app.prerender_report(dist)?
+        app.incremental = true
+        let warm = app.prerender_report(dist)?
+        assert warm.pages == 1
         assert first.pages == 1
         let index: str = str.from_utf8(std.sys.Fs.read("${dist}/index.html")?) ?? ""
         assert index == "<!doctype html><html><body><h1>Pretty</h1></body></html>"
@@ -932,7 +942,7 @@ test "adapter files optional, manifest outside dist, compress opt-out" {
         assert manifest_path("dist") == ".astro-cache/dist.manifest"
         let manifest: str = str.from_utf8(std.sys.Fs.read(manifest_path(dist))?) ?? ""
         assert manifest.contains(" index.html")
-        // Incremental still skips everything on the second run.
+        // Incremental still skips everything once warm.
         let second = app.prerender_report(dist)?
         assert second.written == 0 && second.skipped == first.written
         // Adapter files off + compress off: only the page, verbatim.
@@ -940,6 +950,7 @@ test "adapter files optional, manifest outside dist, compress opt-out" {
         app.with_compress_html(false)
         assert !app.emits("rss") && !app.emits("404")
         let bare: str = ".astro-bare-test"
+        app.incremental = false
         let third = app.prerender_report(bare)?
         assert third.written == 1
         let raw: str = str.from_utf8(std.sys.Fs.read("${bare}/index.html")?) ?? ""
@@ -1211,4 +1222,92 @@ test "M7 M8 minify keeps utf8 and script text, bind defaults loopback" {
     assert bind_addr_bits("0.0.0.0") == 0u32
     assert bind_addr_bits("not-an-ip") == 2130706433u32
     assert ServeConfig {}.host == "127.0.0.1"
+}
+
+// Test double for the image hook: echoes its inputs so cache
+// behaviour is observable without the stb FFI package.
+priv layer ImageHook.Echo: ImageHook {
+    fn variant(bytes: Vec<u8>, width: u64, format: str, quality: u64) -> ImageVariant {
+        .Ok(std.bytes.of_str("variant-${width}-${format}-${quality}-${bytes.len()}"))
+    }
+}
+
+test "public symlink escape rejected, inside symlink allowed" {
+    provide { std.sys.Host, ImageHook.Echo } {
+        let public_dir: str = ".astro-symlink-public-test"
+        let outside_dir: str = ".astro-symlink-outside-test"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        let _ = try { std.sys.Fs.make_dir_all(outside_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${outside_dir}/secret.png", std.bytes.of_str("SECRET"))?
+        std.sys.Fs.write_atomic("${public_dir}/real.png", std.bytes.of_str("REAL"))?
+        for link in ["evil.png", "alias.png", "escape-dir"] {
+            let _ = try { std.sys.Fs.remove("${public_dir}/${link}")? }
+                catch { _ => () }
+        }
+        std.sys.Fs.symlink("../${outside_dir}/secret.png", "${public_dir}/evil.png")?
+        std.sys.Fs.symlink("real.png", "${public_dir}/alias.png")?
+        std.sys.Fs.symlink("../${outside_dir}", "${public_dir}/escape-dir")?
+        // Direct containment checks.
+        assert contained_file_path(public_dir, "${public_dir}/real.png").is_some()
+        assert contained_file_path(public_dir, "${public_dir}/alias.png").is_some()
+        assert contained_file_path(public_dir, "${public_dir}/evil.png").is_none()
+        assert contained_file_path(public_dir, "${public_dir}/escape-dir/secret.png").is_none()
+        assert contained_file_path(public_dir, "${public_dir}/missing.png").is_none()
+        assert contained_file_path(public_dir, "${outside_dir}/secret.png").is_none()
+        // Through /_image: escape is a 404, inside alias serves.
+        let app = App.new()
+        app.static_dir = public_dir.clone()
+        assert image_endpoint(mut app, "/_image?src=/evil.png&w=320").status == 404
+        assert image_endpoint(mut app, "/_image?src=/escape-dir/secret.png&w=320").status == 404
+        let ok: Response = image_endpoint(mut app, "/_image?src=/alias.png&w=320")
+        assert ok.status == 200
+        assert app.image_cache.len() == 1
+    }
+}
+
+test "image endpoint cache content-keyed bounded and validated" {
+    provide { std.sys.Host, ImageHook.Echo } {
+        let public_dir: str = ".astro-img-cache-public-test"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG-V1"))?
+        let app = App.new()
+        app.static_dir = public_dir.clone()
+        let first: Response = image_endpoint(mut app, "/_image?src=/hero.png&w=320&fmt=png&q=82")
+        assert first.status == 200
+        assert app.image_cache.len() == 1
+        // Repeat + quality normalisation (q=0 means 82) hit the
+        // same entry; a different width is a different variant.
+        let again: Response = image_endpoint(mut app, "/_image?src=/hero.png&w=320&fmt=png&q=0")
+        assert again.bytes == first.bytes
+        assert app.image_cache.len() == 1
+        assert image_endpoint(mut app, "/_image?src=/hero.png&w=640").status == 200
+        assert app.image_cache.len() == 2
+        // Changed source content misses (no stale variant).
+        std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG-V2-LONGER"))?
+        let changed: Response = image_endpoint(mut app, "/_image?src=/hero.png&w=320&fmt=png&q=82")
+        assert changed.status == 200
+        assert changed.bytes != first.bytes
+        assert app.image_cache.len() == 3
+        // Validation happens before cache/decoder.
+        assert image_endpoint(mut app, "/_image?src=/hero.png&w=8193").status == 400
+        assert image_endpoint(mut app, "/_image?src=/hero.png&w=0").status == 400
+        assert image_endpoint(mut app, "/_image?src=/hero.png&w=320&fmt=gif").status == 400
+        assert app.image_cache.len() == 3
+        // Entry-count cap: pushing past 128 evicts oldest.
+        let cache: Vec<(str, Response)> = []
+        let i: u64 = 0
+        while i < 200 {
+            cache = image_cache_push(cache, "k${i}",
+                Response { status: 200, content_type: "image/png",
+                    bytes: std.bytes.of_str("x") })
+            i += 1
+        }
+        assert cache.len() == 128
+        assert cache[0].0 == "k72"
+        // Oversize single variant is served but never stored.
+        let big_bytes = std.bytes.Bytes.zeroed(4194305)
+        let big = Response { status: 200, content_type: "image/png",
+            bytes: std.bytes.Bytes.into_vec(move big_bytes) }
+        assert image_cache_push([], "big", big).len() == 0
+    }
 }
