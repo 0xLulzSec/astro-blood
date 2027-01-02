@@ -1,6 +1,6 @@
 Package {
     name: "astro_db"
-    version: "1.2.1"
+    version: "1.2.2"
     ffi: Ffi {
         symbols: ["sqlite3_*", "memcpy"]
         common: Link {
