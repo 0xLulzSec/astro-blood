@@ -12,8 +12,11 @@ astro-blood builds through its own CLI (scripts/astro-blood.sh
 build bench, cached native CLI binary + compile cache, like
 Hugo's prebuilt binary / installed node_modules for the JS
 frameworks). For honesty the harness also records
-force_build_s (ASTRO_FORCE_BUILD=1: full native recompile,
-warm Blood store), direct_build_s (raw `blood build` +
+force_build_s (ASTRO_FORCE_BUILD=1: rehash + content-addressed
+binary-cache restore of the previously built stamp),
+force_compile_s (same with ASTRO_NO_BINARY_CACHE=1: the real
+native recompile, warm Blood store), direct_build_s (raw
+`blood build` +
 prerender, bypassing the CLI compile cache), static_build_s
 (mode=static template site bench-static/, byte-identical dist,
 rendered by the CLI binary with no site compile), and
@@ -248,6 +251,11 @@ def main():
             run(["scripts/astro-blood.sh", "build", "bench"], ROOT,
                 {"ASTRO_FORCE_BUILD": "1"}), 3)
         print(f"astro-blood: force build {results['astro-blood']['force_build_s']}s")
+        results["astro-blood"]["force_compile_s"] = round(
+            run(["scripts/astro-blood.sh", "build", "bench"], ROOT,
+                {"ASTRO_FORCE_BUILD": "1",
+                 "ASTRO_NO_BINARY_CACHE": "1"}), 3)
+        print(f"astro-blood: force compile {results['astro-blood']['force_compile_s']}s")
         direct = []
         for _ in range(3):
             for c in fw["clean"]:

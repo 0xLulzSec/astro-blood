@@ -1916,6 +1916,17 @@ pub struct Response {
     // compression does not pay (small or incompressible payload).
     pub gz_bytes: Vec<u8> = [],
     pub headers: Vec<(str, str)> = [],
+    // Precomputed wire bytes (status line + headers + body) for
+    // the keep-alive and close variants, built once when the
+    // response enters a cache. A cache hit then answers with one
+    // clone + one write instead of rebuilding the head and
+    // cloning body/headers per request. Empty for responses that
+    // are not cached; write_response falls back to building the
+    // head from status/content_type/headers/body then. Any code
+    // that mutates a cached response (304, gzip variant) must
+    // clear these, or the stale wire bytes would be sent.
+    pub wire: Vec<u8> = [],
+    pub wire_close: Vec<u8> = [],
 }
 
 pub fn Response.header(resp: Response, name: str) -> Option<str> {
@@ -2306,6 +2317,12 @@ pub fn App.migrate_db(app: App) -> bool needs { DbHook } {
 }
 
 priv fn match_pattern(pattern: str, path: str) -> Option<Vec<(str, str)>> {
+    // Literal patterns (the common case: guards, prerender pages)
+    // match by equality — no segment splits per request.
+    if !pattern.contains("{") {
+        if pattern == path { return .Some([]) }
+        return .None
+    }
     let p_parts: Vec<str> = pattern.split("/")
     let a_parts: Vec<str> = path.split("/")
     let params: Vec<(str, str)> = []
@@ -2460,6 +2477,31 @@ priv fn cookie_value(headers: Vec<(str, str)>, name: str) -> str {
         }
     }
     ""
+}
+
+// Allocation-free session-cookie presence check for the page
+// cache fast path: cookie_value split/trim/clones per request.
+// True only when an astro_session cookie with a non-empty value
+// is present (same outcome as cookie_value(...) != "").
+priv fn has_session_cookie(headers: Vec<(str, str)>) -> bool {
+    for pair in headers {
+        if pair.0 != "cookie" { continue }
+        let value: str = pair.1.clone()
+        let needle: str = "astro_session="
+        let at: u64 = try { value.find(needle)? } catch { _ => continue }
+        // Must start a cookie pair, not be a suffix of another
+        // name (xastro_session=...): preceded by start, ';' or
+        // space only.
+        if at > 0 {
+            let before: u8 = value.byte(at - 1)
+            if before != 59 && before != 32 { continue }
+        }
+        let vstart: u64 = at + needle.len()
+        if vstart < value.len() && value.byte(vstart) != 59 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn session_snapshot(app: App, headers: Vec<(str, str)>, now: u64) -> (str, Vec<(str, str)>) {
@@ -3415,23 +3457,29 @@ priv fn wait_readable(conn: std.os.Fd, timeout_ms: i32) -> bool needs { std.os.L
 }
 
 // Serve requests on one connection in a loop (no recursion, so
-// the keep-alive cap can be generous): after each response the
-// connection goes back to the queue when other connections are
-// waiting, so no worker is monopolised; when the queue is empty
-// the same worker keeps serving it with zero hand-off cost.
+// the keep-alive cap can be generous). Fairness is batched: a
+// worker serves up to 4 requests per checkout before handing
+// the connection back when others are waiting — handing off
+// after every request paid a channel send/recv + wakeup and
+// migrated the connection (and its page-cache locality) between
+// workers per request, which cost more than the request itself
+// at >50k rps. 4 requests is well under a millisecond of work,
+// so queued connections still get a worker promptly; when the
+// queue is empty the same worker keeps serving with zero
+// hand-off cost, as before. Batch size measured on the bench
+// site (32 keep-alive, 8 workers): 4 and 16 give the same
+// throughput within noise, but 16 pushes p99 to ~5 ms (queued
+// connections wait out the batch) vs ~1.7 ms at 4.
 priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<ConnState>, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, move state: ConnState) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, std.sys.Random, DbHook, ImageHook } {
     let conn = move state.fd
     let buffer: str = move state.buffer
     let served: u64 = state.served
+    let batch: u64 = 0
+    // One recv scratch buffer per checkout, reused per request
+    // instead of zeroing 16 KiB per request.
+    let chunk = std.bytes.Bytes.zeroed(16384)
     while served < 100000 {
-        // Never block in recv on an idle keep-alive connection:
-        // poll briefly, and if nothing arrives hand the connection
-        // back to the queue so this worker can serve a waiting
-        // connection. Poll returns immediately when data is ready,
-        // so loaded connections pay one syscall, not the timeout.
-        // A fresh connection (served == 0) skips the poll and
-        // blocks in recv as usual — its first request is coming.
-        if served > 0 && split_request(buffer) is .None && !wait_readable(conn, 10) {
+        if batch >= 4 && queue.len() > 0 {
             let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
             match move requeue(queue, move back) {
                 .Some(again) => handle_conn(mut app, config, queue, shared, move again),
@@ -3439,7 +3487,28 @@ priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<C
             }
             return
         }
-        let extracted = try { next_request(conn, mut buffer)? } catch { _ => .None }
+        // Never block in recv on an idle keep-alive connection
+        // while others wait: poll briefly, and if nothing arrives
+        // hand the connection back to the queue so this worker
+        // can serve a waiting connection. Poll returns immediately
+        // when data is ready, so loaded connections pay one
+        // syscall, not the timeout. Skipped when the queue is
+        // empty (nobody to be fair to — block in recv), on a fresh
+        // connection (its first request is coming), and when a
+        // complete pipelined request is already buffered (the
+        // common sequential case has an empty buffer, so the
+        // split check only runs on pipelined leftovers).
+        if served > 0 && queue.len() > 0
+            && (buffer.is_empty() || split_request(buffer) is .None)
+            && !wait_readable(conn, 10) {
+            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
+            match move requeue(queue, move back) {
+                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
+                .None => (),
+            }
+            return
+        }
+        let extracted = try { next_request(conn, mut buffer, mut chunk)? } catch { _ => .None }
         if extracted is .None {
             std.os.close_quiet(move conn)
             return
@@ -3449,22 +3518,20 @@ priv fn handle_conn(mut app: App, config: ServeConfig, queue: std.sync.Channel<C
             return
         }
         let close_after: bool = wants_close(req)
-        let resp: Response = dispatch(mut app, shared, req.method.clone(), req.path.clone(), req.headers.clone(), req.body.clone())
+        let keep_alive: bool = !close_after && served + 1 < 100000
+        // Clone for the access log only when it is on; the
+        // request fields themselves move into dispatch.
+        let log_method: str = if config.access_log { req.method.clone() } else { "" }
+        let log_path: str = if config.access_log { req.path.clone() } else { "" }
+        let resp: Response = dispatch(mut app, shared, req.method, req.path, req.headers, req.body, keep_alive)
         if config.access_log {
-            std.sys.Stdio.eprintln("${resp.status} ${req.method} ${req.path}")
+            std.sys.Stdio.eprintln("${resp.status} ${log_method} ${log_path}")
         }
-        let ok: bool = write_response(conn, resp, !close_after && served + 1 < 100000)
+        let ok: bool = write_response(conn, resp, keep_alive)
         served += 1
+        batch += 1
         if !ok || close_after || served >= 100000 {
             std.os.close_quiet(move conn)
-            return
-        }
-        if queue.len() > 0 {
-            let back = ConnState { fd: move conn, buffer: buffer.clone(), served }
-            match move requeue(queue, move back) {
-                .Some(again) => handle_conn(mut app, config, queue, shared, move again),
-                .None => (),
-            }
             return
         }
     }
@@ -3481,49 +3548,101 @@ pub struct ParsedRequest {
 
 // Extract one complete request from a keep-alive buffer, returning
 // the leftover bytes (pipelining) alongside it. .None when the
-// buffer does not yet hold a whole request.
+// buffer does not yet hold a whole request. Offset scanning with
+// slices only for the fields kept: the previous split()-based
+// parse allocated the head, the rest, every line, every request
+// line part, and a trim+clone per header name/value (~20
+// allocations for a 3-header GET) on every request.
 pub fn split_request(raw: str) -> Option<(ParsedRequest, str)> {
     let head_end: u64 = try { raw.find("\r\n\r\n")? } catch { _ => return .None }
-    let head: str = raw[0..head_end].clone()
-    let rest: str = raw[head_end + 4..raw.len()].clone()
-    let lines: Vec<str> = head.split("\r\n")
-    if lines.len() == 0 { return .None }
-    let parts: Vec<str> = lines[0].split(" ")
-    if parts.len() < 2 { return .None }
+    // Request line: METHOD SP PATH [SP HTTP/x.y] CRLF
+    let line_end: u64 = scan_crlf(raw, 0, head_end)
+    let sp1: u64 = scan_byte(raw, 32, 0, line_end)
+    if sp1 >= line_end { return .None }
+    let sp2: u64 = scan_byte(raw, 32, sp1 + 1, line_end)
+    let path_end: u64 = if sp2 < line_end { sp2 } else { line_end }
+    let version: str = if sp2 < line_end && line_end - sp2 > 5
+        && raw[sp2 + 1..sp2 + 6] == "HTTP/" {
+        raw[sp2 + 6..line_end].clone()
+    } else { "1.1" }
     let headers: Vec<(str, str)> = []
     let content_length: u64 = 0
-    let i: u64 = 1
-    while i < lines.len() {
-        let colon: u64 = try { lines[i].find(":")? } catch { _ => lines[i].len() }
-        if colon < lines[i].len() {
-            let name: str = lines[i][0..colon].trim().clone()
-            let value: str = lines[i][colon + 1..lines[i].len()].trim().clone()
+    let pos: u64 = if line_end < head_end { line_end + 2 } else { head_end }
+    while pos < head_end {
+        let end: u64 = scan_crlf(raw, pos, head_end)
+        let colon: u64 = scan_byte(raw, 58, pos, end)
+        if colon < end {
+            // Trim spaces/tabs by offset, slice once.
+            let name_start: u64 = trim_start(raw, pos, colon)
+            let name_end: u64 = trim_end(raw, name_start, colon)
+            let value_start: u64 = trim_start(raw, colon + 1, end)
+            let value_end: u64 = trim_end(raw, value_start, end)
             // Lowercase only when the name actually has capitals
-            // (most clients already send lowercase): one scan, no
-            // per-byte rebuild on the common path.
-            let lower: str = name.clone()
-            let j: u64 = 0
-            while j < name.len() {
-                let b: u8 = name.byte(j)
-                if b >= 65 && b <= 90 { lower = name.lower(); break }
+            // (most clients already send lowercase).
+            let has_caps: bool = false
+            let j: u64 = name_start
+            while j < name_end {
+                let b: u8 = raw.byte(j)
+                if b >= 65 && b <= 90 { has_caps = true; break }
                 j += 1
             }
-            if lower == "content-length" {
+            let name: str = if has_caps {
+                raw[name_start..name_end].lower()
+            } else {
+                raw[name_start..name_end].clone()
+            }
+            let value: str = raw[value_start..value_end].clone()
+            if name == "content-length" {
                 content_length = std.num.parse_u64(value) ?? 0
             }
-            headers.push((lower, value))
+            headers.push((name, value))
         }
+        pos = if end < head_end { end + 2 } else { head_end }
+    }
+    let body_start: u64 = head_end + 4
+    if raw.len() - body_start < content_length { return .None }
+    let body_end: u64 = body_start + content_length
+    let req = ParsedRequest {
+        method: raw[0..sp1].clone(), path: raw[sp1 + 1..path_end].clone(),
+        version, headers,
+        body: if content_length > 0 { raw[body_start..body_end].clone() } else { "" },
+    }
+    let leftover: str = if body_end < raw.len() {
+        raw[body_end..raw.len()].clone()
+    } else { "" }
+    .Some((req, leftover))
+}
+
+// Index of the next CRLF in raw[from..limit], or limit.
+priv fn scan_crlf(raw: str, from: u64, limit: u64) -> u64 {
+    let i: u64 = from
+    while i + 1 < limit {
+        if raw.byte(i) == 13 && raw.byte(i + 1) == 10 { return i }
         i += 1
     }
-    if rest.len() < content_length { return .None }
-    let version: str = if parts.len() > 2 && parts[2].starts_with("HTTP/") {
-        parts[2][5..parts[2].len()].clone()
-    } else { "1.1" }
-    let req = ParsedRequest {
-        method: parts[0].clone(), path: parts[1].clone(), version,
-        headers, body: rest[0..content_length].clone(),
+    limit
+}
+
+// Index of byte b in raw[from..limit], or limit.
+priv fn scan_byte(raw: str, b: u8, from: u64, limit: u64) -> u64 {
+    let i: u64 = from
+    while i < limit {
+        if raw.byte(i) == b { return i }
+        i += 1
     }
-    .Some((req, rest[content_length..rest.len()].clone()))
+    limit
+}
+
+priv fn trim_start(raw: str, from: u64, limit: u64) -> u64 {
+    let i: u64 = from
+    while i < limit && (raw.byte(i) == 32 || raw.byte(i) == 9) { i += 1 }
+    i
+}
+
+priv fn trim_end(raw: str, from: u64, limit: u64) -> u64 {
+    let i: u64 = limit
+    while i > from && (raw.byte(i - 1) == 32 || raw.byte(i - 1) == 9) { i -= 1 }
+    i
 }
 
 // HTTP/1.1 keeps alive unless asked to close; HTTP/1.0 closes
@@ -3542,17 +3661,22 @@ pub fn wants_close(req: ParsedRequest) -> bool {
 // std.os.recv, not std.sys.Net.recv: the Net service machinery
 // costs hundreds of compiler units on a cold build and this loop
 // only needs one syscall. Same for the CLI preview server.
-priv fn next_request(conn: std.os.Fd, mut buffer: str) -> Option<ParsedRequest> needs { std.os.Libc } fails { std.os.Errno } {
+priv fn next_request(conn: std.os.Fd, mut buffer: str, mut chunk: std.bytes.Bytes) -> Option<ParsedRequest> needs { std.os.Libc } fails { std.os.Errno } {
     while buffer.len() < 1048576 {
-        let split = split_request(buffer)
-        if split is .Some(parts) {
-            buffer = parts.1.clone()
-            return .Some(parts.0.clone())
+        if !buffer.is_empty() {
+            let split = split_request(buffer)
+            if split is .Some(parts) {
+                buffer = parts.1.clone()
+                return .Some(parts.0.clone())
+            }
         }
-        let chunk = std.bytes.Bytes.zeroed(16384)
         let n: u64 = std.os.recv(conn, mut chunk.slice_mut(0, 16384))?
         if n == 0 { return .None }
-        buffer.push(chunk.to_str_range(0, n) ?? "")
+        if buffer.is_empty() {
+            buffer = chunk.to_str_range(0, n) ?? ""
+        } else {
+            buffer.push(chunk.to_str_range(0, n) ?? "")
+        }
     }
     .None
 }
@@ -3578,23 +3702,47 @@ priv fn status_text(status: u64) -> str {
     "OK"
 }
 
-priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> bool needs { std.os.Libc } {
+// Serialize a response to wire bytes (head + body in one
+// buffer: two small writes trip Nagle + delayed ACK and stall
+// the body ~40 ms on some requests). Cached responses store
+// both connection variants at cache-entry time (with_wire), so
+// a hit skips this entirely.
+priv fn build_wire(resp: Response, keep_alive: bool) -> Vec<u8> {
     let payload_len: u64 = if resp.bytes.len() > 0 { resp.bytes.len() } else { resp.body.len() }
     let head: str = "HTTP/1.1 ${resp.status} ${status_text(resp.status)}\r\ncontent-type: ${resp.content_type}\r\ncontent-length: ${payload_len}\r\n"
     for pair in resp.headers {
         head.push("${pair.0}: ${pair.1}\r\n")
     }
     head.push(if keep_alive { "connection: keep-alive\r\n\r\n" } else { "connection: close\r\n\r\n" })
-    // Head and body in ONE write: two small writes trip Nagle +
-    // delayed ACK and stall the body ~40 ms on some requests.
     if resp.bytes.len() > 0 {
         let out: Vec<u8> = std.bytes.of_str(head)
         out.push_bytes(resp.bytes)
-        let _ = try { std.os.write_all(conn, out)? } catch { _ => return false }
-    } else {
-        head.push(resp.body)
-        let _ = try { std.os.write_all(conn, std.bytes.of_str(head))? } catch { _ => return false }
+        return move out
     }
+    head.push(resp.body)
+    std.bytes.of_str(head)
+}
+
+// Attach precomputed wire bytes (both connection variants) to a
+// response entering a cache. Call only once status/headers/body
+// are final.
+priv fn with_wire(move resp: Response) -> Response {
+    resp.wire = build_wire(resp.clone(), true)
+    resp.wire_close = build_wire(resp.clone(), false)
+    move resp
+}
+
+priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> bool needs { std.os.Libc } {
+    if keep_alive && resp.wire.len() > 0 {
+        let _ = try { std.os.write_all(conn, resp.wire)? } catch { _ => return false }
+        return true
+    }
+    if !keep_alive && resp.wire_close.len() > 0 {
+        let _ = try { std.os.write_all(conn, resp.wire_close)? } catch { _ => return false }
+        return true
+    }
+    let wire: Vec<u8> = build_wire(resp.clone(), keep_alive)
+    let _ = try { std.os.write_all(conn, wire)? } catch { _ => return false }
     true
 }
 
@@ -3603,7 +3751,7 @@ priv fn write_response(conn: std.os.Fd, resp: Response, keep_alive: bool) -> boo
 // is not behind a guard. Everything else renders fresh.
 priv fn cacheable_path(app: App, method: str, path: str, headers: Vec<(str, str)>) -> bool {
     if method != "GET" || app.dev || path.contains("?") { return false }
-    if !cookie_value(headers, "astro_session").is_empty() { return false }
+    if has_session_cookie(headers) { return false }
     let split = split_locale(app, path)
     for guard in app.guards {
         if match_pattern(guard.pattern, split.1).is_some() { return false }
@@ -3639,9 +3787,13 @@ priv fn accepts_gzip(headers: Vec<(str, str)>) -> bool {
 
 // Answer a cached response: 304 on a matching If-None-Match, the
 // precompressed variant when the client accepts gzip, else the
-// stored response as-is. The stored entry is never mutated.
-priv fn serve_cached(move hit: Response, headers: Vec<(str, str)>) -> Response {
-    if header_value(headers, "if-none-match") == (hit.header("etag") ?? "") {
+// precomputed wire bytes for this connection variant (one clone,
+// no head rebuild, no body/header clones). The stored entry is
+// never mutated; the 304/gzip paths clear the wire bytes so the
+// mutated response is serialized fresh.
+priv fn serve_cached(move hit: Response, headers: Vec<(str, str)>, keep_alive: bool) -> Response {
+    let inm: str = header_value(headers, "if-none-match")
+    if !inm.is_empty() && inm == (hit.header("etag") ?? "") {
         return Response { status: 304, content_type: hit.content_type.clone(),
             body: "", headers: hit.headers.clone() }
     }
@@ -3650,66 +3802,96 @@ priv fn serve_cached(move hit: Response, headers: Vec<(str, str)>) -> Response {
         resp.bytes = resp.gz_bytes.clone()
         resp.body = ""
         resp.gz_bytes = []
+        resp.wire = []
+        resp.wire_close = []
         resp.headers.push(("content-encoding", "gzip"))
         resp.headers.push(("vary", "accept-encoding"))
         return resp
     }
-    hit
+    if keep_alive && hit.wire.len() > 0 {
+        return Response { status: hit.status,
+            content_type: hit.content_type.clone(), wire: hit.wire.clone() }
+    }
+    if !keep_alive && hit.wire_close.len() > 0 {
+        return Response { status: hit.status,
+            content_type: hit.content_type.clone(),
+            wire_close: hit.wire_close.clone() }
+    }
+    hit.wire = []
+    hit.wire_close = []
+    move hit
 }
 
 // A cache-ready text response (loaders, static text): ETag +
-// must-revalidate + precompressed variant, built once.
+// must-revalidate + precompressed variant + wire bytes, built once.
 priv fn cached_text(content_type: str, body: str) -> Response {
-    Response { status: 200, content_type: content_type.clone(), body: body.clone(),
+    with_wire(Response { status: 200, content_type: content_type.clone(), body: body.clone(),
         gz_bytes: gzip_variant(std.bytes.of_str(body)),
         headers: [("etag", etag_for(body)),
-            ("cache-control", "public, max-age=0, must-revalidate")] }
+            ("cache-control", "public, max-age=0, must-revalidate")] })
 }
 
-priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
+priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedState>>, method: str, path: str, headers: Vec<(str, str)>, body: str, keep_alive: bool) -> Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, DbHook, ImageHook } {
     let clean: str = path.clone()
     let q: u64 = try { clean.find("?")? } catch { _ => clean.len() }
     if q < clean.len() { clean = clean[0..q].clone() }
-    if clean == "/_astro/islands.js" {
-        return serve_cached(cached_text("text/javascript; charset=utf-8", islands_loader_js()), headers)
+    // Cache-hit fast path: an entry only enters static_cache /
+    // page_cache after passing the full eligibility checks below
+    // (route opted in, no guard, 200 HTML, no set-cookie), and
+    // routes/guards do not change while serving — so a hit needs
+    // no route/guard matching, no clock read, and no shared-state
+    // lock. Per-request conditions still checked: GET, no query
+    // string, not dev, and (page cache only) no session cookie.
+    if method == "GET" && q == clean.len() && !app.dev {
+        for pair in app.static_cache {
+            if pair.0 == clean { return serve_cached(pair.1.clone(), headers, keep_alive) }
+        }
+        if !has_session_cookie(headers) {
+            for pair in app.page_cache {
+                if pair.0 == clean { return serve_cached(pair.1.clone(), headers, keep_alive) }
+            }
+        }
     }
-    if clean == "/_astro/actions.js" {
-        return serve_cached(cached_text("text/javascript; charset=utf-8", actions_js()), headers)
-    }
-    if clean == "/_astro/prefetch.js" {
-        return serve_cached(cached_text("text/javascript; charset=utf-8", prefetch_js()), headers)
-    }
-    if clean == "/_astro/server-islands.js" {
-        return serve_cached(cached_text("text/javascript; charset=utf-8", server_islands_js()), headers)
+    if clean.starts_with("/_astro/") && clean.ends_with(".js") {
+        // Built-in loaders, memoized in static_cache after the
+        // first build (previously rebuilt + re-gzipped per hit).
+        for pair in app.static_cache {
+            if pair.0 == clean { return serve_cached(pair.1.clone(), headers, keep_alive) }
+        }
+        let loader: str = if clean == "/_astro/islands.js" { islands_loader_js() }
+            else if clean == "/_astro/actions.js" { actions_js() }
+            else if clean == "/_astro/prefetch.js" { prefetch_js() }
+            else if clean == "/_astro/server-islands.js" { server_islands_js() }
+            else { "" }
+        if !loader.is_empty() {
+            let stored: Response = cached_text("text/javascript; charset=utf-8", loader)
+            app.static_cache.push((clean.clone(), stored.clone()))
+            return serve_cached(stored, headers, keep_alive)
+        }
     }
     if method == "GET" && clean == "/_image" {
         return image_endpoint(app, path)
     }
     if method == "GET" && clean.contains(".") && !clean.contains("..") {
-        for pair in app.static_cache {
-            if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
-        }
         let file: str = "${app.static_dir}${clean}"
         let bytes = try { std.sys.Fs.read(file)? } catch { _ => [] }
         if bytes.len() > 0 {
             let content_type: str = content_type_for(clean)
             let compressible: bool = content_type.starts_with("text/")
                 || content_type == "image/svg+xml"
-            let stored = Response { status: 200, content_type,
+            let stored: Response = with_wire(Response { status: 200, content_type,
                 gz_bytes: if compressible { gzip_variant(bytes.clone()) } else { [] },
                 headers: [("etag", etag_for_bytes(bytes.clone())),
                     ("cache-control", "public, max-age=0, must-revalidate")],
-                bytes }
+                bytes })
             app.static_cache.push((clean.clone(), stored.clone()))
-            return serve_cached(stored, headers)
+            return serve_cached(stored, headers, keep_alive)
         }
     }
     let started: i64 = std.sys.Clock.wall().ns
-    // Fast path: cacheable static pages answer from memory.
+    // Cacheable static pages: render once per worker, then the
+    // fast path above answers from memory.
     if cacheable_path(app, method, path, headers) {
-        for pair in app.page_cache {
-            if pair.0 == clean { return serve_cached(pair.1.clone(), headers) }
-        }
         let fresh: Response = handle_shared(mut app, shared, method, path, headers, body, unix_now())
         if fresh.status == 200 && fresh.content_type.contains("text/html")
             && fresh.header("set-cookie").is_none() {
@@ -3726,8 +3908,10 @@ priv fn dispatch(mut app: App, shared: std.sync.Shared<std.sync.Mutex<SharedStat
             stored.headers.push(("etag", etag_for(stored.body)))
             stored.headers.push(("cache-control", "public, max-age=0, must-revalidate"))
             stored.gz_bytes = gzip_variant(std.bytes.of_str(stored.body))
+            stored.bytes = []
+            let stored: Response = with_wire(stored)
             app.page_cache.push((clean.clone(), stored.clone()))
-            return serve_cached(stored, headers)
+            return serve_cached(stored, headers, keep_alive)
         }
         return fresh
     }

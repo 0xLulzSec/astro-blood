@@ -531,8 +531,13 @@ test "hybrid rendering per-page prerender and ssr modes" {
 
 test "image endpoint 501 without handler, variant via hook layer" {
     provide { std.sys.Host, ImageHook.None } {
+        // Self-contained fixture: example/public/hero.png is generated
+        // (gitignored), so a clean clone must not depend on it.
+        let public_dir: str = ".astro-img-test-endpoint"
+        let _ = try { std.sys.Fs.make_dir_all(public_dir)? } catch { _ => () }
+        std.sys.Fs.write_atomic("${public_dir}/hero.png", std.bytes.of_str("PNG-ORIGINAL-BYTES"))?
         let app = App.new()
-        app.static_dir = "example/public"
+        app.static_dir = public_dir.clone()
         let resp: Response = image_endpoint(app, "/_image?src=/hero.png&w=320")
         assert resp.status == 501
         assert resp.body.contains("astro-image")
@@ -762,6 +767,16 @@ test "keep-alive request splitting and close rules" {
     assert wants_close(old_req.0)
     let old_ka = split_request("GET / HTTP/1.0\r\nconnection: keep-alive\r\n\r\n") ?? (ParsedRequest {}, "")
     assert !wants_close(old_ka.0)
+    // Header names lowercase, values trimmed, by offset scan.
+    let messy = split_request("GET /x HTTP/1.1\r\nHOST:  Example.COM \r\nX-Test:\t v \r\n\r\n") ?? (ParsedRequest {}, "")
+    assert messy.0.headers[0].0 == "host" && messy.0.headers[0].1 == "Example.COM"
+    assert messy.0.headers[1].0 == "x-test" && messy.0.headers[1].1 == "v"
+    assert messy.0.version == "1.1"
+    assert has_session_cookie([("cookie", "a=1; astro_session=tok")])
+    assert !has_session_cookie([("cookie", "astro_session=")])
+    assert !has_session_cookie([("cookie", "astro_session=; a=1")])
+    assert !has_session_cookie([("cookie", "xastro_session=tok")])
+    assert !has_session_cookie([])
 }
 
 test "shared state merges concurrent worker outcomes" {
@@ -860,14 +875,22 @@ test "gzip variant, etag 304 and content negotiation" {
     let cached: Response = cached_text("text/html; charset=utf-8", big)
     let etag: str = cached.header("etag") ?? ""
     assert !etag.is_empty()
-    let plain: Response = serve_cached(cached.clone(), [])
-    assert plain.status == 200 && plain.body == big
+    let plain: Response = serve_cached(cached.clone(), [], true)
+    assert plain.status == 200 && plain.wire.len() > big.len()
+    let wire_text: str = std.bytes.Bytes.from_vec(plain.wire.clone()).into_str() ?? ""
+    assert wire_text.starts_with("HTTP/1.1 200 OK\r\n")
+    assert wire_text.contains("connection: keep-alive\r\n\r\n")
+    assert wire_text.ends_with(big)
+    let closing: Response = serve_cached(cached.clone(), [], false)
+    let close_text: str = std.bytes.Bytes.from_vec(closing.wire_close.clone()).into_str() ?? ""
+    assert close_text.contains("connection: close\r\n\r\n")
+    assert close_text.ends_with(big)
     let zipped: Response = serve_cached(cached.clone(),
-        [("accept-encoding", "gzip")])
+        [("accept-encoding", "gzip")], true)
     assert zipped.status == 200 && zipped.bytes.len() == gz.len()
     assert (zipped.header("content-encoding") ?? "") == "gzip"
     let not_modified: Response = serve_cached(cached.clone(),
-        [("if-none-match", etag.clone())])
+        [("if-none-match", etag.clone())], true)
     assert not_modified.status == 304 && not_modified.body.is_empty()
 }
 

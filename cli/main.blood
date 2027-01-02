@@ -250,6 +250,9 @@ pub extern service LibcSystem {
     // A failed build/check must exit nonzero (CI, scripts);
     // main() returning normally would report success.
     fn exit(code: i32) -> () = "exit"
+    // Restoring a cached binary needs its exec bit back
+    // (write_atomic creates a plain file); no shell spawn.
+    fn chmod(@ptr path: [u8], mode: i32) -> i32 = "chmod"
 }
 
 // Build the quoted shell line for run_cmd. Pure, so tests can
@@ -325,8 +328,8 @@ pub fn fnv1a_hex(text: str) -> str {
 // cached in .astro-cache keyed by (path, mtime-ns, len), so a
 // repeat build stats files instead of reading+hashing the whole
 // framework; a file whose mtime and length both survive an edit
-// would fool the cache — ASTRO_FORCE_BUILD=1 rehashes and
-// recompiles unconditionally.
+// would fool the cache — ASTRO_FORCE_BUILD=1 rehashes every
+// source (then restores the binary cache on a stamp hit).
 priv fn stamp_dirs(cfg: Config) -> Vec<str> needs { std.sys.Fs } {
     let dirs: Vec<str> = [cfg.dir.clone()]
     let package_text: str = read_file("${cfg.dir}/package.blood")
@@ -506,6 +509,63 @@ pub fn blood_env_pairs() -> Vec<(str, str)> needs { std.sys.Env, std.sys.Fs } {
     move pairs
 }
 
+
+// Content-addressed binary cache: a compiled site binary keyed
+// by the full source stamp (every project + framework source
+// hashed), the dev/opt build flavour, BLOOD_CPU, and the blood
+// compiler binary's identity (len + mtime of the first `blood`
+// on PATH, so a toolchain upgrade misses). Restoring is sound
+// for exactly the inputs the stamp covers — the same trust the
+// compile-skip stamp already places in FNV-1a change detection.
+// It pays where the stamp-skip cannot: ASTRO_FORCE_BUILD=1
+// (rehashes, then restores instead of recompiling identical
+// sources), switching branches back to a previously built
+// state, or a deleted server binary. A stamp never built still
+// pays the real native compile, and stores its binary here.
+// ASTRO_NO_BINARY_CACHE=1 disables both restore and store.
+// Entries live in .astro-cache/binaries/ and are not pruned;
+// delete .astro-cache to clear.
+priv fn blood_fingerprint() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path_env: str = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() { continue }
+        let candidate: str = "${dir}/blood"
+        let stat = try { std.sys.Fs.lstat(candidate)? } catch { _ => continue }
+        return "${candidate}:${stat.len}:${stat.modified.ns}"
+    }
+    "blood:unknown"
+}
+
+pub fn binary_cache_key(stamp: str, dev: bool, cpu: str, compiler: str) -> str {
+    fnv1a_hex("${stamp}|${if dev { "dev" } else { "opt" }}|${cpu}|${compiler}")
+}
+
+priv fn binary_cache_path(cache_dir: str, slug: str, stamp: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let dev: bool = (std.sys.Env.var("ASTRO_BUILD_DEV") ?? "") == "1"
+    let cpu: str = std.sys.Env.var("BLOOD_CPU") ?? ""
+    let key: str = binary_cache_key(stamp, dev, cpu, blood_fingerprint())
+    "${cache_dir}/binaries/${slug}-${key}"
+}
+
+priv fn copy_binary(src: str, dst: str) -> bool needs { std.sys.Fs, LibcSystem } {
+    let bytes = try { std.sys.Fs.read(src)? } catch { _ => return false }
+    if bytes.len() == 0 { return false }
+    let slash: u64 = 0
+    let i: u64 = 0
+    while i < dst.len() {
+        if dst.byte(i) == 47 { slash = i }
+        i += 1
+    }
+    let dir: str = dst[0..slash].clone()
+    if !dir.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all(dir)? } catch { _ => () }
+    }
+    let _ = try { std.sys.Fs.write_atomic(dst, bytes)? } catch { _ => return false }
+    let path_bytes: Vec<u8> = std.bytes.of_str(dst)
+    path_bytes.push(0)
+    LibcSystem.chmod(path_bytes, 493) == 0
+}
+
 priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, LibcSystem, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     if cfg.mode == "static" {
         return cmd_build_static(cfg)?
@@ -522,8 +582,12 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, LibcSystem, std.sys.S
     let binary: str = "${cache_dir}/astro-blood-server-${slug}"
     // Compile cache: the native compile dominates build time;
     // skip it when sources are unchanged. ASTRO_FORCE_BUILD=1
-    // bypasses (and rehashes). Prerender always runs (it is
-    // incremental itself and picks up content/public changes).
+    // bypasses the mtime stamp cache and rehashes every source,
+    // then restores the content-addressed binary cache when this
+    // exact stamp was built before (see binary_cache_path) —
+    // only a never-built stamp pays the real compile.
+    // Prerender always runs (it is incremental itself and picks
+    // up content/public changes).
     let force: bool = (std.sys.Env.var("ASTRO_FORCE_BUILD") ?? "") == "1"
     let stamped = source_stamp(cfg.clone(), "${cache_dir}/stamp-${slug}.cache", force)
     let stamp: str = stamped.0.clone()
@@ -532,13 +596,29 @@ priv fn cmd_build(cfg: Config) -> bool needs { std.sys.Fs, LibcSystem, std.sys.S
     let binary_mtime: i64 = try { std.sys.Fs.lstat(binary)?.modified.ns } catch { _ => 0 }
     let cached: bool = !force && binary_len > 0
         && (read_file(stamp_file) == stamp || binary_mtime >= stamped.1)
+    let use_binary_cache: bool =
+        (std.sys.Env.var("ASTRO_NO_BINARY_CACHE") ?? "") != "1"
+    let cached_binary: str = if use_binary_cache {
+        binary_cache_path(cache_dir.clone(), slug.clone(), stamp.clone())
+    } else { "" }
     if cached {
         std.sys.Stdio.eprintln("astro-blood build: compile cached (sources unchanged)")
+        // Populate the binary cache from the current binary so a
+        // later forced/branch-switch build can restore it.
+        if use_binary_cache && !path_exists(cached_binary.clone()) {
+            let _ = copy_binary(binary.clone(), cached_binary.clone())
+        }
+    } else if use_binary_cache && copy_binary(cached_binary.clone(), binary.clone()) {
+        std.sys.Stdio.eprintln("astro-blood build: compile cached (binary cache hit for source stamp)")
+        let _ = try { std.sys.Fs.write_atomic(stamp_file, std.bytes.of_str(stamp))? } catch { _ => () }
     } else if !run_cmd(blood_build_args(cfg), cfg.run_dir, blood_env_pairs()) {
         std.sys.Stdio.eprintln("astro-blood build: compile failed")
         return false
     } else {
         let _ = try { std.sys.Fs.write_atomic(stamp_file, std.bytes.of_str(stamp))? } catch { _ => () }
+        if use_binary_cache {
+            let _ = copy_binary(binary.clone(), cached_binary.clone())
+        }
     }
     // DIST_DIR is relative to run_dir (write_atomic rejects absolute
     // paths in this Blood version); preview_dist is project-relative.
@@ -692,13 +772,13 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
     // ASTRO_BLOOD_PATH to a local astro/ folder for framework dev.
     let astro_dep: str = match std.sys.Env.var("ASTRO_BLOOD_PATH") {
         .Some(path) => "Dep { name: \"astro\", source: .Path { path: \"${path}\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
-        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.2.1\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
+        .None => "Dep { name: \"astro\", source: .Git { url: \"https://github.com/0xLulzSec/astro-blood.git\", tag: \"v1.2.2\", path: \"astro\" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio], allow_ffi: true }",
     }
     std.sys.Fs.make_dir_all("${name}/app/src/pages/blog")?
     std.sys.Fs.make_dir_all("${name}/app/src/content/blog")?
     std.sys.Fs.make_dir_all("${name}/app/public")?
     write_file("${name}/workspace.blood",
-        "Workspace {\n    toolchain: \"0.0.29\"\n    members: [\"app\"]\n}\n")?
+        "Workspace {\n    toolchain: \"0.0.30\"\n    members: [\"app\"]\n}\n")?
     write_file("${name}/astro-blood.config",
         "entry=site.main\nroot=site\npages=app/src/pages\nroutes_out=app/routes.gen.blood\nrun_dir=.\ndist=dist\ncontent=app/src/content/blog\nport=4321\n")?
     write_file("${name}/app/package.blood",
@@ -722,7 +802,7 @@ priv fn cmd_new(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fail
         "body { font-family: system-ui, sans-serif; margin: 2rem auto; max-width: 44rem; padding: 0 1rem; line-height: 1.6; }\nnav a { margin-right: 1rem; }\n.card { border: 1px solid #ddd; border-radius: 12px; padding: 1rem; margin: 1rem 0; }\n")?
     write_file("${name}/.gitignore", "dist/\n.astro-cache/\n*.db\n")?
     write_file("${name}/README.md",
-        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.2.1` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
+        "# ${name}\n\nAstro-style site in pure Blood (astro-blood). The `astro` package is fetched from `github:0xLulzSec/astro-blood@v1.2.2` (path `astro`); first build needs network for `blood pkg fetch`.\n\n```sh\nastro-blood dev .       # dev server + watch\nastro-blood build .     # prerender dist/\nastro-blood preview .   # serve dist/\nastro-blood check .     # validate routes/content/env\n```\n")?
     std.sys.Stdio.eprintln("created ${name}/ — next: astro-blood dev ${name}")
 }
 

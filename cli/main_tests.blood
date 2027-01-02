@@ -177,6 +177,14 @@ test "shell command quoting and fnv stamp" {
     assert fnv1a_hex("abc") == fnv1a_hex("abc")
     assert fnv1a_hex("abc") != fnv1a_hex("abd")
     assert fnv1a_hex("abc").len() == 16
+    // Binary-cache key: stable per stamp, sensitive to every
+    // input that changes the compiled binary.
+    let key: str = binary_cache_key("stamp1", false, "", "blood:1:2")
+    assert key == binary_cache_key("stamp1", false, "", "blood:1:2")
+    assert key != binary_cache_key("stamp2", false, "", "blood:1:2")
+    assert key != binary_cache_key("stamp1", true, "", "blood:1:2")
+    assert key != binary_cache_key("stamp1", false, "generic", "blood:1:2")
+    assert key != binary_cache_key("stamp1", false, "", "blood:9:9")
 }
 
 test "dynamic config parse, pattern match, page patterns" {

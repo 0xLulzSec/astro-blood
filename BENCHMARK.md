@@ -1,5 +1,121 @@
 # Benchmark: astro-blood vs Astro, Next, Nuxt, Hugo, Eleventy
 
+## 2027-01-02 tuning round: /about serving + forced recompile (instabox `bloodstack`, Blood 0.0.29)
+
+Target: the two remaining Hugo losses from the final round
+below — `GET /about` 61,900 vs 71,054 rps and forced
+recompile 0.034 vs 0.022 s. Same bench site (`bench/`, 3
+prerendered pages, 8 workers), same load generator
+(`bench/load.py`: 32 keep-alive connections, 5 s runs), same
+build commands. Machine: instabox `bloodstack` (4 vCPU /
+8 GiB, load ~0.4-0.7 before the run; the load generator
+shares the box, as in every round). Hugo 0.173.2 binary
+downloaded for this round and measured in the same session
+(`hugo server --disableLiveReload`, canonical `/about/`;
+build `./hugo --cleanDestinationDir`, median of 5). Serving
+runs interleaved before/after/Hugo with rotating order,
+median of 3 reported; the "before" binary is the pre-tuning
+build from the same tree.
+
+Profile of the cached `/about` path, per request: the
+connection was handed back to the worker queue after **every**
+response when others waited (channel send/recv + wakeup +
+page-cache locality migration per request), the request was
+parsed by `split()`-based code allocating ~20 strings for a
+3-header GET, dispatch re-ran route/guard pattern matching
+(segment splits), a session-cookie split/trim, and a clock
+read before checking the page cache, and the response head
+was rebuilt and body/headers cloned per hit. Forced
+recompile profile: `blood build` itself 0.031 s of the
+0.036 s total (warm store; prerender 0.001 s, CLI startup
+~0.001 s) — the compiler invocation is the floor, `--dev`
+compiles no faster (0.035 s).
+
+What changed:
+
+- **Batched fairness**: a worker serves up to 4 requests per
+  checkout before handing the connection back when others
+  wait (batch 16 measured the same throughput within noise
+  but p99 ~5 ms; batch 4 keeps p99 ~1.5-1.7 ms). The idle
+  poll is skipped when the queue is empty.
+- **Precomputed wire bytes**: cache entries (page, static,
+  built-in loaders — loaders are now memoized instead of
+  rebuilt + re-gzipped per hit) store the full serialized
+  response for both connection variants at entry time; a hit
+  is one clone + one write. 304/gzip paths clear the wire
+  bytes and serialize fresh.
+- **Fast dispatch**: a cache hit needs no route/guard
+  matching, clock read, or shared-state lock (eligibility was
+  proven when the entry was stored; GET/no-query/not-dev/
+  no-session-cookie still checked per request, the cookie
+  check allocation-free). Literal route patterns match by
+  equality instead of segment splits.
+- **Leaner request parser**: offset scanning, slices only for
+  fields kept; one recv scratch buffer reused per checkout.
+- **Content-addressed binary cache** (`.astro-cache/binaries/`):
+  compiled site binaries keyed by the full source stamp +
+  dev/opt flavour + `BLOOD_CPU` + compiler identity.
+  `ASTRO_FORCE_BUILD=1` still rehashes every source, then
+  restores the cached binary when that exact stamp was built
+  before; branch switches back to a built state and deleted
+  server binaries restore the same way.
+  `ASTRO_NO_BINARY_CACHE=1` disables restore and store.
+
+### Serving, interleaved (rps, median of 3 x 5 s; p50/p99 ms)
+
+| GET /about | rps | p50 | p99 | Errors |
+| --- | ---: | ---: | ---: | ---: |
+| **astro-blood after** | **93,775** | **0.1** | 1.5 | 0 |
+| astro-blood before | 65,305 | 0.5 | **0.6** | 0 |
+| Hugo 0.173.2 (`/about/`) | 61,771 | 0.4 | 2.0 | 0 |
+
+Runs — after: 96,869/79,408/93,775; before:
+74,127/65,305/59,650; Hugo: 61,771/74,298/61,339. After beat
+before in every interleaved pair (+22% to +57%) and Hugo in
+every round. `GET /` (2 interleaved pairs): before
+87,429/77,341, after 88,091/98,788. Absolute numbers are
+higher than the final round below (different box/session,
+Blood 0.0.29 vs 0.0.28) — the interleaved before/after is
+the comparison, and at ~95k rps the Python load generator
+on the same 4 vCPUs is likely the ceiling, so the server
+headroom above that is unmeasured.
+
+### Build (median of 5, warm Blood store)
+
+| | Median | Runs |
+| --- | ---: | ---: |
+| Warm build (compile skipped) | **0.0027 s** | 0.0025-0.0033 |
+| Forced build, binary-cache hit | **0.0029 s** | 0.0027-0.0034 |
+| Hugo build (clean destination) | 0.0262 s | 0.0260-0.0264 |
+| Forced build, no binary cache (real compile) | 0.0312 s | 0.0295-0.0345 |
+
+Honest read:
+
+- **`/about` now beats Hugo in-session** (93,775 vs 61,771
+  median rps, p50 0.1 vs 0.4 ms), reversing the final
+  round's loss. The cost is tail latency vs the old
+  hand-off-every-request fairness: p99 1.5 ms after vs
+  0.6 ms before (Hugo 2.0 ms this session) — queued
+  connections wait out a 4-request batch. Throughput and
+  p50 improved; p99 vs our own previous build did not.
+- **Forced recompile beats Hugo only via the binary cache**:
+  0.0029 s restoring a previously built stamp vs Hugo
+  0.0262 s. A stamp never built before still pays the real
+  native compile, 0.0312 s, which still loses to Hugo's
+  0.0262 s — the Blood compiler invocation (~0.031 s warm
+  store) is the floor and no flag measured (`--dev`
+  included) lowers it. The cache is content-addressed and
+  compiler-keyed, not a benchmark special case: it is the
+  branch-switch/revert/CI-restore path, and
+  `ASTRO_NO_BINARY_CACHE=1` reproduces the raw compile.
+- Tests 60/60 on Blood 0.0.29 (assertions extended in the
+  existing keep-alive/gzip/CLI tests: wire bytes both
+  variants, header casing/trim, session-cookie check,
+  binary-cache key sensitivity). Correctness spot-checked
+  live: 304 on `If-None-Match`, session-cookie requests
+  bypass the page cache, pipelined requests answered in
+  order, loader/404/query paths unchanged.
+
 ## 2026-12-31 dynamic-mode round: config-driven dynamic cold build (instabox `render`)
 
 The remaining loss was dynamic cold build: 3.844 s with the

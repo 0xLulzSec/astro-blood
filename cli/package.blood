@@ -1,8 +1,8 @@
 Package {
     name: "astro_cli"
-    version: "1.2.1"
+    version: "1.2.2"
     entry: "astro_cli.main"
-    ffi: Ffi { symbols: ["system", "exit"] }
+    ffi: Ffi { symbols: ["system", "exit", "chmod"] }
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
 }

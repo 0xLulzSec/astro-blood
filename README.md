@@ -4,8 +4,8 @@
 
 **Astro, rewritten in pure [Blood](https://blood-lang.org).**
 
-[![version](https://img.shields.io/badge/version-1.2.1-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.2.1)
-[![Blood](https://img.shields.io/badge/Blood-0.0.29-black)](https://blood-lang.org)
+[![version](https://img.shields.io/badge/version-1.2.2-crimson)](https://github.com/0xLulzSec/astro-blood/releases/tag/v1.2.2)
+[![Blood](https://img.shields.io/badge/Blood-0.0.30-black)](https://blood-lang.org)
 [![tests](https://img.shields.io/badge/tests-60%2F60-brightgreen)](#testing)
 [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Sponsor](https://img.shields.io/badge/sponsor-0xLulzSec-ea4aaa)](https://github.com/sponsors/0xLulzSec)
@@ -16,7 +16,7 @@ no Node.js, no npm, no runtime dependencies.
 
 </div>
 
-> **Status: v1.2.1**, built and tested on Blood 0.0.29 (60/60 tests).
+> **Status: v1.2.2**, built and tested on Blood 0.0.30 (60/60 tests).
 > This is an independent reimplementation of Astro's *concepts* in
 > Blood; it is not affiliated with or endorsed by the Astro project.
 > Every feature claim below is backed by a test or a live check;
@@ -124,7 +124,7 @@ service), `astro-remote` (remote content + HTTPS).
 | Dev toolbar | Full dev toolbar | Route/locale/render-ms/island-count bar (`ASTRO_DEV=1`) |
 | Adapters | Cloudflare, Vercel, Netlify, Node, … | Static + plain VPS (systemd/nginx) |
 | Ecosystem | npm integrations (Tailwind, …) | None — Blood packages only |
-| Maturity | Production, years of development | v1.2.1 on pre-alpha Blood; honest limits below |
+| Maturity | Production, years of development | v1.2.2 on pre-alpha Blood; honest limits below |
 
 ## Quick start
 
@@ -141,7 +141,7 @@ sessions/actions/API interpreted by the binary itself),
 with no Blood and no Node installed, and a first static or
 dynamic build on a clean machine takes ~1-2 ms (Hugo: 22 ms
 on the same content/box; see BENCHMARK.md). Blood-app builds/dev
-additionally need Blood 0.0.29 on PATH; the primed cache
+additionally need Blood 0.0.30 on PATH; the primed cache
 carries the package mirror and cuts that first native compile
 from ~8.3 s to ~3.8 s measured (~1.2 s with
 `ASTRO_BUILD_DEV=1`). Maintainers build the package with
@@ -150,7 +150,7 @@ checksums into `dist-release/`).
 
 ### From source
 
-Requires Blood 0.0.29 (`blood --version`).
+Requires Blood 0.0.30 (`blood --version`).
 
 ### New project (standalone)
 
@@ -163,7 +163,7 @@ cd my-site
 ```
 
 The scaffold depends on
-`github:0xLulzSec/astro-blood@v1.2.1` (`--path astro`) — core only,
+`github:0xLulzSec/astro-blood@v1.2.2` (`--path astro`) — core only,
 no native code, so it builds and serves standalone. Add `astro-db`,
 `astro-image`, or `astro-remote` from the same repo/tag when you
 need them. For framework development, `ASTRO_BLOOD_PATH` overrides
@@ -194,7 +194,7 @@ blood test
 
 | Command | What it does |
 | --- | --- |
-| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.2.1 tag |
+| `new <name>` | Scaffold a starter site (blog + island + layout) fetching core `astro` standalone from the v1.2.2 tag |
 | `new <name> --static` | Scaffold a static template site (below), no Blood package needed |
 | `new <name> --dynamic` | Scaffold a dynamic config site (below), no Blood package needed |
 | `serve [dir] [port]` | Dynamic-mode server (sessions/actions/API); static mode: preview |
@@ -221,7 +221,17 @@ example, bench, and scaffold do). The wrapper
 (`.astro-cache/astro-blood-cli`, rebuilt when `cli/main.blood` /
 `cli/static.blood` changes), and `build` skips the native compile
 when sources are unchanged (per-entry binary + stamp in
-`.astro-cache/`; `ASTRO_FORCE_BUILD=1` rehashes and recompiles).
+`.astro-cache/`). Compiled binaries are also kept in a
+content-addressed cache (`.astro-cache/binaries/`, keyed by
+the full source stamp, dev/opt flavour, `BLOOD_CPU`, and the
+compiler binary's identity): `ASTRO_FORCE_BUILD=1` rehashes
+every source, then restores the cached binary when that exact
+stamp was built before (~3 ms measured) instead of
+recompiling; switching branches back to a built state and
+deleted server binaries restore the same way, while a
+never-built stamp pays the real compile.
+`ASTRO_NO_BINARY_CACHE=1` disables restore and store; entries
+are not pruned (delete `.astro-cache/` to clear).
 On a cold dynamic build the wrapper pre-compiles the site binary
 in parallel with the CLI binary against the same Blood store.
 `ASTRO_BLOOD_DB=/path` / `ASTRO_BLOOD_CACHE=/path` point every
@@ -661,7 +671,7 @@ public-domain amalgamation compiled in; `sqlite3.c` is fetched by
 `scripts/fetch-sqlite.sh` with a pinned SHA-256, not committed):
 
 ```blood
-let table = astro_db.Table.new("guestbook")
+let table = astro.Table.new("guestbook")
 table.id(); table.text("name"); table.text("message"); table.timestamps()
 app.with_db("example.db", [table])   // migrated on serve
 
@@ -749,14 +759,21 @@ unambiguous. Leftover bytes after a request body are kept as
 the start of the next request, so pipelined requests already in
 the buffer are answered in order without another read. A
 connection serves at most **100,000 requests**, then closes.
-Fairness: after each response, if other connections are
-waiting, the connection goes back to the shared worker queue
-instead of staying with its worker; an idle keep-alive
+Fairness is batched: a worker serves up to 4 requests per
+checkout, then the connection goes back to the shared worker
+queue if other connections are waiting (handing off after
+every request cost a channel round-trip and wakeup per
+request; batch 4 measured the same throughput as batch 16
+with far better p99 — see BENCHMARK.md). An idle keep-alive
 connection is polled briefly (10 ms) and handed back to the
-queue rather than blocking a worker in a read, so idle
-connections do not pin workers while others wait. When the
+queue rather than blocking a worker in a read while others
+wait, so idle connections do not pin workers. When the
 queue is empty the same worker keeps serving the connection
-with no hand-off. There is no configurable idle timeout and
+with no hand-off and no poll. Cached responses (prerender
+pages, static files, built-in loaders) carry precomputed
+wire bytes for both connection variants, so a cache hit is
+one clone and one write, with ETag/304 and precompressed
+gzip still negotiated per request. There is no configurable idle timeout and
 no `Keep-Alive: timeout=…, max=…` response parameters: an
 idle connection stays open until the client closes it, the
 100,000-request cap is reached, or the process stops, so put a
@@ -811,10 +828,10 @@ no Tailwind integration — see limits.
 
 ## Architecture
 
-The Blood workspace (`workspace.blood`, toolchain 0.0.29) has
+The Blood workspace (`workspace.blood`, toolchain 0.0.30) has
 seven members — `astro`, `astro-db`, `astro-image`,
 `astro-remote`, `example`, `cli`, and `bench` — each with its
-own `package.blood` (all version 1.2.1). Everything else in the
+own `package.blood` (all version 1.2.2). Everything else in the
 tree is templates, benchmark sites, deploy files, scripts, or
 docs, not a workspace package.
 
@@ -864,7 +881,7 @@ docs/DEPLOY.md    static + server deploy guide
 scripts/          astro-blood.sh (cached-binary CLI wrapper), dev.sh, build.sh,
                   gen.sh, fetch-sqlite.sh, gen-hero.py, install.sh,
                   prime-cache.sh, release.sh
-workspace.blood   Blood 0.0.29 workspace (seven members above)
+workspace.blood   Blood 0.0.30 workspace (seven members above)
 package.lock      pinned official deps (tls stack) — committed
 BENCHMARK.md      benchmark method, rounds, and raw-data notes
 CHANGELOG.md      release history
@@ -905,7 +922,7 @@ unchanged outputs.
 ## Testing
 
 ```sh
-blood test   # 60/60 on Blood 0.0.29
+blood test   # 60/60 on Blood 0.0.30
 ```
 
 Tests cover routing/codegen, islands, collections + schema,
@@ -936,21 +953,34 @@ caveats in [BENCHMARK.md](BENCHMARK.md).
 | Home HTML / JS | **189 B / 56 B** | 240 B / 56 B | 233 B / 84 B | 1,129 B / 193,779 B | 192 B / 56 B | 1,462 B / 368,141 B |
 | dist size | **382 B** | 436 B | 494,122 B | 1,530,714 B | 387 B | 9,982,291 B |
 
-astro-blood leads build (warm CLI compile cache; a forced
-recompile is 0.034 s and the first-ever Blood-app build
-9.6 s — but static and dynamic config modes now cold-build
-in ~1 ms from the prebuilt binary with no compile at all,
-beating Hugo's 22 ms; see the dynamic-mode round in
-BENCHMARK.md), dist size (adapter files
+astro-blood leads build (warm CLI compile cache; static and
+dynamic config modes cold-build in ~1 ms from the prebuilt
+binary with no compile at all, beating Hugo's 22 ms; see the
+dynamic-mode round in BENCHMARK.md), dist size (adapter files
 off, matching Hugo's `disableKinds` bench config; on by
 default they add 582 B), cold start, memory, and page weight;
-serving is astro-blood/Hugo at noise-level distance (Hugo took
-`/about` this run), both ~3x the next framework.
-Prerender-mode pages are served
-from an in-memory per-worker cache with ETag/304 and
-precompressed gzip; static files likewise after one disk read;
-the counter is a self-contained inline island
+serving is astro-blood/Hugo at the top, both ~3x the next
+framework. Prerender-mode pages are served from an in-memory
+per-worker cache with ETag/304, precompressed gzip, and
+precomputed wire bytes; static files likewise after one disk
+read; the counter is a self-contained inline island
 (`astro.counter_island`, no generic loader).
+
+**2027-01-02 tuning round** (same bench site and load
+generator, Blood 0.0.29, interleaved before/after/Hugo on one
+box; full method in BENCHMARK.md): the two Hugo losses above
+were profiled and tuned — batched keep-alive fairness,
+precomputed wire bytes, cache-hit fast dispatch, leaner
+request parser. `GET /about`: **93,775 rps after** vs 65,305
+before vs Hugo **61,771** same session (p50 0.1 vs 0.5 vs
+0.4 ms; p99 1.5 vs 0.6 vs 2.0 ms — throughput and p50 up,
+p99 vs the previous build down). Forced recompile now
+restores a content-addressed binary cache
+(`.astro-cache/binaries/`) when the exact source stamp was
+built before: **0.0029 s** vs Hugo build 0.0262 s same
+session; a never-built stamp still pays the real native
+compile, 0.0312 s, which remains behind Hugo — that floor
+is the Blood compiler invocation itself.
 
 ## Honest limits vs real Astro
 
@@ -1022,7 +1052,7 @@ the counter is a self-contained inline island
   endpoint; the static adapter prerenders only the fallback.
   Prefetch uses `<link rel=prefetch>` (no Speculation Rules).
 - **Standalone scaffold fetches core `astro` only** from the
-  v1.2.1 tag; DB/image/remote are opt-in packages from the same
+  v1.2.2 tag; DB/image/remote are opt-in packages from the same
   repo. Verified with a local git tag without `sqlite3.c`:
   scaffold builds and serves.
 - Blood itself is pre-alpha; expect upstream breaking changes.
@@ -1071,5 +1101,5 @@ or by Anomaly/Blood.
 
 ---
 
-Built with [Blood](https://blood-lang.org) 0.0.29 · v1.2.1 ·
+Built with [Blood](https://blood-lang.org) 0.0.30 · v1.2.2 ·
 [Changelog](CHANGELOG.md) · [Deploy guide](docs/DEPLOY.md)

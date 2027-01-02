@@ -1,8 +1,47 @@
 # Changelog
 
-Package versions 1.2.1. Tests **60/60** on Blood 0.0.29
+Package versions 1.2.2. Tests **60/60** on Blood 0.0.30
 (clean tree, `BLOOD_NO_VERDICT_CACHE=1 blood test`).
 Test scratch is gitignored and removed from the repo.
+
+## v1.2.2 — Blood 0.0.30 + serving/build tuning (2027-01-02)
+
+- Upgraded workspace toolchain pin 0.0.29 → 0.0.30, refreshed
+  `package.lock` (`blood pkg update`; tls pins now
+  `refs/tags/v0.0.30`, commit `c28f0905`), and bumped all
+  package versions 1.2.1 → 1.2.2. CLI scaffold now pins
+  Blood 0.0.30 and fetches `astro` from the v1.2.2 tag.
+- Removed the obsolete pre-split monolith files
+  `astro/db.blood`, `astro/remote.blood`, and `astro/vendor/`
+  from the repository: `astro/db.blood` duplicated 29
+  `astro.*` definitions (`DbValue`, `Row`, `Table`, `Query`,
+  …) already in `astro/data.blood`, so `blood check` failed
+  with `duplicate_definition`, and `astro/remote.blood`
+  referenced undeclared `tls` deps. The canonical split is
+  unchanged: pure types in `astro/data.blood`, SQLite driver
+  in `astro-db` (`astro_db`), image in `astro-image`, remote
+  content in `astro-remote` (`astro_remote`).
+- The image-endpoint test now creates its own `hero.png`
+  fixture instead of depending on the generated, gitignored
+  `example/public/hero.png`, so a clean clone passes.
+- Server: batched keep-alive fairness (4 requests per worker
+  checkout), precomputed wire bytes for page/static/loader
+  cache hits, memoized built-in loaders, cache-hit fast
+  dispatch (no route/guard matching or shared-state lock),
+  allocation-lean request parser. `/about` 65,305 → 93,775
+  rps median interleaved vs Hugo 61,771 same session; p99
+  0.6 → 1.5 ms (Hugo 2.0 ms) — see BENCHMARK.md 2027-01-02
+  round.
+- CLI build: content-addressed binary cache
+  (`.astro-cache/binaries/`, keyed by source stamp + build
+  flavour + `BLOOD_CPU` + compiler identity).
+  `ASTRO_FORCE_BUILD=1` rehashes then restores a previously
+  built stamp in ~0.003 s; a never-built stamp still pays
+  the real compile (~0.031 s, behind Hugo's ~0.026 s).
+  `ASTRO_NO_BINARY_CACHE=1` opts out. `chmod` added to the
+  CLI FFI symbol allowlist.
+- Tests 60/60 and `blood check` pass on Blood 0.0.30
+  (tuning numbers above were measured on Blood 0.0.29).
 
 ## v1.2.1 — Blood 0.0.29
 
